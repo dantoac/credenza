@@ -63,20 +63,20 @@ In Raspberry Pi Imager choose device "Raspberry Pi 2 Model B" and OS
 "Raspberry Pi OS Lite (32-bit)" (Debian trixie, armhf). In the
 customisation set:
 
-- hostname `credenza`;
+- hostname `credenza-host` (any name works; the rest of this runbook uses `credenza-host`);
 - the admin user (`$ADMIN`);
 - SSH with public-key authentication only, with the Mac's key.
 
 The SD card stays the boot device: the Pi 2 rev 1.1 cannot boot from USB.
 
-Check: `ssh $ADMIN@credenza.local true` from the Mac (or the Pi's
+Check: `ssh $ADMIN@credenza-host.local true` from the Mac (or the Pi's
 address from the DHCP leases) exits 0 without a password prompt.
 
 ## R2 Network (DHCP server and router)
 
 Reserve fixed leases for:
 
-- the Pi (its MAC: `ssh $ADMIN@credenza.local ip link`);
+- the Pi (its MAC: `ssh $ADMIN@credenza-host.local ip link`);
 - the Mac (its address: `ipconfig getifaddr en0`, or the interface that
   `route -n get default` names; R3's firewall admits SSH only from it and
   controller). If the Mac uses a private Wi-Fi address that changes, the
