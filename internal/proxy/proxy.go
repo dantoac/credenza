@@ -289,7 +289,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonToken)
 		return
 	}
-	ev.Scope, ev.Secret = scope.Project, scope.Secret
+	ev.Lease, ev.Scope, ev.Secret = scope.Lease, scope.ScopeName, scope.Secret
 	cleanPath, ok := policy.CleanRequestPath(r.URL)
 	if !ok {
 		t.deny(w, ev, reasonPath)
@@ -312,7 +312,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	auth := cred.WithSecret(secret)
 	_, authCred, _ := strings.Cut(auth, " ")
-	fw := &forward{host: t.host, task: scope.Task, secret: secret, auth: auth, cred: authCred}
+	fw := &forward{host: t.host, lease: scope.Lease, secret: secret, auth: auth, cred: authCred}
 	// The allow holds while the token stays in the registry: Done closes
 	// on revoke, when a renew drops the token and when Prune drops it
 	// expired, so a renewed lease keeps a long stream open and a lapsed
@@ -357,10 +357,10 @@ func allows(rules []policy.Rule, host, method, cleanPath string) bool {
 
 // forward is what the ReverseProxy hooks need about an allowed request.
 type forward struct {
-	host, task string
-	secret     string // the real secret
-	auth       string // the rewritten Authorization value
-	cred       string // auth without its scheme: Basic holds the secret only in base64
+	host, lease string
+	secret      string // the real secret
+	auth        string // the rewritten Authorization value
+	cred        string // auth without its scheme: Basic holds the secret only in base64
 }
 
 type forwardKey struct{}
@@ -402,7 +402,7 @@ func (h *Handler) scrubHeader(hdr http.Header, fw *forward) {
 			// so this also catches an echo of the whole value.
 			if strings.Contains(v, fw.secret) || strings.Contains(v, fw.cred) {
 				delete(hdr, name)
-				h.cfg.ErrorLog.Printf("credenza: proxy: dropped response header %s carrying a credential (task %s)", name, fw.task)
+				h.cfg.ErrorLog.Printf("credenza: proxy: dropped response header %s carrying a credential (lease %s)", name, fw.lease)
 				break
 			}
 		}
@@ -422,11 +422,11 @@ func (b *trailerScrubber) Close() error {
 }
 
 func (h *Handler) upstreamError(w http.ResponseWriter, r *http.Request, err error) {
-	task := ""
+	lease := ""
 	if fw := forwardOf(r.Context()); fw != nil {
-		task = fw.task
+		lease = fw.lease
 	}
-	h.cfg.ErrorLog.Printf("credenza: proxy: upstream error (task %s): %v", task, err)
+	h.cfg.ErrorLog.Printf("credenza: proxy: upstream error (lease %s): %v", lease, err)
 	http.Error(w, "credenza: upstream error", http.StatusBadGateway)
 }
 

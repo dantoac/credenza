@@ -355,7 +355,7 @@ func streamUntilCut(t *testing.T, h *harness, task string, ttl time.Duration) (<
 	// The registry's clock was frozen at harness setup: bring it to now so
 	// the TTL counts from here.
 	h.clock.Advance(time.Since(h.clock.Now()))
-	issued, err := h.tokens.Mint(task, "example/app", grants)
+	_, _, issued, err := h.tokens.Mint(mintSpec(task, grants))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,8 +456,12 @@ func TestRenewExtendsStream(t *testing.T) {
 	ended, upstreamDone := streamUntilCut(t, h, "T2", ttl)
 	minted := h.clock.Now() // frozen since the mint
 	syncClock(h)
-	if live, err := h.tokens.Renew("T2", h.grants, 24*time.Hour); err != nil || live != len(h.grants) {
-		t.Fatalf("Renew = %d, %v", live, err)
+	leases := h.tokens.Leases("T2")
+	if len(leases) != 1 {
+		t.Fatalf("Leases(T2) = %+v, want one", leases)
+	}
+	if _, err := h.tokens.Renew(leases[0].Lease, "T2", h.grants, mintSpec("T2", h.grants).Bindings, 24*time.Hour); err != nil {
+		t.Fatalf("Renew = %v", err)
 	}
 	stillOpen(t, ended, time.Until(minted.Add(ttl+300*time.Millisecond)), "after the first expiry despite the renew")
 	syncClock(h)
@@ -465,7 +469,7 @@ func TestRenewExtendsStream(t *testing.T) {
 		t.Fatalf("Prune after renew dropped %d tokens", n)
 	}
 	stillOpen(t, ended, 100*time.Millisecond, "after a Prune of a renewed token")
-	h.tokens.Revoke("T2")
+	h.tokens.RevokeOwner("T2")
 	waitCut(t, ended, upstreamDone)
 }
 
@@ -478,6 +482,6 @@ func TestProxyCutsStreamOnRevoke(t *testing.T) {
 		t.Fatalf("stream ended before revoke: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	h.tokens.Revoke("T2")
+	h.tokens.RevokeOwner("T2")
 	waitCut(t, ended, upstreamDone)
 }

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package token keeps the temporary tokens handed out by mint, in memory
-// only. Each token carries the scope it was minted with: task, project,
-// grant env and secret name, the grant's rules, its start and a lease
-// expiry that Renew extends.
+// only. Tokens are grouped in leases: a lease belongs to the client that
+// minted it (its owner), names the scope it was minted from and lists the
+// clients that may present its tokens. Each token carries one grant of
+// that scope: env and secret name, the secret's header and deny paths,
+// the grant's rules, its start and an expiry that Renew extends.
 package token
 
 import (
@@ -12,7 +14,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"sort"
 	"sync"
@@ -21,10 +22,13 @@ import (
 	"github.com/dantoac/credenza/internal/policy"
 )
 
-// DefaultPrefix starts every token whose grant has no token_prefix.
-const DefaultPrefix = "fbt_"
+const (
+	tokenBytes = 32
+	leaseBytes = 16
+)
 
-const tokenBytes = 32
+// leasePrefix starts every lease id.
+const leasePrefix = "ls_"
 
 // MaxLive caps the live tokens a registry holds. Each repeated mint adds
 // tokens until revoke or TTL, so without a cap a looping minter could
@@ -32,32 +36,80 @@ const tokenBytes = 32
 const MaxLive = 1024
 
 // ErrFull is returned by Room and Mint when the cap would be exceeded.
-var ErrFull = fmt.Errorf("token limit reached (%d live tokens); revoke finished tasks", MaxLive)
+var ErrFull = fmt.Errorf("token limit reached (%d live tokens); revoke finished leases", MaxLive)
 
-var taskID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-
-// ErrNoTokens is returned by Renew when the task has no live token.
+// ErrNoTokens is returned by Renew when the lease has no live token.
 var ErrNoTokens = errors.New("no live tokens")
 
-// ErrMaxSession is returned by Renew when the task's session reached its
-// absolute limit; its tokens are revoked.
+// ErrMaxSession is returned by Renew when the lease reached its absolute
+// limit; its tokens are revoked.
 var ErrMaxSession = errors.New("max session reached; tokens revoked")
 
-// Scope is what a token allows: the rules of one grant until Expires.
-// Started is the mint time and never changes. Done is closed when the
-// token leaves the registry: on Revoke, when Prune drops it expired and
-// when Renew drops it; requests in flight with the token end then.
+// ErrNotOwner is returned by Renew and Revoke when the caller does not own
+// the lease.
+var ErrNotOwner = errors.New("lease belongs to another client")
+
+// ErrSelfLease is returned by Renew for a Self lease, which has a fixed
+// lifetime.
+var ErrSelfLease = errors.New("a lease for its own owner cannot be renewed")
+
+// Scope is what a token allows: the rules of one grant, sent with the
+// secret's header and never to its deny paths, to the lease's presenters,
+// until Expires. Started is the mint time and never changes. Self marks a
+// lease minted for its own owner. Done is closed when the token leaves the
+// registry: on Revoke, RevokeOwner and DropPresenter, when Prune drops it
+// expired and when Renew drops or changes it; requests in flight with the
+// token end then.
 type Scope struct {
-	Task, Project, Env, Secret string
-	Rules                      []policy.Rule
-	Started, Expires           time.Time
-	Done                       <-chan struct{}
+	Lease, Owner, ScopeName, Env, Secret, Header string
+	DenyPaths, Presenters                        []string
+	Rules                                        []policy.Rule
+	Self                                         bool
+	Started, Expires                             time.Time
+	Done                                         <-chan struct{}
 }
 
-// entry is a stored token: its scope and the channel behind Scope.Done.
+// MintSpec is what Mint needs: the owner, the scope name, the clients
+// that may present the tokens, the scope's grants (TTL set by validation)
+// and the binding of every secret they name. Self is a lease for the
+// owner alone (Presenters must be exactly [Owner]): it lasts SelfTTL and
+// is never renewed.
+type MintSpec struct {
+	Owner, Scope string
+	Presenters   []string
+	Grants       []policy.Grant
+	Bindings     map[string]policy.Binding
+	Self         bool
+	SelfTTL      time.Duration
+}
+
+// LeaseInfo describes a live lease. Expires is the earliest expiry of its
+// live tokens: a renew before it keeps all of them.
+type LeaseInfo struct {
+	Lease, Scope string
+	Presenters   []string
+	Expires      time.Time
+}
+
+// lease is what the tokens of one mint share. Its fields change only with
+// r.mu held for writing; presenters is replaced, never modified in place.
+type lease struct {
+	id, owner, scope string
+	presenters       []string
+	self             bool
+	started          time.Time
+	tokens           map[string]*entry
+}
+
+// entry is a stored token: its own part of the scope and the channel
+// behind Scope.Done.
 type entry struct {
-	scope Scope
-	done  chan struct{}
+	lease               *lease
+	env, secret, header string
+	denyPaths           []string
+	rules               []policy.Rule
+	expires             time.Time
+	done                chan struct{}
 }
 
 // Issued is one minted token and the env name the client stores it under.
@@ -67,6 +119,7 @@ type Issued struct{ Env, Token string }
 type Registry struct {
 	mu      sync.RWMutex
 	byToken map[string]*entry
+	leases  map[string]*lease
 	now     func() time.Time
 	max     int
 }
@@ -77,97 +130,121 @@ func NewRegistry(now func() time.Time) *Registry {
 	if now == nil {
 		now = time.Now
 	}
-	return &Registry{byToken: map[string]*entry{}, now: now, max: MaxLive}
+	return &Registry{byToken: map[string]*entry{}, leases: map[string]*lease{}, now: now, max: MaxLive}
 }
 
-// ValidTaskID reports whether s matches ^[A-Za-z0-9._-]{1,64}$.
-func ValidTaskID(s string) bool {
-	return taskID.MatchString(s)
-}
-
-// Mint issues one token per grant (prefix = grant.TokenPrefix or
-// DefaultPrefix, then base64.RawURLEncoding of 32 bytes from crypto/rand),
-// Expires = now + grant.TTL. Result sorted by Env. Existing tokens of the
-// task stay valid. A task holds tokens of one project only: a mint for
-// another project while the task has live tokens fails, because Renew
-// applies one project's grants to every token of the task. On error,
-// ErrFull included, no token is added.
-func (r *Registry) Mint(task, project string, grants []policy.Grant) ([]Issued, error) {
-	if !ValidTaskID(task) {
-		return nil, errors.New("invalid task id")
-	}
-	if !policy.ValidProject(project) {
-		return nil, errors.New("invalid project")
-	}
-	if len(grants) == 0 {
-		return nil, errors.New("no grants to mint")
+// Mint opens a lease and issues one token per grant (prefix =
+// grant.TokenPrefix or policy.DefaultTokenPrefix, then
+// base64.RawURLEncoding of 32 bytes from crypto/rand). Each token expires
+// at now + SelfTTL for a Self lease, now + grant.TTL otherwise. It returns
+// the lease id ("ls_" + 16 random bytes, base64url), the earliest token
+// expiry and the tokens sorted by Env. Other leases of the owner stay
+// valid. On error, ErrFull included, nothing is added.
+func (r *Registry) Mint(s MintSpec) (string, time.Time, []Issued, error) {
+	presenters, err := checkSpec(s)
+	if err != nil {
+		return "", time.Time{}, nil, err
 	}
 	now := r.now()
-	issued := make([]Issued, 0, len(grants))
-	scopes := make([]Scope, 0, len(grants))
-	for _, g := range grants {
-		if g.TTL <= 0 {
-			return nil, fmt.Errorf("grant %q has no positive TTL", g.Env)
+	id, err := randomID(leasePrefix, leaseBytes)
+	if err != nil {
+		return "", time.Time{}, nil, err
+	}
+	l := &lease{
+		id: id, owner: s.Owner, scope: s.Scope, presenters: presenters,
+		self: s.Self, started: now, tokens: map[string]*entry{},
+	}
+	issued := make([]Issued, 0, len(s.Grants))
+	var earliest time.Time
+	for _, g := range s.Grants {
+		prefix := g.TokenPrefix
+		if prefix == "" {
+			prefix = policy.DefaultTokenPrefix
 		}
-		tok, err := newToken(g.TokenPrefix)
+		tok, err := randomID(prefix, tokenBytes)
 		if err != nil {
-			return nil, err
+			return "", time.Time{}, nil, err
 		}
+		ttl := g.TTL
+		if s.Self {
+			ttl = s.SelfTTL
+		}
+		b := s.Bindings[g.Secret]
+		e := &entry{
+			lease: l, env: g.Env, secret: g.Secret, header: b.Header,
+			denyPaths: slices.Clone(b.DenyPaths), rules: cloneRules(g.Allow),
+			expires: now.Add(ttl), done: make(chan struct{}),
+		}
+		if _, dup := l.tokens[tok]; dup {
+			return "", time.Time{}, nil, errors.New("token collision")
+		}
+		l.tokens[tok] = e
 		issued = append(issued, Issued{Env: g.Env, Token: tok})
-		scopes = append(scopes, Scope{
-			Task: task, Project: project, Env: g.Env, Secret: g.Secret,
-			Rules: cloneRules(g.Allow), Started: now, Expires: now.Add(g.TTL),
-		})
+		if earliest.IsZero() || e.expires.Before(earliest) {
+			earliest = e.expires
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.otherProject(now, task, project); err != nil {
-		return nil, err
-	}
-	// Expired tokens of the task from another project would still be
-	// renewed by name; drop them now rather than at the next Prune.
-	for tok, e := range r.byToken {
-		if e.scope.Task == task && e.scope.Project != project {
-			r.drop(tok, e)
-		}
-	}
 	if err := r.room(now, len(issued)); err != nil {
-		return nil, err
+		return "", time.Time{}, nil, err
 	}
-	for _, is := range issued {
-		// 256 random bits never collide in practice; refuse rather than
-		// hand one task's token to another.
-		if _, dup := r.byToken[is.Token]; dup {
-			return nil, errors.New("token collision")
+	// 128 and 256 random bits never collide in practice; refuse rather
+	// than hand one client's lease or token to another.
+	if _, dup := r.leases[id]; dup {
+		return "", time.Time{}, nil, errors.New("lease collision")
+	}
+	for tok := range l.tokens {
+		if _, dup := r.byToken[tok]; dup {
+			return "", time.Time{}, nil, errors.New("token collision")
 		}
 	}
-	for i, is := range issued {
-		done := make(chan struct{})
-		scopes[i].Done = done
-		r.byToken[is.Token] = &entry{scope: scopes[i], done: done}
+	r.leases[id] = l
+	for tok, e := range l.tokens {
+		r.byToken[tok] = e
 	}
 	sort.Slice(issued, func(i, j int) bool { return issued[i].Env < issued[j].Env })
-	return issued, nil
+	return id, earliest, issued, nil
 }
 
-// CheckProject returns the error Mint would give because task has live
-// tokens of a project other than project. A caller that serializes its
-// mints can check before writing an audit allow.
-func (r *Registry) CheckProject(task, project string) error {
-	now := r.now()
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.otherProject(now, task, project)
-}
-
-// otherProject is CheckProject with r.mu held.
-func (r *Registry) otherProject(now time.Time, task, project string) error {
-	for _, e := range r.byToken {
-		if e.scope.Task == task && e.scope.Project != project && now.Before(e.scope.Expires) {
-			return fmt.Errorf("task %q has live tokens of another project; revoke it first", task)
+// checkSpec validates s and returns its presenters sorted and without
+// duplicates.
+func checkSpec(s MintSpec) ([]string, error) {
+	if s.Owner == "" {
+		return nil, errors.New("lease has no owner")
+	}
+	if !policy.ValidScopeName(s.Scope) {
+		return nil, errors.New("invalid scope name")
+	}
+	if len(s.Presenters) == 0 {
+		return nil, errors.New("lease has no presenters")
+	}
+	if slices.Contains(s.Presenters, "") {
+		return nil, errors.New("empty presenter name")
+	}
+	presenters := slices.Clone(s.Presenters)
+	slices.Sort(presenters)
+	presenters = slices.Compact(presenters)
+	if s.Self {
+		if len(presenters) != 1 || presenters[0] != s.Owner {
+			return nil, errors.New("a lease for its own owner must have the owner as its only presenter")
+		}
+		if s.SelfTTL <= 0 {
+			return nil, errors.New("a lease for its own owner needs a positive TTL")
 		}
 	}
-	return nil
+	if len(s.Grants) == 0 {
+		return nil, errors.New("no grants to mint")
+	}
+	for _, g := range s.Grants {
+		if g.TTL <= 0 {
+			return nil, fmt.Errorf("grant %q has no positive TTL", g.Env)
+		}
+		if _, ok := s.Bindings[g.Secret]; !ok {
+			return nil, fmt.Errorf("grant %q: secret %q has no binding", g.Env, g.Secret)
+		}
+	}
+	return presenters, nil
 }
 
 // Room returns ErrFull when n more tokens would exceed the cap. A caller
@@ -192,132 +269,227 @@ func (r *Registry) room(now time.Time, n int) error {
 	return nil
 }
 
-// Revoke removes every token of task, expired or not, closes their Done
-// channels and returns the count.
-func (r *Registry) Revoke(task string) int {
+// Revoke removes every token of the lease id, expired or not, closes their
+// Done channels and returns the count. Only the owner may revoke
+// (ErrNotOwner); an unknown lease gives 0 and no error.
+func (r *Registry) Revoke(id, owner string) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.revoke(task)
+	l, ok := r.leases[id]
+	if !ok {
+		return 0, nil
+	}
+	if l.owner != owner {
+		return 0, ErrNotOwner
+	}
+	return r.dropLease(l), nil
 }
 
-// revoke is Revoke with r.mu held.
-func (r *Registry) revoke(task string) int {
+// RevokeOwner removes every lease of owner as Revoke does and returns the
+// count of tokens removed.
+func (r *Registry) RevokeOwner(owner string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	n := 0
-	for tok, e := range r.byToken {
-		if e.scope.Task == task {
-			r.drop(tok, e)
-			n++
+	for _, l := range r.leases {
+		if l.owner == owner {
+			n += r.dropLease(l)
 		}
 	}
 	return n
 }
 
-// drop removes tok and closes its Done channel. r.mu must be held.
-func (r *Registry) drop(tok string, e *entry) {
-	delete(r.byToken, tok)
-	close(e.done)
+// DropPresenter removes name from the presenters of every lease. A lease
+// left with no presenter is revoked, a Self lease included when name is
+// its owner. It returns the count of tokens revoked.
+func (r *Registry) DropPresenter(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, l := range r.leases {
+		i := slices.Index(l.presenters, name)
+		if i < 0 {
+			continue
+		}
+		if len(l.presenters) == 1 {
+			n += r.dropLease(l)
+			continue
+		}
+		l.presenters = slices.Delete(slices.Clone(l.presenters), i, i+1)
+	}
+	return n
 }
 
-// Renew re-applies grants to the live tokens of task and extends their
-// lease. Each token takes the grant with the same Env: Secret and Rules
-// become the grant's, Expires becomes min(now+grant.TTL, Started+maxSession).
-// When Secret or Rules change, the token's Done closes and a new one
+// dropLease removes the lease and all its tokens, closes their Done
+// channels and returns the count. r.mu must be held.
+func (r *Registry) dropLease(l *lease) int {
+	n := 0
+	for tok, e := range l.tokens {
+		r.drop(tok, e)
+		n++
+	}
+	return n
+}
+
+// drop removes tok, closes its Done channel and removes its lease when
+// tok was the last token. r.mu must be held.
+func (r *Registry) drop(tok string, e *entry) {
+	delete(r.byToken, tok)
+	delete(e.lease.tokens, tok)
+	close(e.done)
+	if len(e.lease.tokens) == 0 {
+		delete(r.leases, e.lease.id)
+	}
+}
+
+// Renew re-applies grants and bindings to the live tokens of the lease id
+// and extends them. Each token takes the grant with the same Env and the
+// binding of that grant's secret: Secret, Rules, Header and DenyPaths
+// become theirs, Expires becomes min(now+grant.TTL, Started+maxSession).
+// When any of them changes, the token's Done closes and a new one
 // replaces it, so requests in flight under the old scope end and new ones
 // are checked against the new rules; an unchanged scope keeps them open.
-// A token whose Env has no grant is dropped, and so is an expired one.
-// It returns the live count after the renew; ErrNoTokens when none is
-// left, and ErrMaxSession, with every token of task revoked, when now is
-// at or past Started+maxSession of any of its tokens, expired or not:
-// a renewed lease ends at that bound, so the check comes first.
-func (r *Registry) Renew(task string, grants []policy.Grant, maxSession time.Duration) (live int, err error) {
+// A token whose Env has no grant, or whose secret has no binding, is
+// dropped, and so is an expired one. It returns the earliest expiry of
+// the tokens left. Errors: ErrNoTokens when the lease is unknown or none
+// is left; ErrNotOwner when owner does not own it; ErrSelfLease for a
+// Self lease; ErrMaxSession, with the lease revoked, when now is at or
+// past Started+maxSession: a renewed lease ends at that bound, so the
+// check comes before the expiry of its tokens.
+func (r *Registry) Renew(id, owner string, grants []policy.Grant, bindings map[string]policy.Binding, maxSession time.Duration) (time.Time, error) {
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, e := range r.byToken {
-		if e.scope.Task == task && !now.Before(e.scope.Started.Add(maxSession)) {
-			r.revoke(task)
-			return 0, ErrMaxSession
-		}
+	l, ok := r.leases[id]
+	if !ok {
+		return time.Time{}, ErrNoTokens
 	}
-	for tok, e := range r.byToken {
-		if e.scope.Task != task {
-			continue
-		}
-		if !now.Before(e.scope.Expires) {
+	if l.owner != owner {
+		return time.Time{}, ErrNotOwner
+	}
+	if l.self {
+		return time.Time{}, ErrSelfLease
+	}
+	end := l.started.Add(maxSession)
+	if !now.Before(end) {
+		r.dropLease(l)
+		return time.Time{}, ErrMaxSession
+	}
+	var earliest time.Time
+	for tok, e := range l.tokens {
+		if !now.Before(e.expires) {
 			r.drop(tok, e)
 			continue
 		}
-		i := slices.IndexFunc(grants, func(g policy.Grant) bool { return g.Env == e.scope.Env })
+		i := slices.IndexFunc(grants, func(g policy.Grant) bool { return g.Env == e.env })
 		if i < 0 || grants[i].TTL <= 0 {
 			r.drop(tok, e)
 			continue
 		}
 		g := grants[i]
-		if e.scope.Secret != g.Secret || !sameRules(e.scope.Rules, g.Allow) {
+		b, ok := bindings[g.Secret]
+		if !ok {
+			r.drop(tok, e)
+			continue
+		}
+		if e.secret != g.Secret || e.header != b.Header || !slices.Equal(e.denyPaths, b.DenyPaths) || !sameRules(e.rules, g.Allow) {
 			close(e.done)
 			e.done = make(chan struct{})
-			e.scope.Done = e.done
 		}
-		e.scope.Secret = g.Secret
-		e.scope.Rules = cloneRules(g.Allow)
-		e.scope.Expires = now.Add(g.TTL)
-		if end := e.scope.Started.Add(maxSession); end.Before(e.scope.Expires) {
-			e.scope.Expires = end
+		e.secret, e.header = g.Secret, b.Header
+		e.denyPaths = slices.Clone(b.DenyPaths)
+		e.rules = cloneRules(g.Allow)
+		e.expires = now.Add(g.TTL)
+		if end.Before(e.expires) {
+			e.expires = end
 		}
-		live++
-	}
-	if live == 0 {
-		return 0, ErrNoTokens
-	}
-	return live, nil
-}
-
-// Project returns the project of task's tokens, false when the registry
-// holds none. Expired tokens that Prune has not dropped yet count, so a
-// renew in the seconds before that Prune still reports a session at its
-// limit as ErrMaxSession; after it, the same session gets ErrNoTokens.
-func (r *Registry) Project(task string) (string, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, e := range r.byToken {
-		if e.scope.Task == task {
-			return e.scope.Project, true
+		if earliest.IsZero() || e.expires.Before(earliest) {
+			earliest = e.expires
 		}
 	}
-	return "", false
+	if earliest.IsZero() {
+		return time.Time{}, ErrNoTokens
+	}
+	return earliest, nil
 }
 
 // Lookup returns the scope of tok, false when tok is unknown or expired.
-// The returned Rules are a copy the caller may modify.
+// Its slices are copies the caller may modify.
 func (r *Registry) Lookup(tok string) (Scope, bool) {
 	now := r.now()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	e, ok := r.byToken[tok]
-	if !ok || !now.Before(e.scope.Expires) {
+	if !ok || !now.Before(e.expires) {
 		return Scope{}, false
 	}
-	s := e.scope
-	s.Rules = cloneRules(s.Rules)
-	return s, true
+	l := e.lease
+	return Scope{
+		Lease: l.id, Owner: l.owner, ScopeName: l.scope, Env: e.env, Secret: e.secret,
+		Header: e.header, DenyPaths: slices.Clone(e.denyPaths), Presenters: slices.Clone(l.presenters),
+		Rules: cloneRules(e.rules), Self: l.self, Started: l.started, Expires: e.expires, Done: e.done,
+	}, true
 }
 
 // HostAllowed reports whether some live token has a rule for host.
 func (r *Registry) HostAllowed(host string) bool {
+	return r.hostAllowed(func(*lease) bool { return true }, host)
+}
+
+// HostAllowedFor reports whether some live token that presenter may
+// present has a rule for host.
+func (r *Registry) HostAllowedFor(presenter, host string) bool {
+	return r.hostAllowed(func(l *lease) bool { return slices.Contains(l.presenters, presenter) }, host)
+}
+
+// hostAllowed reports whether a live token of a lease that keep accepts
+// has a rule for host.
+func (r *Registry) hostAllowed(keep func(*lease) bool, host string) bool {
 	now := r.now()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, e := range r.byToken {
-		if !now.Before(e.scope.Expires) {
+		if !now.Before(e.expires) || !keep(e.lease) {
 			continue
 		}
-		for _, rule := range e.scope.Rules {
+		for _, rule := range e.rules {
 			if rule.Host == host {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// Leases returns the leases of owner that have a live token, sorted by
+// scope and then lease id.
+func (r *Registry) Leases(owner string) []LeaseInfo {
+	now := r.now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []LeaseInfo
+	for _, l := range r.leases {
+		if l.owner != owner {
+			continue
+		}
+		var earliest time.Time
+		for _, e := range l.tokens {
+			if now.Before(e.expires) && (earliest.IsZero() || e.expires.Before(earliest)) {
+				earliest = e.expires
+			}
+		}
+		if earliest.IsZero() {
+			continue
+		}
+		out = append(out, LeaseInfo{Lease: l.id, Scope: l.scope, Presenters: slices.Clone(l.presenters), Expires: earliest})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Scope != out[j].Scope {
+			return out[i].Scope < out[j].Scope
+		}
+		return out[i].Lease < out[j].Lease
+	})
+	return out
 }
 
 // Prune drops expired tokens, closes their Done channels and returns how
@@ -334,7 +506,7 @@ func (r *Registry) Prune() int {
 func (r *Registry) prune(now time.Time) int {
 	n := 0
 	for tok, e := range r.byToken {
-		if !now.Before(e.scope.Expires) {
+		if !now.Before(e.expires) {
 			r.drop(tok, e)
 			n++
 		}
@@ -342,13 +514,12 @@ func (r *Registry) prune(now time.Time) int {
 	return n
 }
 
-func newToken(prefix string) (string, error) {
-	if prefix == "" {
-		prefix = DefaultPrefix
-	}
-	b := make([]byte, tokenBytes)
+// randomID returns prefix followed by n bytes from crypto/rand in
+// base64.RawURLEncoding.
+func randomID(prefix string, n int) (string, error) {
+	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("read random token: %w", err)
+		return "", fmt.Errorf("read random id: %w", err)
 	}
 	return prefix + base64.RawURLEncoding.EncodeToString(b), nil
 }

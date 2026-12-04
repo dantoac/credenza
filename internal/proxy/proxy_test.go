@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -215,11 +216,31 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	return h
 }
 
+// mintSpec is a lease of owner, presented by owner, for scope example/app
+// with grants; each secret is bound to the hosts of its grant's rules.
+func mintSpec(owner string, grants []policy.Grant) token.MintSpec {
+	bindings := map[string]policy.Binding{}
+	for _, g := range grants {
+		b := bindings[g.Secret]
+		b.Header = "Authorization"
+		for _, r := range g.Allow {
+			if !slices.Contains(b.Hosts, r.Host) {
+				b.Hosts = append(b.Hosts, r.Host)
+			}
+		}
+		bindings[g.Secret] = b
+	}
+	return token.MintSpec{
+		Owner: owner, Scope: "example/app", Presenters: []string{owner},
+		Grants: grants, Bindings: bindings,
+	}
+}
+
 // mint returns the GH_TOKEN and CLAUDE_CODE_OAUTH_TOKEN tokens of a new
-// mint for task.
-func (h *harness) mint(task string) (gh, cl string) {
+// lease owned by owner.
+func (h *harness) mint(owner string) (gh, cl string) {
 	h.t.Helper()
-	issued, err := h.tokens.Mint(task, "example/app", h.grants)
+	_, _, issued, err := h.tokens.Mint(mintSpec(owner, h.grants))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -491,7 +512,7 @@ func TestProxyDenies(t *testing.T) {
 		{"revoked token", "GET", "https://api.github.com/repos/example/app/pulls", "",
 			func(h *harness) string {
 				tok, _ := h.mint("T9")
-				h.tokens.Revoke("T9")
+				h.tokens.RevokeOwner("T9")
 				return "token " + tok
 			}, nil, "token"},
 		{"expired token", "GET", "https://api.github.com/repos/example/app/pulls", "",
