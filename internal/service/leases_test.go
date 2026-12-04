@@ -1,0 +1,143 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestMintNeedsMintPerm(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.svc.Mint(as("worker-1"), MintRequest{Scope: "laptop-dev"})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Mint by a proxy-only client: %v, want ErrForbidden", err)
+	}
+	if ev := e.lastEvent(t, "mint"); ev.Decision != "deny" || ev.Actor != "worker-1" {
+		t.Fatalf("audit %+v, want deny by worker-1", ev)
+	}
+}
+
+func TestMintScopeNotInList(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "shared"})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Mint of a scope not in Mint: %v, want ErrForbidden", err)
+	}
+	ev := e.lastEvent(t, "mint")
+	if ev.Decision != "deny" || ev.Reason != "scope" || ev.Actor != "laptop" || ev.Scope != "shared" {
+		t.Fatalf("audit %+v, want deny reason scope by laptop for shared", ev)
+	}
+}
+
+func TestMintPresenterMustAccept(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.svc.Mint(as("backend"), MintRequest{Scope: "laptop-dev", Presenters: []string{"worker-1"}})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Mint for a presenter that does not accept backend: %v, want ErrForbidden", err)
+	}
+	if ev := e.lastEvent(t, "mint"); ev.Decision != "deny" || ev.Reason != "presenter" {
+		t.Fatalf("audit %+v, want deny reason presenter", ev)
+	}
+	// A presenter without proxy is refused the same way.
+	_, err = e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"backend"}})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Mint for a presenter without proxy: %v, want ErrForbidden", err)
+	}
+}
+
+func TestMintForAcceptingPresenter(t *testing.T) {
+	e := newEnv(t)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Tokens) != 1 || res.Tokens[0].Env != "EXAMPLE_TOKEN" {
+		t.Fatalf("tokens %+v, want one EXAMPLE_TOKEN", res.Tokens)
+	}
+	sc, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token)
+	if !ok || sc.Self || sc.ScopeName != "laptop-dev" || !slices.Equal(sc.Presenters, []string{"worker-1"}) {
+		t.Fatalf("lookup %+v %v, want laptop-dev for worker-1", sc, ok)
+	}
+	if !res.Expires.Equal(e.clock.Now().Add(time.Hour)) {
+		t.Fatalf("expires %v, want the grant TTL", res.Expires)
+	}
+	ev := e.lastEvent(t, "mint")
+	if ev.Decision != "allow" || ev.Lease != res.Lease || ev.Actor != "laptop" || ev.Secret != "example-token" {
+		t.Fatalf("audit %+v, want allow with the lease", ev)
+	}
+}
+
+func TestMintSelfNeedsProxyPerm(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.svc.Mint(as("backend"), MintRequest{Scope: "laptop-dev"})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("self Mint without proxy: %v, want ErrForbidden", err)
+	}
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"laptop"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token)
+	if !ok || !sc.Self {
+		t.Fatalf("lookup %+v %v, want a Self lease", sc, ok)
+	}
+	if !res.Expires.Equal(e.clock.Now().Add(DefaultMaxSelf)) {
+		t.Fatalf("expires %v, want now + DefaultMaxSelf", res.Expires)
+	}
+}
+
+func TestMintEnvs(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.svc.Mint(as("laptop"), MintRequest{Envs: []string{"A", "B", "C", "D"}}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("four envs: %v, want ErrUsage", err)
+	}
+	if _, err := e.svc.Mint(as("laptop"), MintRequest{Envs: []string{"MISSING"}}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("env with no grant: %v, want ErrForbidden", err)
+	}
+	if _, err := e.svc.Mint(as("laptop"), MintRequest{Envs: []string{"EXAMPLE_TOKEN"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenewRevokeByOtherIsNotFound(t *testing.T) {
+	e := newEnv(t)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Renew(as("backend"), res.Lease); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Renew by another client: %v, want ErrNotFound", err)
+	}
+	if err := e.svc.Revoke(as("backend"), res.Lease); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Revoke by another client: %v, want ErrNotFound", err)
+	}
+	if err := e.svc.Revoke(as("laptop"), "ls_unknown"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Revoke of an unknown lease: %v, want ErrNotFound", err)
+	}
+	e.clock.Add(time.Minute)
+	exp, err := e.svc.Renew(as("laptop"), res.Lease)
+	if err != nil || !exp.Equal(e.clock.Now().Add(time.Hour)) {
+		t.Fatalf("Renew by its owner: %v %v", exp, err)
+	}
+	if err := e.svc.Revoke(as("laptop"), res.Lease); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.svc.Leases(as("laptop")); len(got) != 0 {
+		t.Fatalf("leases after revoke: %+v", got)
+	}
+}
+
+func TestRenewSelfLeaseConflict(t *testing.T) {
+	e := newEnv(t)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Renew of a self lease: %v, want ErrConflict", err)
+	}
+}
