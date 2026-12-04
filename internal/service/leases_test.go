@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/store"
 )
 
@@ -321,5 +322,25 @@ func TestMintRacesScopeAndSecretChange(t *testing.T) {
 				t.Fatalf("%d leases minted under the old content survived", len(got))
 			}
 		})
+	}
+}
+
+// TestMintRacesSetScopes changes the scope through SetScopes while a Self
+// Mint of it is between its checks and the registry insert.
+func TestMintRacesSetScopes(t *testing.T) {
+	e := proxyBackend(t)
+	changed := exampleScope("example-token")
+	changed.Grants[0].Allow[0].Paths = []string{"/v1/"}
+	e.svc.CA.(*fakeCA).onCheck = func() {
+		set := map[string]policy.Scope{"pool/a": changed, "pool/b": exampleScope("example-token")}
+		if _, err := e.svc.SetScopes(as("backend"), set); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := e.svc.Mint(as("backend"), MintRequest{Scope: "pool/a"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Mint racing SetScopes: %v, want ErrConflict", err)
+	}
+	if got := e.svc.Tokens.Leases("backend"); len(got) != 0 {
+		t.Fatalf("%d leases minted under the old scope survived", len(got))
 	}
 }

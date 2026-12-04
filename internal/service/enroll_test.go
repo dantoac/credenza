@@ -28,7 +28,8 @@ func TestEnrollPendingBounded(t *testing.T) {
 	if _, err := e.svc.Enroll(newKey(t), addr); !errors.Is(err, ErrConflict) {
 		t.Fatalf("enroll beyond MaxPending: %v, want ErrConflict", err)
 	}
-	// A second enroll of a pending key refreshes it instead of adding.
+	// A second enroll of a pending key, from any address, changes
+	// nothing: it keeps its first address and its first time.
 	e.clock.Add(time.Minute)
 	if again, err := e.svc.Enroll(first, netip.MustParseAddr("192.0.2.21")); err != nil || again != fp {
 		t.Fatalf("re-enroll: %s %v", again, err)
@@ -36,17 +37,17 @@ func TestEnrollPendingBounded(t *testing.T) {
 	if n := len(e.svc.Pending()); n != MaxPending {
 		t.Fatalf("pending %d, want %d", n, MaxPending)
 	}
-	ev := e.lastEvent(t, "enroll")
-	if ev.Addr != "192.0.2.21" || ev.Decision != "allow" {
-		t.Fatalf("audit %+v", ev)
+	var got PendingInfo
+	for _, pi := range e.svc.Pending() {
+		if pi.Fingerprint == fp {
+			got = pi
+		}
 	}
-	// The others expire; the refreshed one lives a minute longer.
+	if got.Addr != addr || !got.Since.Equal(e.clock.Now().Add(-time.Minute)) {
+		t.Fatalf("pending %+v, want its first address and time", got)
+	}
+	// A re-enroll never extends the expiry: all expire together.
 	e.clock.Add(PendingTTL - time.Minute)
-	p := e.svc.Pending()
-	if len(p) != 1 || p[0].Fingerprint != fp || p[0].Addr != netip.MustParseAddr("192.0.2.21") {
-		t.Fatalf("pending after expiry %+v, want only the refreshed key", p)
-	}
-	e.clock.Add(time.Minute)
 	if len(e.svc.Pending()) != 0 {
 		t.Fatal("pending key outlived PendingTTL")
 	}
@@ -84,7 +85,7 @@ func TestEnrollAuditBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The same key from the same address refreshes without a new line.
+	// The same key from the same address writes no new line.
 	for range 5 {
 		if _, err := e.svc.Enroll(first, addr); err != nil {
 			t.Fatal(err)
@@ -93,12 +94,14 @@ func TestEnrollAuditBounded(t *testing.T) {
 	if n := e.count(t, "enroll", "allow"); n != 1 {
 		t.Fatalf("%d allow lines after re-enrolls from one address, want 1", n)
 	}
-	// From another address it is written again.
-	if _, err := e.svc.Enroll(first, netip.MustParseAddr("192.0.2.21")); err != nil {
-		t.Fatal(err)
+	// Alternating addresses writes nothing either.
+	for _, a := range []string{"192.0.2.21", "198.51.100.7", "192.0.2.21"} {
+		if _, err := e.svc.Enroll(first, netip.MustParseAddr(a)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if n := e.count(t, "enroll", "allow"); n != 2 {
-		t.Fatalf("%d allow lines after a new address, want 2", n)
+	if n := e.count(t, "enroll", "allow"); n != 1 {
+		t.Fatalf("%d allow lines after re-enrolls from other addresses, want 1", n)
 	}
 	for range MaxPending - 1 {
 		if _, err := e.svc.Enroll(newKey(t), addr); err != nil {

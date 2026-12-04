@@ -36,14 +36,14 @@ type pendingKey struct {
 }
 
 // Enroll records pub, sent from addr, as waiting for approval and returns
-// its fingerprint. A key already pending is refreshed: its address and
-// time become these. A pending key expires PendingTTL after its last
-// enroll; with MaxPending keys pending, a new one is ErrConflict. A key
-// that already belongs to a client adds nothing. The audit event
-// "enroll" carries addr and the fingerprint. Enroll is not
-// authenticated, so the audit lines it writes are bounded: a refresh from
-// the same address writes none, and the deny "full" is written once each
-// time the set fills, not once per refused key.
+// its fingerprint. A pending key keeps the address and time of its first
+// enroll and expires PendingTTL after it: a re-enroll, from any address,
+// changes nothing and only returns the fingerprint. With MaxPending keys
+// pending, a new one is ErrConflict. A key that already belongs to a
+// client adds nothing. The audit event "enroll" carries addr and the
+// fingerprint. Enroll is not authenticated, so the audit lines it writes
+// are bounded: one per key that becomes pending, and one deny "full" each
+// time the set fills, not one per refused key.
 func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", usage("public key is %d bytes, want %d", len(pub), ed25519.PublicKeySize)
@@ -56,13 +56,14 @@ func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error)
 	now := s.now()
 	s.enrollMu.Lock()
 	s.prunePending(now)
-	old, known := s.pending[fp]
+	_, known := s.pending[fp]
 	full := !known && len(s.pending) >= MaxPending
-	quiet := known && old.addr == addr
-	if full {
+	quiet := known
+	switch {
+	case full:
 		quiet = s.fullLogged
 		s.fullLogged = true
-	} else {
+	case !known:
 		if s.pending == nil {
 			s.pending = map[string]pendingKey{}
 		}
