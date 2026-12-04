@@ -8,11 +8,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
 )
 
 func TestMain(m *testing.M) {
@@ -20,15 +24,41 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+const testKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
 func sampleData() *Data {
 	return &Data{
-		Version: 1,
-		Secrets: map[string]string{"github-app": "ghp_example", "claude.oauth_1": "sk-example"},
-		CA:      &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "-----BEGIN PRIVATE KEY-----\n"},
+		Version:  3,
+		Identity: &Identity{KeyPEM: "EXAMPLE-NOT-A-KEY-1"},
+		CA:       &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-2"},
+		Secrets: map[string]Secret{
+			"example": {
+				Value:   "EXAMPLE-NOT-A-SECRET-1",
+				Binding: policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization", DenyPaths: []string{"/admin/"}},
+			},
+		},
+		Scopes: map[string]policy.Scope{
+			"laptop-dev": {Grants: []policy.Grant{{
+				Env:     "EXAMPLE_TOKEN",
+				Secret:  "example",
+				TTLText: "1h",
+				Allow:   []policy.Rule{{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{"/repos/"}}},
+			}}},
+		},
+		Clients: map[string]client.Client{
+			"laptop": {
+				Key:          testKey,
+				Perms:        []client.Perm{client.Mint},
+				From:         []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+				Mint:         []string{"laptop-dev"},
+				DefaultScope: "laptop-dev",
+				CreatedBy:    "owner",
+			},
+		},
 	}
 }
 
-func TestSealOpenRoundTrip(t *testing.T) {
+func TestSealOpenV3RoundTrip(t *testing.T) {
 	want := sampleData()
 	blob, err := Seal(want, "right passphrase", MinIterations)
 	if err != nil {
@@ -44,7 +74,7 @@ func TestSealOpenRoundTrip(t *testing.T) {
 }
 
 func TestOpenWrongPassphrase(t *testing.T) {
-	blob, err := Seal(&Data{Version: 1, Secrets: map[string]string{"gh": "CANARY-VALUE"}}, "right passphrase", MinIterations)
+	blob, err := Seal(&Data{Version: 3, Secrets: map[string]Secret{"gh": {Value: "CANARY-VALUE"}}}, "right passphrase", MinIterations)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +103,7 @@ func TestOpenTampered(t *testing.T) {
 		wrongPass bool
 		errSubstr string
 	}{
-		{"magic", flip(0), false, "not a broker store"},
+		{"magic", flip(0), false, "not a credenza store"},
 		{"version", flip(4), false, "format version"},
 		{"iterations", flip(8), true, ""},
 		{"salt", flip(9), true, ""},
@@ -120,9 +150,9 @@ func TestOpenDataContents(t *testing.T) {
 		plain     string
 		errSubstr string
 	}{
-		{"data version 2", `{"version":2,"secrets":{}}`, "data version 2"},
-		{"invalid json", `{"version":1,"secrets":{"gh":CANARY-VALUE}}`, "cannot decode"},
-		{"null secrets", `{"version":1,"secrets":null}`, ""},
+		{"data version 1", `{"version":1,"secrets":{}}`, "data version 1"},
+		{"invalid json", `{"version":3,"secrets":{"gh":{"value":CANARY-VALUE}}}`, "cannot decode"},
+		{"null maps", `{"version":3,"secrets":null,"scopes":null,"clients":null}`, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,8 +161,8 @@ func TestOpenDataContents(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if d.Secrets == nil || len(d.Secrets) != 0 {
-					t.Fatalf("Secrets = %#v, want an empty map", d.Secrets)
+				if d.Secrets == nil || len(d.Secrets) != 0 || d.Scopes == nil || len(d.Scopes) != 0 || d.Clients == nil || len(d.Clients) != 0 {
+					t.Fatalf("maps = %#v %#v %#v, want empty maps", d.Secrets, d.Scopes, d.Clients)
 				}
 				return
 			}
@@ -154,7 +184,7 @@ func TestSealRejects(t *testing.T) {
 		errSubstr string
 	}{
 		{"nil data", nil, MinIterations, "nil"},
-		{"version 0", &Data{Secrets: map[string]string{}}, MinIterations, "version 1"},
+		{"version 0", &Data{}, MinIterations, "version 3"},
 		{"iterations below min", sampleData(), MinIterations - 1, "iterations"},
 		{"iterations above max", sampleData(), MaxIterations + 1, "iterations"},
 	}
@@ -217,7 +247,7 @@ func TestOpenIterationBounds(t *testing.T) {
 func TestSaveAtomicAndMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.enc")
-	first := &Data{Version: 1, Secrets: map[string]string{"a": "1"}}
+	first := &Data{Version: 3, Secrets: map[string]Secret{"a": {Value: "EXAMPLE-NOT-A-SECRET-2"}}, Scopes: map[string]policy.Scope{}, Clients: map[string]client.Client{}}
 	second := sampleData()
 	for _, d := range []*Data{first, second} {
 		if err := Save(path, d, "right passphrase"); err != nil {
@@ -312,5 +342,86 @@ func TestValidSecretName(t *testing.T) {
 		if got := ValidSecretName(tt.name); got != tt.want {
 			t.Errorf("ValidSecretName(%q) = %v, want %v", tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestOpenLegacyMagic(t *testing.T) {
+	blob := append([]byte("FBST"), make([]byte, headerSize+tagSize)...)
+	_, err := Open(blob, "right passphrase")
+	if !errors.Is(err, ErrLegacy) {
+		t.Fatalf("got %v, want ErrLegacy", err)
+	}
+	if err.Error() != "store is from credenza 2; run credenza migrate" {
+		t.Fatalf("message %q", err)
+	}
+	if _, err := Open([]byte("FBST"), "right passphrase"); !errors.Is(err, ErrLegacy) {
+		t.Fatalf("short legacy blob: got %v, want ErrLegacy", err)
+	}
+}
+
+func TestValidateAcceptsSample(t *testing.T) {
+	if err := sampleData().Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidateRejectsDanglingRefs(t *testing.T) {
+	tests := []struct {
+		name      string
+		edit      func(d *Data)
+		errSubstr string
+	}{
+		{"mint", func(d *Data) { c := d.Clients["laptop"]; c.Mint = []string{"nope"}; d.Clients["laptop"] = c }, `scope "nope"`},
+		{"default scope", func(d *Data) { c := d.Clients["laptop"]; c.DefaultScope = "nope"; d.Clients["laptop"] = c }, `scope "nope"`},
+		{"scope secrets", func(d *Data) {
+			c := d.Clients["laptop"]
+			c.Perms = append(c.Perms, client.Scopes)
+			c.ScopeSecrets = []string{"nope"}
+			d.Clients["laptop"] = c
+		}, `secret "nope"`},
+		{"accept", func(d *Data) { c := d.Clients["laptop"]; c.Accept = []string{"worker-1"}; d.Clients["laptop"] = c }, `client "worker-1"`},
+		{"scope secret", func(d *Data) { delete(d.Secrets, "example") }, `secret "example" does not exist`},
+		{"secret name", func(d *Data) { d.Secrets["Bad"] = Secret{Value: "x", Binding: policy.Binding{Header: "Authorization"}} }, `secret name "Bad"`},
+		{"secret binding", func(d *Data) { d.Secrets["other"] = Secret{Value: "x"} }, "header"},
+		{"scope name", func(d *Data) { d.Scopes["/bad"] = d.Scopes["laptop-dev"] }, `scope name "/bad"`},
+		{"client name", func(d *Data) { d.Clients["owner"] = client.Client{} }, `client name "owner"`},
+		{"client record", func(d *Data) { c := d.Clients["laptop"]; c.Direct = true; d.Clients["laptop"] = c }, "direct"},
+		{"version", func(d *Data) { d.Version = 1 }, "version"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := sampleData()
+			tt.edit(d)
+			err := d.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.errSubstr) {
+				t.Fatalf("got %v, want an error containing %q", err, tt.errSubstr)
+			}
+		})
+	}
+}
+
+func TestCloneIsDeep(t *testing.T) {
+	d := sampleData()
+	c := d.Clone()
+	if !reflect.DeepEqual(c, d) {
+		t.Fatalf("clone differs: %+v", c)
+	}
+	c.Identity.KeyPEM = "changed"
+	c.CA.KeyPEM = "changed"
+	s := c.Secrets["example"]
+	s.Hosts[0] = "changed.example.com"
+	s.DenyPaths[0] = "/changed/"
+	c.Scopes["laptop-dev"].Grants[0].Allow[0].Paths[0] = "/changed/"
+	c.Scopes["laptop-dev"].Grants[0].Allow[0].Methods[0] = "PUT"
+	cl := c.Clients["laptop"]
+	cl.Mint[0] = "changed"
+	cl.Perms[0] = client.Proxy
+	cl.From[0] = netip.MustParsePrefix("198.51.100.0/24")
+	c.Secrets["new"] = Secret{}
+	if !reflect.DeepEqual(d, sampleData()) {
+		t.Fatalf("original changed through the clone: %+v", d)
+	}
+	if (*Data)(nil).Clone() != nil {
+		t.Fatal("nil clone is not nil")
 	}
 }

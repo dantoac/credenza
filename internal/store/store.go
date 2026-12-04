@@ -1,12 +1,13 @@
 // Copyright (C) 2026 Daniel Aguayo
 // SPDX-License-Identifier: Apache-2.0
 
-// Package store keeps the secrets and the CA in one file
-// encrypted with AES-256-GCM under a PBKDF2-HMAC-SHA256 key.
+// Package store keeps the server identity, the CA, the secrets with their
+// bindings, the scopes and the clients in one file encrypted with
+// AES-256-GCM under a PBKDF2-HMAC-SHA256 key.
 //
 // File layout (big endian); the 37 header bytes are the GCM additional data:
 //
-//	0   4  magic "FBST"
+//	0   4  magic "CRZS"
 //	4   1  format version 1
 //	5   4  PBKDF2 iterations (uint32)
 //	9   16 salt
@@ -25,18 +26,37 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync"
 	"syscall"
+
+	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
 )
 
 // Data is the plaintext content of the store.
 type Data struct {
-	Version int               `json:"version"` // 1
-	Secrets map[string]string `json:"secrets"`
-	CA      *CA               `json:"ca,omitempty"`
+	Version  int                      `json:"version"` // 3
+	Identity *Identity                `json:"identity,omitempty"`
+	CA       *CA                      `json:"ca,omitempty"`
+	Secrets  map[string]Secret        `json:"secrets"`
+	Scopes   map[string]policy.Scope  `json:"scopes"`
+	Clients  map[string]client.Client `json:"clients"`
+}
+
+// Identity holds the server's Ed25519 private key as PKCS#8 PEM.
+type Identity struct {
+	KeyPEM string `json:"key_pem"`
+}
+
+// Secret is a secret value and the binding that says where it may be sent.
+type Secret struct {
+	Value string `json:"value"`
+	policy.Binding
 }
 
 // CA holds the CA certificate and private key in PEM form.
@@ -57,10 +77,13 @@ var DefaultIterations = 600_000
 // wrong passphrase and a modified file look the same.
 var ErrWrongPassphrase = errors.New("wrong passphrase or corrupted store")
 
+// ErrLegacy is returned by Open for a store written by credenza 2.
+var ErrLegacy = errors.New("store is from credenza 2; run credenza migrate")
+
 const (
-	magic         = "FBST"
+	magic         = "CRZS"
 	formatVersion = 1
-	dataVersion   = 1
+	dataVersion   = 3
 	saltSize      = 16
 	nonceSize     = 12
 	tagSize       = 16
@@ -82,7 +105,7 @@ func Seal(d *Data, passphrase string, iter int) ([]byte, error) {
 		return nil, errors.New("store data is nil")
 	}
 	if d.Version != dataVersion {
-		return nil, errors.New("store data must have version 1")
+		return nil, fmt.Errorf("store data must have version %d", dataVersion)
 	}
 	if err := checkIterations(int64(iter)); err != nil {
 		return nil, err
@@ -110,15 +133,47 @@ func Seal(d *Data, passphrase string, iter int) ([]byte, error) {
 }
 
 // Open decrypts a blob made by Seal. Any authentication failure returns
-// ErrWrongPassphrase without a cause.
+// ErrWrongPassphrase without a cause. A credenza 2 store returns ErrLegacy.
 func Open(blob []byte, passphrase string) (*Data, error) {
+	if bytes.HasPrefix(blob, []byte(magicV2)) {
+		return nil, ErrLegacy
+	}
+	plain, err := open(blob, magic, formatVersion, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(plain)
+
+	var d Data
+	if err := json.Unmarshal(plain, &d); err != nil {
+		// The cause text could quote plaintext bytes.
+		return nil, errors.New("cannot decode store data")
+	}
+	if d.Version != dataVersion {
+		return nil, fmt.Errorf("unsupported store data version %d", d.Version)
+	}
+	if d.Secrets == nil {
+		d.Secrets = map[string]Secret{}
+	}
+	if d.Scopes == nil {
+		d.Scopes = map[string]policy.Scope{}
+	}
+	if d.Clients == nil {
+		d.Clients = map[string]client.Client{}
+	}
+	return &d, nil
+}
+
+// open checks the header of blob against magic and version and returns
+// the decrypted payload, which the caller clears.
+func open(blob []byte, magic string, version byte, passphrase string) ([]byte, error) {
 	if len(blob) < headerSize+tagSize {
 		return nil, errors.New("store file too short")
 	}
 	if !bytes.Equal(blob[:4], []byte(magic)) {
-		return nil, errors.New("not a broker store file")
+		return nil, errors.New("not a credenza store file")
 	}
-	if blob[4] != formatVersion {
+	if blob[4] != version {
 		return nil, fmt.Errorf("unsupported store format version %d", blob[4])
 	}
 	iter := binary.BigEndian.Uint32(blob[5:9])
@@ -134,20 +189,131 @@ func Open(blob []byte, passphrase string) (*Data, error) {
 	if err != nil {
 		return nil, ErrWrongPassphrase
 	}
-	defer clear(plain)
+	return plain, nil
+}
 
-	var d Data
-	if err := json.Unmarshal(plain, &d); err != nil {
-		// The cause text could quote plaintext bytes.
-		return nil, errors.New("cannot decode store data")
-	}
+// Validate checks names, secret bindings, scopes against the secrets,
+// client records, and that every scope, secret and client a client names
+// exists. Validating a scope also sets its grants' TTL.
+func (d *Data) Validate() error {
 	if d.Version != dataVersion {
-		return nil, fmt.Errorf("unsupported store data version %d", d.Version)
+		return fmt.Errorf("store data must have version %d", dataVersion)
 	}
-	if d.Secrets == nil {
-		d.Secrets = map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(d.Secrets)) {
+		if !ValidSecretName(name) {
+			return fmt.Errorf("invalid secret name %q", name)
+		}
+		if err := d.Secrets[name].Binding.Validate(); err != nil {
+			return fmt.Errorf("secret %q: %w", name, err)
+		}
 	}
-	return &d, nil
+	binding := func(name string) (policy.Binding, bool) {
+		s, ok := d.Secrets[name]
+		return s.Binding, ok
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Scopes)) {
+		if !policy.ValidScopeName(name) {
+			return fmt.Errorf("invalid scope name %q", name)
+		}
+		s := d.Scopes[name]
+		if err := s.Validate(binding); err != nil {
+			return fmt.Errorf("scope %q: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Clients)) {
+		if !client.ValidName(name) {
+			return fmt.Errorf("invalid client name %q", name)
+		}
+		c := d.Clients[name]
+		if err := c.Validate(); err != nil {
+			return fmt.Errorf("client %q: %w", name, err)
+		}
+		for _, s := range c.Mint {
+			if _, ok := d.Scopes[s]; !ok {
+				return fmt.Errorf("client %q: mint: scope %q does not exist", name, s)
+			}
+		}
+		if c.DefaultScope != "" {
+			if _, ok := d.Scopes[c.DefaultScope]; !ok {
+				return fmt.Errorf("client %q: default_scope: scope %q does not exist", name, c.DefaultScope)
+			}
+		}
+		for _, s := range c.ScopeSecrets {
+			if _, ok := d.Secrets[s]; !ok {
+				return fmt.Errorf("client %q: scope_secrets: secret %q does not exist", name, s)
+			}
+		}
+		for _, a := range c.Accept {
+			if _, ok := d.Clients[a]; !ok {
+				return fmt.Errorf("client %q: accept: client %q does not exist", name, a)
+			}
+		}
+	}
+	return nil
+}
+
+// Clone returns a deep copy of d; nothing in the copy shares memory with d.
+func (d *Data) Clone() *Data {
+	if d == nil {
+		return nil
+	}
+	c := &Data{Version: d.Version}
+	if d.Identity != nil {
+		id := *d.Identity
+		c.Identity = &id
+	}
+	if d.CA != nil {
+		ca := *d.CA
+		c.CA = &ca
+	}
+	if d.Secrets != nil {
+		c.Secrets = make(map[string]Secret, len(d.Secrets))
+		for k, s := range d.Secrets {
+			s.Hosts = slices.Clone(s.Hosts)
+			s.DenyPaths = slices.Clone(s.DenyPaths)
+			c.Secrets[k] = s
+		}
+	}
+	if d.Scopes != nil {
+		c.Scopes = make(map[string]policy.Scope, len(d.Scopes))
+		for k, s := range d.Scopes {
+			c.Scopes[k] = cloneScope(s)
+		}
+	}
+	if d.Clients != nil {
+		c.Clients = make(map[string]client.Client, len(d.Clients))
+		for k, cl := range d.Clients {
+			cl.Perms = slices.Clone(cl.Perms)
+			cl.From = slices.Clone(cl.From)
+			cl.Mint = slices.Clone(cl.Mint)
+			cl.Accept = slices.Clone(cl.Accept)
+			cl.ScopeSecrets = slices.Clone(cl.ScopeSecrets)
+			c.Clients[k] = cl
+		}
+	}
+	return c
+}
+
+func cloneScope(s policy.Scope) policy.Scope {
+	if s.Grants == nil {
+		return s
+	}
+	grants := make([]policy.Grant, len(s.Grants))
+	for i, g := range s.Grants {
+		g.Unset = slices.Clone(g.Unset)
+		g.LocalLogin = slices.Clone(g.LocalLogin)
+		if g.Allow != nil {
+			rules := make([]policy.Rule, len(g.Allow))
+			for j, r := range g.Allow {
+				r.Methods = slices.Clone(r.Methods)
+				r.Paths = slices.Clone(r.Paths)
+				rules[j] = r
+			}
+			g.Allow = rules
+		}
+		grants[i] = g
+	}
+	return policy.Scope{Grants: grants}
 }
 
 func checkIterations(iter int64) error {
