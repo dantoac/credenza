@@ -165,12 +165,12 @@ func (c *NonceCache) Use(fp, nonce string, now time.Time) bool {
 	k := fp + "\x00" + nonce
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if at, ok := c.seen[k]; ok && now.Sub(at) < 2*Window {
+	if at, ok := c.seen[k]; ok && now.Sub(at) <= 2*Window {
 		return false
 	}
 	if _, ok := c.seen[k]; !ok && len(c.seen) >= c.max {
 		for key, at := range c.seen {
-			if now.Sub(at) >= 2*Window {
+			if now.Sub(at) > 2*Window {
 				delete(c.seen, key)
 			}
 		}

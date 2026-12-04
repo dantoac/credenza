@@ -259,8 +259,26 @@ func TestNonceCache(t *testing.T) {
 	if !c.Use("other", "a", t0) {
 		t.Fatal("same nonce for another key must be independent")
 	}
-	if !c.Use("k", "a", t0.Add(2*Window)) {
+	if c.Use("k", "a", t0.Add(2*Window)) {
+		t.Fatal("repeat at exactly 2*Window accepted")
+	}
+	if !c.Use("k", "a", t0.Add(2*Window+time.Second)) {
 		t.Fatal("expired nonce rejected")
+	}
+}
+
+// A request signed at T passes the time check at T-Window and at T+Window, so
+// its replay must still be refused when the two uses are exactly 2*Window apart.
+func TestVerifyReplayAtWindowBoundary(t *testing.T) {
+	pub, priv := newKey(t)
+	r := signed(t, priv, nil, t0)
+	nonces := NewNonceCache(8)
+	if _, err := Verify(r, nil, lookup(pub), serverFP, t0.Add(-Window), nonces); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Verify(r, nil, lookup(pub), serverFP, t0.Add(Window), nonces)
+	if !errors.Is(err, ErrReplay) {
+		t.Fatalf("got %v, want ErrReplay", err)
 	}
 }
 
