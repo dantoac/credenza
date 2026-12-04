@@ -27,6 +27,8 @@ const (
 	maxBody = 256 << 10
 	// nonceCapacity is the size of the shared nonce cache.
 	nonceCapacity = 4096
+	// pendingNonceCapacity is the size of the nonce cache of pending keys.
+	pendingNonceCapacity = 256
 
 	headerTimeout  = 10 * time.Second
 	readTimeout    = 30 * time.Second
@@ -55,9 +57,12 @@ type Server struct {
 	svc    *service.Service
 	fp     string // the server's own fingerprint, part of every signature
 	nonces *sign.NonceCache
-	conns  *conns
-	enroll *rateLimiter
-	slots  *clientSlots
+	// pendingNonces serves the keys still pending, which anyone can
+	// create by enrolling, so they cannot fill nonces.
+	pendingNonces *sign.NonceCache
+	conns         *conns
+	enroll        *rateLimiter
+	slots         *clientSlots
 
 	network *http.Server
 	admin   *http.Server
@@ -79,13 +84,14 @@ func New(cfg Config) *Server {
 		cfg.MaxPerClient = defaultMaxPerClient
 	}
 	s := &Server{
-		cfg:    cfg,
-		svc:    cfg.Service,
-		fp:     sign.Fingerprint(cfg.Identity.Public().(ed25519.PublicKey)),
-		nonces: sign.NewNonceCache(nonceCapacity),
-		conns:  newConns(cfg.MaxUnauth, cfg.MaxUnauthPerIP),
-		enroll: newRateLimiter(enrollRate, enrollPer, enrollBurst),
-		slots:  newClientSlots(cfg.MaxPerClient),
+		cfg:           cfg,
+		svc:           cfg.Service,
+		fp:            sign.Fingerprint(cfg.Identity.Public().(ed25519.PublicKey)),
+		nonces:        sign.NewNonceCache(nonceCapacity),
+		pendingNonces: sign.NewNonceCache(pendingNonceCapacity),
+		conns:         newConns(cfg.MaxUnauth, cfg.MaxUnauthPerIP),
+		enroll:        newRateLimiter(enrollRate, enrollPer, enrollBurst),
+		slots:         newClientSlots(cfg.MaxPerClient),
 	}
 	s.network = s.httpServer(s.networkRoutes())
 	s.network.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
@@ -95,6 +101,13 @@ func New(cfg Config) *Server {
 			}
 		}
 		return ctx
+	}
+	s.network.ConnState = func(c net.Conn, st http.ConnState) {
+		if tc, ok := c.(*tls.Conn); ok {
+			if t, ok := tc.NetConn().(*trackedConn); ok {
+				s.conns.setState(t, st)
+			}
+		}
 	}
 	s.admin = s.httpServer(s.adminRoutes())
 	return s

@@ -40,12 +40,16 @@ func (s *Server) signed(h signedHandler) http.Handler {
 			s.fail(w, err)
 			return
 		}
-		var name string
-		fp, err := sign.Verify(r, body, func(fp string) (ed25519.PublicKey, bool) {
-			pub, n, ok := s.svc.KeyFor(fp)
-			name = n
-			return pub, ok
-		}, s.fp, s.now(), s.nonces)
+		// The key is looked up once, before Verify, to pick the nonce
+		// cache: a pending key never takes a nonce of the shared one.
+		pub, name, known := s.svc.KeyFor(r.Header.Get(sign.HeaderKey))
+		nonces := s.nonces
+		if name == "" {
+			nonces = s.pendingNonces
+		}
+		fp, err := sign.Verify(r, body, func(string) (ed25519.PublicKey, bool) {
+			return pub, known
+		}, s.fp, s.now(), nonces)
 		if err != nil {
 			s.fail(w, err)
 			return
@@ -57,7 +61,7 @@ func (s *Server) signed(h signedHandler) http.Handler {
 			return
 		}
 		c, ok := s.svc.State.View().Clients[name]
-		if pub, err := c.PublicKey(); !ok || err != nil || sign.Fingerprint(pub) != fp {
+		if stored, err := c.PublicKey(); !ok || err != nil || sign.Fingerprint(stored) != fp {
 			// The client was removed or rekeyed after the key lookup.
 			s.fail(w, sign.ErrUnknownKey)
 			return

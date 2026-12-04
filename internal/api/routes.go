@@ -32,7 +32,14 @@ func (s *Server) networkRoutes() http.Handler {
 	mux.Handle("PUT /v1/scopes", s.signed(s.setScopes))
 	mux.Handle("PUT /v1/hosts", s.signed(s.setHosts))
 	mux.Handle("POST /v1/hosts/{name}/rekey", s.signed(s.rekeyHost))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// An unauthenticated connection past its lifetime ends after this
+		// response.
+		if tc, ok := r.Context().Value(connKey{}).(*trackedConn); ok && s.conns.expired(tc) {
+			w.Header().Set("Connection", "close")
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // adminRoutes are the routes of the admin socket, all under /v1/admin/;

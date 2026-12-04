@@ -6,6 +6,7 @@ package api
 import (
 	"maps"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync"
 	"time"
@@ -25,9 +26,25 @@ const (
 	enrollPer   = time.Minute
 	enrollBurst = 5
 	// maxBuckets bounds the limiter's memory; full buckets are dropped
-	// first.
+	// first, then the least recently used.
 	maxBuckets = 4096
 )
+
+// unauthLifetime is how long a connection may stay unauthenticated: past
+// it, the connection is closed when idle and after the response in
+// progress, so unsigned keep-alive requests cannot hold a slot. A client
+// polling while pending reconnects. A variable for tests.
+var unauthLifetime = 30 * time.Second
+
+// limitKey is what the per-IP limits count: the address for IPv4, its
+// /64 for IPv6, since one host commonly holds a whole /64.
+func limitKey(a netip.Addr) netip.Prefix {
+	if a.Is4() {
+		return netip.PrefixFrom(a, 32)
+	}
+	p, _ := a.Prefix(64)
+	return p
+}
 
 // remoteIP returns the IP of a "host:port" remote address, without IPv6
 // zone and with an IPv4-mapped address unmapped, as client.AllowsAddr
@@ -41,38 +58,71 @@ func remoteIP(s string) (netip.Addr, bool) {
 }
 
 // conns tracks the open network connections. A connection holds an
-// unauthenticated slot, in total and for its IP, until a request on it
-// is signed by an approved client; it then records that client, so
-// closeClient can find it.
+// unauthenticated slot, in total and for its IP (see limitKey), until a
+// request on it is signed by an approved client; it then records that
+// client, so closeClient can find it. An unauthenticated connection lives
+// at most unauthLifetime.
 type conns struct {
 	maxUnauth, maxUnauthPerIP int
 
 	mu       sync.Mutex
 	unauth   int
-	unauthIP map[netip.Addr]int
+	unauthIP map[netip.Prefix]int
 	open     map[*trackedConn]struct{}
 }
 
 func newConns(maxUnauth, maxUnauthPerIP int) *conns {
 	return &conns{
 		maxUnauth: maxUnauth, maxUnauthPerIP: maxUnauthPerIP,
-		unauthIP: map[netip.Addr]int{}, open: map[*trackedConn]struct{}{},
+		unauthIP: map[netip.Prefix]int{}, open: map[*trackedConn]struct{}{},
 	}
 }
 
 // add registers c with an unauthenticated slot, or reports false when
-// the limits are reached.
+// the limits are reached. Past unauthLifetime, c is closed if it is
+// still unauthenticated and not serving a request.
 func (t *conns) add(c *trackedConn) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.unauth >= t.maxUnauth || t.unauthIP[c.addr] >= t.maxUnauthPerIP {
+	key := limitKey(c.addr)
+	if t.unauth >= t.maxUnauth || t.unauthIP[key] >= t.maxUnauthPerIP {
 		return false
 	}
 	t.unauth++
-	t.unauthIP[c.addr]++
+	t.unauthIP[key]++
 	c.unauth = true
+	c.expires = time.Now().Add(unauthLifetime)
 	t.open[c] = struct{}{}
+	time.AfterFunc(unauthLifetime, func() {
+		if t.expired(c) && !t.active(c) {
+			c.Close()
+		}
+	})
 	return true
+}
+
+// expired reports whether c is still unauthenticated past its lifetime.
+func (t *conns) expired(c *trackedConn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return c.unauth && !time.Now().Before(c.expires)
+}
+
+func (t *conns) active(c *trackedConn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return c.busy
+}
+
+// setState follows net/http's connection states: an expired
+// unauthenticated connection is closed as soon as it is idle.
+func (t *conns) setState(c *trackedConn, st http.ConnState) {
+	t.mu.Lock()
+	c.busy = st == http.StateActive
+	t.mu.Unlock()
+	if st == http.StateIdle && t.expired(c) {
+		c.Close()
+	}
 }
 
 // releaseLocked frees the unauthenticated slot of c. t.mu must be held.
@@ -82,8 +132,9 @@ func (t *conns) releaseLocked(c *trackedConn) {
 	}
 	c.unauth = false
 	t.unauth--
-	if t.unauthIP[c.addr]--; t.unauthIP[c.addr] <= 0 {
-		delete(t.unauthIP, c.addr)
+	key := limitKey(c.addr)
+	if t.unauthIP[key]--; t.unauthIP[key] <= 0 {
+		delete(t.unauthIP, key)
 	}
 }
 
@@ -146,16 +197,18 @@ func (l *limitListener) Accept() (net.Conn, error) {
 	}
 }
 
-// trackedConn is a network connection known to conns. unauth and client
-// are guarded by conns.mu.
+// trackedConn is a network connection known to conns. The fields after
+// once are guarded by conns.mu.
 type trackedConn struct {
 	net.Conn
 	addr  netip.Addr
 	conns *conns
 	once  sync.Once
 
-	unauth bool
-	client string
+	unauth  bool
+	expires time.Time // end of the unauthenticated lifetime
+	busy    bool      // serving a request
+	client  string
 }
 
 func (c *trackedConn) Close() error {
@@ -164,13 +217,13 @@ func (c *trackedConn) Close() error {
 	return err
 }
 
-// rateLimiter is a token bucket per remote IP.
+// rateLimiter is a token bucket per remote IP (see limitKey).
 type rateLimiter struct {
 	rate  float64 // tokens per second
 	burst float64
 
 	mu      sync.Mutex
-	buckets map[netip.Addr]*bucket
+	buckets map[netip.Prefix]*bucket
 }
 
 type bucket struct {
@@ -183,25 +236,27 @@ type bucket struct {
 func newRateLimiter(n int, per time.Duration, burst int) *rateLimiter {
 	return &rateLimiter{
 		rate: float64(n) / per.Seconds(), burst: float64(burst),
-		buckets: map[netip.Addr]*bucket{},
+		buckets: map[netip.Prefix]*bucket{},
 	}
 }
 
 // allow takes one token from addr's bucket and reports whether there was
-// one. A clock that steps back refills nothing.
+// one. A clock that steps back refills nothing. With maxBuckets buckets
+// the full ones are dropped and, if none is, the least recently used.
 func (l *rateLimiter) allow(addr netip.Addr, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b, ok := l.buckets[addr]
+	key := limitKey(addr)
+	b, ok := l.buckets[key]
 	if !ok {
 		if len(l.buckets) >= maxBuckets {
 			l.dropFull(now)
-			if len(l.buckets) >= maxBuckets {
-				return false
-			}
+		}
+		if len(l.buckets) >= maxBuckets {
+			l.dropOldest()
 		}
 		b = &bucket{tokens: l.burst, last: now}
-		l.buckets[addr] = b
+		l.buckets[key] = b
 	}
 	if d := now.Sub(b.last); d > 0 {
 		b.tokens = min(l.burst, b.tokens+d.Seconds()*l.rate)
@@ -217,9 +272,21 @@ func (l *rateLimiter) allow(addr netip.Addr, now time.Time) bool {
 // dropFull forgets the buckets that would be full by now: they hold
 // nothing a new bucket would not. l.mu must be held.
 func (l *rateLimiter) dropFull(now time.Time) {
-	maps.DeleteFunc(l.buckets, func(_ netip.Addr, b *bucket) bool {
+	maps.DeleteFunc(l.buckets, func(_ netip.Prefix, b *bucket) bool {
 		return b.tokens+now.Sub(b.last).Seconds()*l.rate >= l.burst
 	})
+}
+
+// dropOldest forgets the least recently used bucket. l.mu must be held.
+func (l *rateLimiter) dropOldest() {
+	var oldest netip.Prefix
+	var at time.Time
+	for k, b := range l.buckets {
+		if !oldest.IsValid() || b.last.Before(at) {
+			oldest, at = k, b.last
+		}
+	}
+	delete(l.buckets, oldest)
 }
 
 // clientSlots bounds the simultaneous requests of each client.

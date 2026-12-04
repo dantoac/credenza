@@ -858,3 +858,107 @@ func TestAdminApproveAndScopes(t *testing.T) {
 		t.Fatalf("network ca: %d %q", code, out)
 	}
 }
+
+func TestPendingKeysDoNotFillSharedNonces(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.srv.nonces = sign.NewNonceCache(1)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	pending := newKey(t)
+	if _, err := e.svc.Enroll(pending.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if code, out := e.do(t, pending, "GET", "/v1/self", nil); code != http.StatusForbidden {
+			t.Fatalf("pending: %d %s", code, out)
+		}
+	}
+	if code, out := e.do(t, laptop, "GET", "/v1/self", nil); code != http.StatusOK {
+		t.Fatalf("approved after pending traffic: %d %s", code, out)
+	}
+	// A pending request is still protected against replay.
+	r := e.request(t, pending, "GET", "/v1/self", nil, time.Now())
+	again := r.Clone(context.Background())
+	send(t, e.httpClient(), r)
+	if code, out := send(t, e.httpClient(), again); code != http.StatusUnauthorized {
+		t.Fatalf("pending replay: %d %s, want 401", code, out)
+	}
+}
+
+func TestLimitKeyGroupsIPv6By64(t *testing.T) {
+	a := limitKey(netip.MustParseAddr("2001:db8:1:2::1"))
+	b := limitKey(netip.MustParseAddr("2001:db8:1:2:ffff::9"))
+	c := limitKey(netip.MustParseAddr("2001:db8:1:3::1"))
+	if a != b || a == c {
+		t.Fatalf("keys %v %v %v: want one per /64", a, b, c)
+	}
+	if v4 := limitKey(netip.MustParseAddr("192.0.2.1")); v4 == limitKey(netip.MustParseAddr("192.0.2.2")) {
+		t.Fatal("IPv4 addresses share a key")
+	}
+}
+
+func TestRateLimiterEvictsWhenFull(t *testing.T) {
+	l := newRateLimiter(5, time.Minute, 5)
+	t0 := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	for i := range maxBuckets {
+		a := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
+		for range 5 {
+			l.allow(a, t0)
+		}
+	}
+	if !l.allow(netip.MustParseAddr("192.0.2.1"), t0) {
+		t.Fatal("a new address is refused when the buckets are full")
+	}
+}
+
+func TestUnauthConnLifetime(t *testing.T) {
+	old := unauthLifetime
+	unauthLifetime = 300 * time.Millisecond
+	t.Cleanup(func() { unauthLifetime = old })
+	e := newTestEnv(t, nil)
+	conn, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Unsigned keep-alive requests do not keep the slot past the lifetime.
+	br := bufio.NewReader(conn)
+	closed := false
+	for range 20 {
+		r, _ := http.NewRequest("GET", "https://"+e.addr+"/v1/nothing", nil)
+		if err := r.Write(conn); err != nil {
+			closed = true
+			break
+		}
+		resp, err := http.ReadResponse(br, r)
+		if err != nil {
+			closed = true
+			break
+		}
+		resp.Body.Close()
+		if resp.Close {
+			closed = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !closed {
+		t.Fatal("unauthenticated connection outlived its lifetime")
+	}
+	// An idle unauthenticated connection is closed too.
+	idle, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	if !closedSoon(idle, bufio.NewReader(idle)) {
+		t.Fatal("idle unauthenticated connection still open")
+	}
+	// An authenticated connection is not.
+	laptop := e.approve(t, "laptop", laptopSpec)
+	lconn, lbr := e.keepAlive(t, laptop)
+	time.Sleep(500 * time.Millisecond)
+	lconn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := lbr.ReadByte(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("authenticated connection closed: %v", err)
+	}
+}
