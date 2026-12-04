@@ -34,7 +34,12 @@ const (
 // it, the connection is closed when idle and after the response in
 // progress, so unsigned keep-alive requests cannot hold a slot. A client
 // polling while pending reconnects. A variable for tests.
-var unauthLifetime = 30 * time.Second
+var unauthLifetime = 10 * time.Second
+
+// MaxConnsPerClient is the most network connections one approved client
+// may hold; a request that would mark one more is answered 429 and its
+// connection closed.
+const MaxConnsPerClient = 16
 
 // limitKey is what the per-IP limits count: the address for IPv4, its
 // /64 for IPv6, since one host commonly holds a whole /64.
@@ -65,16 +70,18 @@ func remoteIP(s string) (netip.Addr, bool) {
 type conns struct {
 	maxUnauth, maxUnauthPerIP int
 
-	mu       sync.Mutex
-	unauth   int
-	unauthIP map[netip.Prefix]int
-	open     map[*trackedConn]struct{}
+	mu        sync.Mutex
+	unauth    int
+	unauthIP  map[netip.Prefix]int
+	open      map[*trackedConn]struct{}
+	perClient map[string]int // marked connections by client
 }
 
 func newConns(maxUnauth, maxUnauthPerIP int) *conns {
 	return &conns{
 		maxUnauth: maxUnauth, maxUnauthPerIP: maxUnauthPerIP,
 		unauthIP: map[netip.Prefix]int{}, open: map[*trackedConn]struct{}{},
+		perClient: map[string]int{},
 	}
 }
 
@@ -138,19 +145,49 @@ func (t *conns) releaseLocked(c *trackedConn) {
 	}
 }
 
-// signedBy records that the last signed request on c came from the
-// approved client name, freeing its unauthenticated slot.
-func (t *conns) signedBy(c *trackedConn, name string) {
+// mark records that the last signed request on c came from the approved
+// client name, so closeClient finds it, or reports false when name
+// already holds MaxConnsPerClient other connections. It does not free
+// the unauthenticated slot (see authenticate).
+func (t *conns) mark(c *trackedConn, name string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.client == name {
+		return true
+	}
+	if t.perClient[name] >= MaxConnsPerClient {
+		return false
+	}
+	t.unmarkLocked(c)
+	c.client = name
+	t.perClient[name]++
+	return true
+}
+
+// unmarkLocked drops the client mark of c. t.mu must be held.
+func (t *conns) unmarkLocked(c *trackedConn) {
+	if c.client == "" {
+		return
+	}
+	if t.perClient[c.client]--; t.perClient[c.client] <= 0 {
+		delete(t.perClient, c.client)
+	}
+	c.client = ""
+}
+
+// authenticate frees the unauthenticated slot of c, once a request on
+// it passed every check.
+func (t *conns) authenticate(c *trackedConn) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.releaseLocked(c)
-	c.client = name
 }
 
 func (t *conns) remove(c *trackedConn) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.releaseLocked(c)
+	t.unmarkLocked(c)
 	delete(t.open, c)
 }
 
@@ -159,7 +196,7 @@ func (t *conns) remove(c *trackedConn) {
 func (t *conns) closeClient(name string) {
 	t.mu.Lock()
 	var hit []*trackedConn
-	for c := range maps.Keys(t.open) {
+	for c := range t.open {
 		if c.client == name {
 			hit = append(hit, c)
 		}

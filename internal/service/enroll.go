@@ -20,7 +20,21 @@ import (
 const (
 	MaxPending = 16
 	PendingTTL = 15 * time.Minute
+	// MaxPendingPerSource bounds the pending keys of one source (see
+	// sourceOf), so one source cannot hold the whole table.
+	MaxPendingPerSource = 2
 )
+
+// sourceOf is the source an enrollment counts against: the address for
+// IPv4, its /64 for IPv6, since one host commonly holds a whole /64.
+func sourceOf(a netip.Addr) netip.Prefix {
+	a = a.WithZone("").Unmap()
+	if a.Is4() {
+		return netip.PrefixFrom(a, 32)
+	}
+	p, _ := a.Prefix(64)
+	return p
+}
 
 // PendingInfo describes a key waiting for the owner's approval.
 type PendingInfo struct {
@@ -38,12 +52,14 @@ type pendingKey struct {
 // Enroll records pub, sent from addr, as waiting for approval and returns
 // its fingerprint. A pending key keeps the address and time of its first
 // enroll and expires PendingTTL after it: a re-enroll, from any address,
-// changes nothing and only returns the fingerprint. With MaxPending keys
-// pending, a new one is ErrConflict. A key that already belongs to a
+// changes nothing and only returns the fingerprint. With
+// MaxPendingPerSource keys pending from the source of addr (see
+// sourceOf), or MaxPending keys pending in all, a new one is ErrConflict. A key that already belongs to a
 // client adds nothing. The audit event "enroll" carries addr and the
 // fingerprint. Enroll is not authenticated, so the audit lines it writes
-// are bounded: one per key that becomes pending, and one deny "full" each
-// time the set fills, not one per refused key.
+// are bounded: one per key that becomes pending, one deny "full" each
+// time the set fills and one deny "source" each time a source reaches
+// its bound, not one per refused key.
 func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", usage("public key is %d bytes, want %d", len(pub), ed25519.PublicKeySize)
@@ -57,9 +73,26 @@ func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error)
 	s.enrollMu.Lock()
 	s.prunePending(now)
 	_, known := s.pending[fp]
-	full := !known && len(s.pending) >= MaxPending
+	src := sourceOf(addr)
+	fromSrc := 0
+	for _, k := range s.pending {
+		if sourceOf(k.addr) == src {
+			fromSrc++
+		}
+	}
+	if fromSrc < MaxPendingPerSource {
+		delete(s.sourceLogged, src)
+	}
+	bySource := !known && fromSrc >= MaxPendingPerSource
+	full := !known && !bySource && len(s.pending) >= MaxPending
 	quiet := known
 	switch {
+	case bySource:
+		quiet = s.sourceLogged[src]
+		if s.sourceLogged == nil {
+			s.sourceLogged = map[netip.Prefix]bool{}
+		}
+		s.sourceLogged[src] = true
 	case full:
 		quiet = s.fullLogged
 		s.fullLogged = true
@@ -70,13 +103,19 @@ func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error)
 		s.pending[fp] = pendingKey{pub: slices.Clone(pub), addr: addr, since: now}
 	}
 	s.enrollMu.Unlock()
-	if full {
+	switch {
+	case bySource:
+		ev.Decision, ev.Reason = "deny", "source"
+	case full:
 		ev.Decision, ev.Reason = "deny", "full"
 	}
 	if !quiet {
 		if err := s.Audit.Write(ev); err != nil {
 			return "", err
 		}
+	}
+	if bySource {
+		return "", conflict("%d enrollments from this address are pending; try again later", MaxPendingPerSource)
 	}
 	if full {
 		return "", conflict("%d enrollments are pending; try again later", MaxPending)

@@ -20,12 +20,12 @@ func TestEnrollPendingBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range MaxPending - 1 {
-		if _, err := e.svc.Enroll(newKey(t), addr); err != nil {
+	for i := range MaxPending - 1 {
+		if _, err := e.svc.Enroll(newKey(t), source(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := e.svc.Enroll(newKey(t), addr); !errors.Is(err, ErrConflict) {
+	if _, err := e.svc.Enroll(newKey(t), source(100)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("enroll beyond MaxPending: %v, want ErrConflict", err)
 	}
 	// A second enroll of a pending key, from any address, changes
@@ -56,6 +56,62 @@ func TestEnrollPendingBounded(t *testing.T) {
 	}
 	if _, err := e.svc.Enroll(newKey(t), addr); err != nil {
 		t.Fatalf("enroll after expiry: %v", err)
+	}
+}
+
+// source returns a distinct documentation address for each i, so the
+// per-source bound does not apply.
+func source(i int) netip.Addr {
+	return netip.AddrFrom4([4]byte{198, 51, 100, byte(i)})
+}
+
+func TestEnrollPendingPerSource(t *testing.T) {
+	e := newEnv(t)
+	v4 := netip.MustParseAddr("192.0.2.20")
+	var fps []string
+	for range MaxPendingPerSource {
+		fp, err := e.svc.Enroll(newKey(t), v4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fps = append(fps, fp)
+	}
+	for range 4 {
+		if _, err := e.svc.Enroll(newKey(t), v4); !errors.Is(err, ErrConflict) {
+			t.Fatalf("enroll over the per-source bound: %v, want ErrConflict", err)
+		}
+	}
+	if n := e.count(t, "enroll", "deny"); n != 1 {
+		t.Fatalf("%d deny lines for one source over its bound, want 1", n)
+	}
+	if ev := e.lastEvent(t, "enroll"); ev.Reason != "source" || ev.Addr != v4.String() {
+		t.Fatalf("audit %+v, want deny reason source with the address", ev)
+	}
+	// Another IPv4 address is another source.
+	if _, err := e.svc.Enroll(newKey(t), netip.MustParseAddr("192.0.2.21")); err != nil {
+		t.Fatalf("other address: %v", err)
+	}
+	// One IPv6 /64 is one source.
+	for i, a := range []string{"2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::3"} {
+		_, err := e.svc.Enroll(newKey(t), netip.MustParseAddr(a))
+		if i < MaxPendingPerSource && err != nil {
+			t.Fatalf("%s: %v", a, err)
+		}
+		if i == MaxPendingPerSource && !errors.Is(err, ErrConflict) {
+			t.Fatalf("%s: %v, want ErrConflict for the same /64", a, err)
+		}
+	}
+	// Below the bound again, the source may enroll and a later refusal
+	// writes one more deny.
+	if err := e.svc.ClientApprove(OwnerPrincipal, "laptop-2", fps[0], client.Spec{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Enroll(newKey(t), v4); err != nil {
+		t.Fatalf("after approval: %v", err)
+	}
+	e.svc.Enroll(newKey(t), v4)
+	if n := e.count(t, "enroll", "deny"); n != 3 {
+		t.Fatalf("%d deny lines, want 3 (v4 twice, the /64 once)", n)
 	}
 }
 
@@ -103,13 +159,13 @@ func TestEnrollAuditBounded(t *testing.T) {
 	if n := e.count(t, "enroll", "allow"); n != 1 {
 		t.Fatalf("%d allow lines after re-enrolls from other addresses, want 1", n)
 	}
-	for range MaxPending - 1 {
-		if _, err := e.svc.Enroll(newKey(t), addr); err != nil {
+	for i := range MaxPending - 1 {
+		if _, err := e.svc.Enroll(newKey(t), source(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for range 5 {
-		if _, err := e.svc.Enroll(newKey(t), addr); !errors.Is(err, ErrConflict) {
+	for i := range 5 {
+		if _, err := e.svc.Enroll(newKey(t), source(100+i)); !errors.Is(err, ErrConflict) {
 			t.Fatalf("enroll when full: %v, want ErrConflict", err)
 		}
 	}
@@ -126,8 +182,8 @@ func TestEnrollAuditBounded(t *testing.T) {
 	if _, err := e.svc.Enroll(newKey(t), addr); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		e.svc.Enroll(newKey(t), addr)
+	for i := range 3 {
+		e.svc.Enroll(newKey(t), source(110+i))
 	}
 	if n := e.count(t, "enroll", "deny"); n != 2 {
 		t.Fatalf("%d deny lines after full twice, want 2", n)

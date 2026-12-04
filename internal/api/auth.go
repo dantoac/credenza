@@ -18,6 +18,10 @@ import (
 	"github.com/dantoac/credenza/internal/sign"
 )
 
+// testHookMarked, when set by a test, runs right after a connection is
+// marked as a client's and before its record is read.
+var testHookMarked func()
+
 // errTooLarge is a request body over maxBody.
 var errTooLarge = errors.New("request body too large")
 
@@ -68,19 +72,33 @@ func (s *Server) signed(h signedHandler) http.Handler {
 			})
 			return
 		}
+		// The connection is marked before the record is read: a removal
+		// that runs from here on finds it through CloseClient, and one
+		// that ran before is seen by the re-check below, which closes it.
+		tc, tracked := r.Context().Value(connKey{}).(*trackedConn)
+		if tracked && !s.conns.mark(tc, name) {
+			w.Header().Set("Connection", "close")
+			writeError(w, http.StatusTooManyRequests, "too many connections from this client")
+			return
+		}
+		if testHookMarked != nil {
+			testHookMarked()
+		}
 		c, ok := s.svc.State.View().Clients[name]
 		if stored, err := c.PublicKey(); !ok || err != nil || sign.Fingerprint(stored) != fp {
 			// The client was removed or rekeyed after the key lookup.
+			w.Header().Set("Connection", "close")
 			s.fail(w, sign.ErrUnknownKey)
 			return
 		}
 		addr, ok := remoteIP(r.RemoteAddr)
 		if !ok || !c.AllowsAddr(addr) {
+			w.Header().Set("Connection", "close")
 			s.fail(w, fmt.Errorf("%w: client %q may not connect from %s", service.ErrForbidden, name, addr))
 			return
 		}
-		if tc, ok := r.Context().Value(connKey{}).(*trackedConn); ok {
-			s.conns.signedBy(tc, name)
+		if tracked {
+			s.conns.authenticate(tc)
 		}
 		if !s.slots.acquire(name) {
 			writeError(w, http.StatusTooManyRequests, "too many simultaneous requests from this client, retry")
@@ -155,9 +173,14 @@ func statusOf(err error) int {
 
 // fail answers a network request with the status and message of err. An
 // unexpected error is logged and answered without detail; a full nonce
-// cache is "server busy, retry".
+// cache is "server busy, retry"; an unknown key and a bad signature share
+// one text, so a caller cannot probe which fingerprints are registered.
 func (s *Server) fail(w http.ResponseWriter, err error) {
 	code := statusOf(err)
+	if errors.Is(err, sign.ErrUnknownKey) || errors.Is(err, sign.ErrBadSignature) {
+		writeError(w, code, "invalid signature")
+		return
+	}
 	switch code {
 	case http.StatusServiceUnavailable:
 		writeError(w, code, "server busy, retry")

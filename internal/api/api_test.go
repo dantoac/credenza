@@ -646,10 +646,12 @@ func TestRemoteIPStripsZone(t *testing.T) {
 
 func TestEnrollRateLimit(t *testing.T) {
 	e := newTestEnv(t, nil)
+	// A re-enroll of the same key passes the service, so only the rate
+	// limit can refuse it.
+	key := newKey(t)
+	body := map[string]string{"key": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))}
 	for i := range 6 {
-		key := newKey(t)
-		code, out := e.do(t, nil, "POST", "/v1/enroll",
-			map[string]string{"key": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))})
+		code, out := e.do(t, nil, "POST", "/v1/enroll", body)
 		want := http.StatusAccepted
 		if i == 5 {
 			want = http.StatusTooManyRequests
@@ -1035,5 +1037,112 @@ func TestUnauthConnLifetime(t *testing.T) {
 	lconn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if _, err := lbr.ReadByte(); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("authenticated connection closed: %v", err)
+	}
+}
+
+func TestConnsPerClientCapped(t *testing.T) {
+	e := newTestEnv(t, nil)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	for range MaxConnsPerClient {
+		e.keepAlive(t, laptop)
+	}
+	conn, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := e.request(t, laptop, "GET", "/v1/self", nil, time.Now())
+	r.Write(conn)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || !resp.Close {
+		t.Fatalf("connection %d: %d close=%v, want 429 and close", MaxConnsPerClient+1, resp.StatusCode, resp.Close)
+	}
+	if !closedSoon(conn, br) {
+		t.Fatal("connection over the cap still open")
+	}
+	// Another client is not affected.
+	worker := e.approve(t, "worker-1", laptopSpec)
+	e.keepAlive(t, worker)
+}
+
+func TestRemovalRacingRequestClosesConnection(t *testing.T) {
+	e := newTestEnv(t, nil)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	var once sync.Once
+	testHookMarked = func() {
+		once.Do(func() {
+			if err := e.svc.ClientRemove(service.OwnerPrincipal, "laptop"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	t.Cleanup(func() { testHookMarked = nil })
+	conn, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := e.request(t, laptop, "GET", "/v1/self", nil, time.Now())
+	r.Write(conn)
+	br := bufio.NewReader(conn)
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if resp, err := http.ReadResponse(br, r); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatal("removed client served")
+		}
+	}
+	if !closedSoon(conn, br) {
+		t.Fatal("connection of the removed client still open")
+	}
+}
+
+func TestInvalidSignatureText(t *testing.T) {
+	e := newTestEnv(t, nil)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	unknown := e.request(t, newKey(t), "GET", "/v1/self", nil, time.Now())
+	tampered := e.request(t, laptop, "PUT", "/v1/scopes", `{"scopes":{}}`, time.Now())
+	tampered.Body = io.NopCloser(strings.NewReader(`{"scopes":{"x":{}}}`))
+	tampered.ContentLength = int64(len(`{"scopes":{"x":{}}}`))
+	var texts []string
+	for _, r := range []*http.Request{unknown, tampered} {
+		code, out := send(t, e.httpClient(), r)
+		if code != http.StatusUnauthorized {
+			t.Fatalf("%d %s, want 401", code, out)
+		}
+		texts = append(texts, string(out))
+	}
+	if texts[0] != texts[1] || !strings.Contains(texts[0], "invalid signature") {
+		t.Fatalf("texts %q, want one text with invalid signature", texts)
+	}
+}
+
+func TestPendingPollAcrossLifetime(t *testing.T) {
+	old := unauthLifetime
+	unauthLifetime = 200 * time.Millisecond
+	t.Cleanup(func() { unauthLifetime = old })
+	e := newTestEnv(t, nil)
+	pending := newKey(t)
+	if _, err := e.svc.Enroll(pending.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	c := e.httpClient()
+	for i := range 10 {
+		if code, out := send(t, c, e.request(t, pending, "GET", "/v1/self", nil, time.Now())); code != http.StatusForbidden {
+			t.Fatalf("poll %d: %d %s", i+1, code, out)
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+}
+
+func TestUnauthLifetimeIs10s(t *testing.T) {
+	if unauthLifetime != 10*time.Second {
+		t.Fatalf("unauthLifetime %v, want 10s", unauthLifetime)
 	}
 }

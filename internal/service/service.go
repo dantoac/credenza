@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -83,6 +84,9 @@ type Service struct {
 	enrollMu   sync.Mutex
 	pending    map[string]pendingKey // by fingerprint
 	fullLogged bool                  // the deny "full" of the current full spell is written
+	// sourceLogged holds the sources whose deny "source" of the current
+	// spell at MaxPendingPerSource is written.
+	sourceLogged map[netip.Prefix]bool
 }
 
 func (s *Service) now() time.Time {
