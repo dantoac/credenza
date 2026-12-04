@@ -300,6 +300,49 @@ func (r *Registry) RevokeOwner(owner string) int {
 	return n
 }
 
+// RevokeScope removes every lease minted from scope, of any owner, as
+// Revoke does, and returns the count of tokens removed. Call it when the
+// scope is changed or removed: tokens keep the rules they were minted
+// with, and a Self lease is never renewed.
+func (r *Registry) RevokeScope(scope string) int {
+	return r.revokeWhere(func(l *lease) bool { return l.scope == scope })
+}
+
+// RevokeOwnerScope removes the leases owner minted from scope, as Revoke
+// does, and returns the count of tokens removed.
+func (r *Registry) RevokeOwnerScope(owner, scope string) int {
+	return r.revokeWhere(func(l *lease) bool { return l.owner == owner && l.scope == scope })
+}
+
+// RevokeSecret removes every lease holding a token for secret, all its
+// tokens included, as Revoke does, and returns the count of tokens
+// removed. Call it when the secret's binding is replaced or the secret
+// removed.
+func (r *Registry) RevokeSecret(secret string) int {
+	return r.revokeWhere(func(l *lease) bool {
+		for _, e := range l.tokens {
+			if e.secret == secret {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// revokeWhere removes every lease match accepts and returns the count of
+// tokens removed.
+func (r *Registry) revokeWhere(match func(*lease) bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, l := range r.leases {
+		if match(l) {
+			n += r.dropLease(l)
+		}
+	}
+	return n
+}
+
 // DropPresenter removes name from the presenters of every lease. A lease
 // left with no presenter is revoked, a Self lease included when name is
 // its owner. A lease that keeps other presenters closes and replaces the

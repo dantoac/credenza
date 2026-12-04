@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/store"
 )
 
 func TestSetHostsCreatesProxyOnly(t *testing.T) {
@@ -113,5 +114,24 @@ func TestRemovedCreatorHostsGoToOwner(t *testing.T) {
 	}
 	if got := e.svc.State.View().Clients["pool-1"].CreatedBy; got != "owner" {
 		t.Fatalf("pool-1 CreatedBy %q after its creator was removed, want owner", got)
+	}
+}
+
+func TestHostsLeaveOthersUnderPrefix(t *testing.T) {
+	e := newEnvWith(t, func(d *store.Data) {
+		d.Clients["pool-9"] = client.Client{ProxySecret: proxySecret(t), Perms: []client.Perm{client.Proxy}, CreatedBy: "owner"}
+	})
+	if _, err := e.svc.SetHosts(as("backend"), []HostSpec{{Name: "pool-9"}}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SetHosts on a client the owner created: %v, want ErrConflict", err)
+	}
+	if _, err := e.svc.RekeyHost(as("backend"), "pool-9"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("RekeyHost on a client the owner created: %v, want ErrForbidden", err)
+	}
+	// An empty set removes only what backend created.
+	if _, err := e.svc.SetHosts(as("backend"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.svc.State.View().Clients["pool-9"]; !ok {
+		t.Fatal("SetHosts removed a client the owner created")
 	}
 }

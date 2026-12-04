@@ -6,6 +6,7 @@ package service
 import (
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -159,16 +160,17 @@ func TestRenewRechecksPresenters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The owner narrows worker-1 to accept nobody.
+	// The owner narrows worker-1 to accept nobody. The proxy checks Accept
+	// on every request, so ClientSet leaves the lease; Renew ends it.
 	spec := client.Spec{Perms: []client.Perm{client.Proxy}}
 	if err := e.svc.ClientSet(OwnerPrincipal, "worker-1", spec); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); ok {
-		t.Fatal("ClientSet left a lease of a minter worker-1 no longer accepts")
+	if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Renew for a presenter that no longer accepts: %v, want ErrForbidden", err)
 	}
-	if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Renew after the lease was revoked: %v, want ErrNotFound", err)
+	if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); ok {
+		t.Fatal("lease still live after a refused renew")
 	}
 }
 
@@ -195,5 +197,97 @@ func TestRenewRevokesWhenPresenterGone(t *testing.T) {
 	}
 	if ev := e.lastEvent(t, "renew"); ev.Reason != "presenter" {
 		t.Fatalf("audit %+v, want deny reason presenter", ev)
+	}
+}
+
+func TestRenewAfterLosingMintOrScope(t *testing.T) {
+	cases := map[string]struct {
+		edit   func(c *client.Client)
+		reason string
+	}{
+		"mint":  {func(c *client.Client) { c.Perms = []client.Perm{client.Proxy}; c.Mint, c.DefaultScope = nil, "" }, "perm"},
+		"scope": {func(c *client.Client) { c.Mint, c.DefaultScope = nil, "" }, "scope"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Changed behind the service, so only Renew can notice.
+			if _, err := e.svc.State.Apply(func(d *store.Data) error {
+				c := d.Clients["laptop"]
+				tc.edit(&c)
+				d.Clients["laptop"] = c
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("Renew: %v, want ErrForbidden", err)
+			}
+			if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); ok {
+				t.Fatal("lease still live after a refused renew")
+			}
+			if ev := e.lastEvent(t, "renew"); ev.Decision != "deny" || ev.Reason != tc.reason {
+				t.Fatalf("audit %+v, want deny reason %s", ev, tc.reason)
+			}
+		})
+	}
+}
+
+func TestMintNonexistentPresenter(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"nobody"}})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Mint for a client that does not exist: %v, want ErrForbidden", err)
+	}
+	if ev := e.lastEvent(t, "mint"); ev.Reason != "presenter" {
+		t.Fatalf("audit %+v, want deny reason presenter", ev)
+	}
+}
+
+// TestMintRacesClientRemove removes laptop while its Mint is between the
+// checks and the registry insert: the new lease must not survive. The
+// -race run also interleaves concurrent mints with the removal.
+func TestMintRacesClientRemove(t *testing.T) {
+	e := newEnv(t)
+	e.svc.CA.(*fakeCA).onCheck = func() {
+		if err := e.svc.ClientRemove(OwnerPrincipal, "laptop"); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Mint racing the removal: %v, want ErrForbidden", err)
+	}
+	if got := e.svc.Tokens.Leases("laptop"); len(got) != 0 {
+		t.Fatalf("%d leases of the removed laptop survived", len(got))
+	}
+
+	e = newEnv(t)
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+			}
+		}()
+	}
+	if err := e.svc.ClientRemove(OwnerPrincipal, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	close(stop)
+	wg.Wait()
+	if got := e.svc.Tokens.Leases("laptop"); len(got) != 0 {
+		t.Fatalf("%d leases of the removed laptop survived", len(got))
 	}
 }

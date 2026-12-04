@@ -40,7 +40,10 @@ type pendingKey struct {
 // time become these. A pending key expires PendingTTL after its last
 // enroll; with MaxPending keys pending, a new one is ErrConflict. A key
 // that already belongs to a client adds nothing. The audit event
-// "enroll" carries addr and the fingerprint.
+// "enroll" carries addr and the fingerprint. Enroll is not
+// authenticated, so the audit lines it writes are bounded: a refresh from
+// the same address writes none, and the deny "full" is written once each
+// time the set fills, not once per refused key.
 func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", usage("public key is %d bytes, want %d", len(pub), ed25519.PublicKeySize)
@@ -53,9 +56,13 @@ func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error)
 	now := s.now()
 	s.enrollMu.Lock()
 	s.prunePending(now)
-	_, known := s.pending[fp]
+	old, known := s.pending[fp]
 	full := !known && len(s.pending) >= MaxPending
-	if !full {
+	quiet := known && old.addr == addr
+	if full {
+		quiet = s.fullLogged
+		s.fullLogged = true
+	} else {
 		if s.pending == nil {
 			s.pending = map[string]pendingKey{}
 		}
@@ -65,8 +72,10 @@ func (s *Service) Enroll(pub ed25519.PublicKey, addr netip.Addr) (string, error)
 	if full {
 		ev.Decision, ev.Reason = "deny", "full"
 	}
-	if err := s.Audit.Write(ev); err != nil {
-		return "", err
+	if !quiet {
+		if err := s.Audit.Write(ev); err != nil {
+			return "", err
+		}
 	}
 	if full {
 		return "", conflict("%d enrollments are pending; try again later", MaxPending)
@@ -121,12 +130,17 @@ func (s *Service) dropPending(fp string) {
 	s.enrollMu.Lock()
 	defer s.enrollMu.Unlock()
 	delete(s.pending, fp)
+	s.fullLogged = false
 }
 
-// prunePending drops the pending keys older than PendingTTL. s.enrollMu
-// must be held.
+// prunePending drops the pending keys older than PendingTTL and rearms
+// the deny "full" line when the set is below MaxPending. s.enrollMu must
+// be held.
 func (s *Service) prunePending(now time.Time) {
 	maps.DeleteFunc(s.pending, func(_ string, k pendingKey) bool {
 		return !now.Before(k.since.Add(PendingTTL))
 	})
+	if len(s.pending) < MaxPending {
+		s.fullLogged = false
+	}
 }

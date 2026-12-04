@@ -98,6 +98,14 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	if err != nil {
 		return MintResult{}, err
 	}
+	// A change saved since the view was read (a client, presenter or scope
+	// removed) revoked its leases before this one existed: check again
+	// against the view now, which a later change cannot miss, since it
+	// revokes after it publishes.
+	if err := recheckMint(s.State.View(), p, name, presenters, self); err != nil {
+		s.Tokens.Revoke(id, p.Name)
+		return MintResult{}, s.refused(ev, err)
+	}
 	for _, g := range grants {
 		allow := audit.Event{Event: "mint", Actor: p.Name, Lease: id, Scope: name, Secret: g.Secret, Decision: "allow"}
 		if err := s.Audit.Write(allow); err != nil {
@@ -194,6 +202,24 @@ func (s *Service) Revoke(p Principal, lease string) error {
 // Leases returns the live leases of p.
 func (s *Service) Leases(p Principal) []token.LeaseInfo {
 	return s.Tokens.Leases(p.Name)
+}
+
+// recheckMint repeats the checks of Mint on d for a lease of p on scope
+// with presenters.
+func recheckMint(d *store.Data, p Principal, scope string, presenters []string, self bool) error {
+	c, err := caller(d, p, client.Mint)
+	if err != nil {
+		return err
+	}
+	if _, ok := d.Scopes[scope]; !ok || !slices.Contains(c.Mint, scope) {
+		return deny("scope", "client %q may not mint scope %q", p.Name, scope)
+	}
+	asked := presenters
+	if self {
+		asked = nil
+	}
+	_, _, err = presentersFor(d, p.Name, c, asked)
+	return err
 }
 
 // presentersFor returns the presenters of a lease minted by name, with

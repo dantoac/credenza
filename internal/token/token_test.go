@@ -891,3 +891,66 @@ func TestRenewScopeChangeClosesDone(t *testing.T) {
 		t.Fatal("Revoke left the current Done open")
 	}
 }
+
+func TestRevokeScope(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, a := mint(t, r, spec("laptop", ghGrant()))
+	_, b := mint(t, r, spec("backend", keyGrant()))
+	other := spec("laptop", ghGrant())
+	other.Scope = "pool/other"
+	_, c := mint(t, r, other)
+	sa, _ := r.Lookup(a[0].Token)
+	sb, _ := r.Lookup(b[0].Token)
+	if n := r.RevokeScope("pool/app"); n != 2 {
+		t.Fatalf("RevokeScope removed %d tokens, want 2", n)
+	}
+	if !closed(sa.Done) || !closed(sb.Done) {
+		t.Fatal("RevokeScope left Done open")
+	}
+	if _, ok := r.Lookup(c[0].Token); !ok {
+		t.Fatal("RevokeScope removed a lease of another scope")
+	}
+	if n := r.RevokeScope("pool/app"); n != 0 {
+		t.Fatalf("second RevokeScope removed %d", n)
+	}
+}
+
+func TestRevokeSecret(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, both := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	_, gh := mint(t, r, spec("backend", ghGrant()))
+	_, key := mint(t, r, spec("backend", keyGrant()))
+	// The whole lease of a token for the secret goes, its other tokens too.
+	if n := r.RevokeSecret("gh-app"); n != 3 {
+		t.Fatalf("RevokeSecret removed %d tokens, want 3", n)
+	}
+	for _, is := range append(both, gh...) {
+		if _, ok := r.Lookup(is.Token); ok {
+			t.Fatalf("token %s still live", is.Env)
+		}
+	}
+	if _, ok := r.Lookup(key[0].Token); !ok {
+		t.Fatal("RevokeSecret removed a lease without the secret")
+	}
+}
+
+func TestRevokeOwnerScope(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, mine := mint(t, r, spec("laptop", ghGrant()))
+	_, theirs := mint(t, r, spec("backend", ghGrant()))
+	other := spec("laptop", ghGrant())
+	other.Scope = "pool/other"
+	_, mineOther := mint(t, r, other)
+	if n := r.RevokeOwnerScope("laptop", "pool/app"); n != 1 {
+		t.Fatalf("RevokeOwnerScope removed %d tokens, want 1", n)
+	}
+	if _, ok := r.Lookup(mine[0].Token); ok {
+		t.Fatal("lease of laptop in pool/app still live")
+	}
+	if _, ok := r.Lookup(theirs[0].Token); !ok {
+		t.Fatal("lease of another owner revoked")
+	}
+	if _, ok := r.Lookup(mineOther[0].Token); !ok {
+		t.Fatal("lease of laptop in another scope revoked")
+	}
+}

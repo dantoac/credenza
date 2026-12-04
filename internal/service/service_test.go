@@ -51,10 +51,22 @@ func (c *testClock) Add(d time.Duration) {
 type fakeCA struct {
 	mu      sync.Mutex
 	domains []string
+	// onCheck, when set, runs once in the next CheckHost: inside Mint,
+	// after the view was read and before the registry insert.
+	onCheck func()
 }
 
-func (f *fakeCA) CheckHost(string) error { return nil }
-func (f *fakeCA) CertPEM() []byte        { return nil }
+func (f *fakeCA) CheckHost(string) error {
+	f.mu.Lock()
+	fn := f.onCheck
+	f.onCheck = nil
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return nil
+}
+func (f *fakeCA) CertPEM() []byte { return nil }
 func (f *fakeCA) AddDomain(d string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

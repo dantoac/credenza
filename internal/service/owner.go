@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -30,8 +31,10 @@ func ownerOnly(p Principal) error {
 
 // SecretSet stores value under name with binding b. Without replace an
 // existing name is ErrConflict, and so is a binding that a scope using
-// the secret no longer fits. The audit event names the secret and
-// "add" or "replace", never the value.
+// the secret no longer fits. A replace revokes every lease holding a
+// token for the secret, since tokens keep the binding they were minted
+// with. The audit event names the secret and "add" or "replace
+// revoked=<n>", never the value.
 func (s *Service) SecretSet(p Principal, name, value string, b policy.Binding, replace bool) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -58,7 +61,11 @@ func (s *Service) SecretSet(p Principal, name, value string, b policy.Binding, r
 		}
 		d.Secrets[name] = store.Secret{Value: value, Binding: b}
 		return nil
-	}, nil)
+	}, func() {
+		if ev.Reason == "replace" {
+			ev.Reason += " " + revoked(s.Tokens.RevokeSecret(name))
+		}
+	})
 	return err
 }
 
@@ -86,8 +93,9 @@ func CheckSecretValue(v string) error {
 	return nil
 }
 
-// SecretRemove deletes the secret name and drops it from every client's
-// ScopeSecrets. A secret a scope uses is ErrConflict.
+// SecretRemove deletes the secret name, drops it from every client's
+// ScopeSecrets and revokes every lease holding a token for it; the audit
+// reason is "rm revoked=<n>". A secret a scope uses is ErrConflict.
 func (s *Service) SecretRemove(p Principal, name string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -110,7 +118,7 @@ func (s *Service) SecretRemove(p Principal, name string) error {
 			}
 		}
 		return nil
-	}, nil)
+	}, func() { ev.Reason += " " + revoked(s.Tokens.RevokeSecret(name)) })
 	return err
 }
 
@@ -124,25 +132,40 @@ func (s *Service) SecretList(p Principal) []SecretInfo {
 }
 
 // ScopePut adds or replaces the scope name. A scope that does not fit
-// its secrets' bindings is ErrUsage.
+// its secrets' bindings is ErrUsage. Replacing a scope with different
+// content revokes every lease minted from it, Self leases included; the
+// audit reason of a replace is "revoked=<n>".
 func (s *Service) ScopePut(p Principal, name string, sc policy.Scope) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
 	ev := audit.Event{Event: "scope", Actor: p.Name, Scope: name}
+	var existed, changed bool
 	_, err := s.change(&ev, func(d *store.Data) error {
 		checked, err := checkScope(d, name, sc)
 		if err != nil {
 			return err
 		}
+		var old policy.Scope
+		old, existed = d.Scopes[name]
+		changed = existed && !reflect.DeepEqual(old, checked)
 		d.Scopes[name] = checked
 		return nil
-	}, nil)
+	}, func() {
+		n := 0
+		if changed {
+			n = s.Tokens.RevokeScope(name)
+		}
+		if existed {
+			ev.Reason = revoked(n)
+		}
+	})
 	return err
 }
 
-// ScopeRemove deletes the scope name and drops it from every client's
-// Mint and DefaultScope. Leases minted from it end at their next renew.
+// ScopeRemove deletes the scope name, drops it from every client's Mint
+// and DefaultScope and revokes every lease minted from it, Self leases
+// included; the audit reason is "revoked=<n>".
 func (s *Service) ScopeRemove(p Principal, name string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -154,7 +177,7 @@ func (s *Service) ScopeRemove(p Principal, name string) error {
 		}
 		removeScopes(d, func(n string) bool { return n == name })
 		return nil
-	}, nil)
+	}, func() { ev.Reason = revoked(s.Tokens.RevokeScope(name)) })
 	return err
 }
 
@@ -212,8 +235,10 @@ func (s *Service) ClientApprove(p Principal, name, fingerprint string, spec clie
 // ClientSet replaces what the owner decides about the client name (see
 // client.Spec), checked as in ClientApprove. Its connections are closed
 // so the new rules apply to them; losing proxy drops it as presenter of
-// every lease, losing mint revokes its own leases, and a minter dropped
-// from Accept loses every lease it minted for this client.
+// every lease, losing mint revokes its own leases, and each scope that
+// leaves its Mint revokes its leases of that scope; the count goes in the
+// audit reason as "revoked=<n>". A minter dropped from Accept keeps its
+// leases: the proxy checks Accept on every request.
 func (s *Service) ClientSet(p Principal, name string, spec client.Spec) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -235,26 +260,19 @@ func (s *Service) ClientSet(p Principal, name string, spec client.Spec) error {
 		if old.Has(client.Proxy) && !c.Has(client.Proxy) {
 			s.Tokens.DropPresenter(name)
 		}
+		n := 0
 		if old.Has(client.Mint) && !c.Has(client.Mint) {
-			s.Tokens.RevokeOwner(name)
+			n += s.Tokens.RevokeOwner(name)
 		}
-		for _, minter := range old.Accept {
-			if !slices.Contains(c.Accept, minter) {
-				s.revokeFor(minter, name)
+		for _, sc := range old.Mint {
+			if !slices.Contains(c.Mint, sc) {
+				n += s.Tokens.RevokeOwnerScope(name, sc)
 			}
 		}
+		ev.Reason = revoked(n)
 		s.closeClient(name)
 	})
 	return err
-}
-
-// revokeFor revokes every lease of owner that presenter may present.
-func (s *Service) revokeFor(owner, presenter string) {
-	for _, l := range s.Tokens.Leases(owner) {
-		if slices.Contains(l.Presenters, presenter) {
-			s.Tokens.Revoke(l.Lease, owner)
-		}
-	}
 }
 
 // applySpec sets spec on c after checking that every scope, secret and

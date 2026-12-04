@@ -80,8 +80,9 @@ type Service struct {
 	MaxSelf    time.Duration
 	Now        func() time.Time
 
-	enrollMu sync.Mutex
-	pending  map[string]pendingKey // by fingerprint
+	enrollMu   sync.Mutex
+	pending    map[string]pendingKey // by fingerprint
+	fullLogged bool                  // the deny "full" of the current full spell is written
 }
 
 func (s *Service) now() time.Time {
@@ -174,6 +175,11 @@ func (s *Service) change(ev *audit.Event, fn func(d *store.Data) error, done fun
 		return diff, werr
 	}
 	return diff, err
+}
+
+// revoked is the audit reason part for n tokens revoked by a change.
+func revoked(n int) string {
+	return fmt.Sprintf("revoked=%d", n)
 }
 
 // closeClient closes the connections of name on every closer.

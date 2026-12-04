@@ -13,6 +13,7 @@ import (
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/internal/store"
 )
 
 var bind = policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"}
@@ -231,4 +232,109 @@ func TestAddDomain(t *testing.T) {
 	if ev := e.lastEvent(t, "ca"); ev.Actor != "owner" || ev.Host != "example.com" {
 		t.Fatalf("audit %+v", ev)
 	}
+}
+
+// selfLease mints a Self lease of laptop on laptop-dev and returns its token.
+func selfLease(t *testing.T, e *env) string {
+	t.Helper()
+	res, err := e.svc.Mint(as("laptop"), MintRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Tokens[0].Token
+}
+
+func checkRevoked(t *testing.T, e *env, tok, event, reason string) {
+	t.Helper()
+	if _, ok := e.svc.Tokens.Lookup(tok); ok {
+		t.Fatal("lease still live")
+	}
+	if ev := e.lastEvent(t, event); ev.Reason != reason {
+		t.Fatalf("audit %+v, want reason %q", ev, reason)
+	}
+}
+
+func TestScopePutReplaceRevokes(t *testing.T) {
+	e := newEnv(t)
+	tok := selfLease(t, e)
+	// The same content changes nothing.
+	if err := e.svc.ScopePut(OwnerPrincipal, "laptop-dev", exampleScope("example-token")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.svc.Tokens.Lookup(tok); !ok {
+		t.Fatal("an unchanged ScopePut revoked the lease")
+	}
+	narrower := exampleScope("example-token")
+	narrower.Grants[0].Allow[0].Methods = []string{"HEAD"}
+	if err := e.svc.ScopePut(OwnerPrincipal, "laptop-dev", narrower); err != nil {
+		t.Fatal(err)
+	}
+	checkRevoked(t, e, tok, "scope", "revoked=1")
+}
+
+func TestScopeRemoveRevokes(t *testing.T) {
+	e := newEnv(t)
+	tok := selfLease(t, e)
+	if err := e.svc.ScopeRemove(OwnerPrincipal, "laptop-dev"); err != nil {
+		t.Fatal(err)
+	}
+	checkRevoked(t, e, tok, "scope", "revoked=1")
+}
+
+func TestClientSetMintRemovalRevokes(t *testing.T) {
+	e := newEnvWith(t, func(d *store.Data) {
+		l := d.Clients["laptop"]
+		l.Mint = []string{"laptop-dev", "shared"}
+		d.Clients["laptop"] = l
+	})
+	tok := selfLease(t, e)
+	shared, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := client.Spec{Perms: []client.Perm{client.Mint, client.Proxy}, Mint: []string{"shared"}}
+	if err := e.svc.ClientSet(OwnerPrincipal, "laptop", spec); err != nil {
+		t.Fatal(err)
+	}
+	checkRevoked(t, e, tok, "client", "revoked=1")
+	if _, ok := e.svc.Tokens.Lookup(shared.Tokens[0].Token); !ok {
+		t.Fatal("lease of a scope laptop keeps was revoked")
+	}
+}
+
+func TestSecretReplaceRevokes(t *testing.T) {
+	e := newEnv(t)
+	tok := selfLease(t, e)
+	b := bind
+	b.DenyPaths = []string{"/admin/"}
+	if err := e.svc.SecretSet(OwnerPrincipal, "example-token", "canary-3", b, true); err != nil {
+		t.Fatal(err)
+	}
+	checkRevoked(t, e, tok, "secret", "replace revoked=1")
+}
+
+func TestSecretRemoveRevokes(t *testing.T) {
+	e := newEnvWith(t, func(d *store.Data) {
+		l := d.Clients["laptop"]
+		l.Mint = []string{"laptop-dev", "shared"}
+		d.Clients["laptop"] = l
+	})
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dropped behind the service, so only SecretRemove ends the lease.
+	if _, err := e.svc.State.Apply(func(d *store.Data) error {
+		delete(d.Scopes, "shared")
+		l := d.Clients["laptop"]
+		l.Mint = []string{"laptop-dev"}
+		d.Clients["laptop"] = l
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SecretRemove(OwnerPrincipal, "other-token"); err != nil {
+		t.Fatal(err)
+	}
+	checkRevoked(t, e, res.Tokens[0].Token, "secret", "rm revoked=1")
 }
