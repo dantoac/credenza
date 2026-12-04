@@ -246,8 +246,14 @@ func (s *Server) setScopes(w http.ResponseWriter, _ *http.Request, p service.Pri
 	var req struct {
 		Scopes map[string]json.RawMessage `json:"scopes"`
 	}
-	if err := decode(body, &req); err != nil {
+	if err := decodeRequired(body, &req); err != nil {
 		s.fail(w, err)
+		return
+	}
+	// The desired set replaces the whole prefix: a missing member must
+	// not read as "delete everything". {"scopes":{}} empties it.
+	if req.Scopes == nil {
+		s.fail(w, fmt.Errorf(`%w: request body needs a "scopes" object`, service.ErrUsage))
 		return
 	}
 	desired, err := parseScopes(req.Scopes)
@@ -274,8 +280,14 @@ func (s *Server) setHosts(w http.ResponseWriter, _ *http.Request, p service.Prin
 			From []netip.Prefix `json:"from"`
 		} `json:"hosts"`
 	}
-	if err := decode(body, &req); err != nil {
+	if err := decodeRequired(body, &req); err != nil {
 		s.fail(w, err)
+		return
+	}
+	// As for scopes: {"hosts":[]} empties the set, a missing member is
+	// refused.
+	if req.Hosts == nil {
+		s.fail(w, fmt.Errorf(`%w: request body needs a "hosts" array`, service.ErrUsage))
 		return
 	}
 	desired := make([]service.HostSpec, 0, len(req.Hosts))
@@ -433,7 +445,7 @@ func (s *Server) clientApprove(w http.ResponseWriter, r *http.Request, body []by
 		Fingerprint string `json:"fingerprint"`
 		specJSON
 	}
-	if err := decode(body, &req); err != nil {
+	if err := decodeRequired(body, &req); err != nil {
 		return err
 	}
 	if err := s.svc.ClientApprove(service.OwnerPrincipal, r.PathValue("name"), req.Fingerprint, req.spec()); err != nil {
@@ -445,7 +457,7 @@ func (s *Server) clientApprove(w http.ResponseWriter, r *http.Request, body []by
 
 func (s *Server) clientSet(w http.ResponseWriter, r *http.Request, body []byte) error {
 	var req specJSON
-	if err := decode(body, &req); err != nil {
+	if err := decodeRequired(body, &req); err != nil {
 		return err
 	}
 	if err := s.svc.ClientSet(service.OwnerPrincipal, r.PathValue("name"), req.spec()); err != nil {

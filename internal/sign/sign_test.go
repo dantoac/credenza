@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -338,5 +339,43 @@ func TestNewNonceCacheClampsMax(t *testing.T) {
 		if c.Use("k", "b", t0) {
 			t.Fatalf("max %d: capacity is not 1", max)
 		}
+	}
+}
+
+func TestNonceCachePerKeyQuota(t *testing.T) {
+	c := NewNonceCache(4 * PerKeyQuota)
+	for i := range PerKeyQuota {
+		if err := c.Take("a", fmt.Sprint(i), t0); err != nil {
+			t.Fatalf("nonce %d: %v", i, err)
+		}
+	}
+	if err := c.Take("a", "over", t0); !errors.Is(err, ErrBusy) {
+		t.Fatalf("over the quota: got %v, want ErrBusy", err)
+	}
+	if err := c.Take("b", "x", t0); err != nil {
+		t.Fatalf("another key: %v", err)
+	}
+	if err := c.Take("a", "0", t0); !errors.Is(err, ErrReplay) {
+		t.Fatalf("replay at quota: got %v, want ErrReplay", err)
+	}
+	if err := c.Take("a", "over", t0.Add(2*Window+time.Second)); err != nil {
+		t.Fatalf("after expiry: %v", err)
+	}
+}
+
+func TestNonceCacheSeen(t *testing.T) {
+	c := NewNonceCache(4)
+	if c.Seen("k", "a", t0) {
+		t.Fatal("unknown nonce seen")
+	}
+	c.Take("k", "a", t0)
+	if !c.Seen("k", "a", t0.Add(2*Window)) {
+		t.Fatal("live nonce not seen")
+	}
+	if c.Seen("k", "a", t0.Add(2*Window+time.Second)) {
+		t.Fatal("expired nonce seen")
+	}
+	if c.Seen("other", "a", t0) {
+		t.Fatal("nonce seen under another key")
 	}
 }

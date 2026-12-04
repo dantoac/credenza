@@ -41,11 +41,11 @@ func (s *Server) signed(h signedHandler) http.Handler {
 			return
 		}
 		// The key is looked up once, before Verify, to pick the nonce
-		// cache. A pending key, which anyone can get by enrolling, first
-		// takes a nonce of pendingNonces, a quota that keeps it from
-		// filling the shared cache, and then the same nonce of the shared
-		// cache too: every nonce lives in the shared cache, so a request
-		// sent while pending cannot be replayed once the key is approved.
+		// cache. A pending key, which anyone can get by enrolling, never
+		// touches the shared cache: its nonces go to pendingNonces only.
+		// An approved key's request is also refused when its nonce is in
+		// pendingNonces, so a request signed while the key was pending
+		// cannot be replayed once the owner approves it.
 		pub, name, known := s.svc.KeyFor(r.Header.Get(sign.HeaderKey))
 		nonces := s.nonces
 		if name == "" {
@@ -55,8 +55,8 @@ func (s *Server) signed(h signedHandler) http.Handler {
 		fp, err := sign.Verify(r, body, func(string) (ed25519.PublicKey, bool) {
 			return pub, known
 		}, s.fp, now, nonces)
-		if err == nil && name == "" {
-			err = s.nonces.Take(fp, r.Header.Get(sign.HeaderNonce), now)
+		if err == nil && name != "" && s.pendingNonces.Seen(fp, r.Header.Get(sign.HeaderNonce), now) {
+			err = sign.ErrReplay
 		}
 		if err != nil {
 			s.fail(w, err)
@@ -109,6 +109,15 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 func decode(body []byte, v any) error {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
+	}
+	return decodeRequired(body, v)
+}
+
+// decodeRequired is decode for a body that must be present: an empty one
+// is ErrUsage.
+func decodeRequired(body []byte, v any) error {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return fmt.Errorf("%w: request body required", service.ErrUsage)
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()

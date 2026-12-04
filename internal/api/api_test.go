@@ -861,24 +861,81 @@ func TestAdminApproveAndScopes(t *testing.T) {
 
 func TestPendingKeysDoNotFillSharedNonces(t *testing.T) {
 	e := newTestEnv(t, nil)
-	e.srv.pendingNonces = sign.NewNonceCache(2)
-	e.srv.nonces = sign.NewNonceCache(3)
+	e.srv.nonces = sign.NewNonceCache(2)
 	laptop := e.approve(t, "laptop", laptopSpec)
 	pending := newKey(t)
 	if _, err := e.svc.Enroll(pending.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1")); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 3 {
-		want := http.StatusForbidden
-		if i == 2 {
-			want = http.StatusServiceUnavailable // the pending quota is used up
-		}
-		if code, out := e.do(t, pending, "GET", "/v1/self", nil); code != want {
-			t.Fatalf("pending %d: %d %s, want %d", i+1, code, out, want)
+	c := e.httpClient()
+	for i := range 5 {
+		if code, out := send(t, c, e.request(t, pending, "GET", "/v1/self", nil, time.Now())); code != http.StatusForbidden {
+			t.Fatalf("pending %d: %d %s", i+1, code, out)
 		}
 	}
-	if code, out := e.do(t, laptop, "GET", "/v1/self", nil); code != http.StatusOK {
-		t.Fatalf("approved after pending traffic: %d %s", code, out)
+	for i := range 2 {
+		if code, out := send(t, c, e.request(t, laptop, "GET", "/v1/self", nil, time.Now())); code != http.StatusOK {
+			t.Fatalf("approved %d after pending traffic: %d %s", i+1, code, out)
+		}
+	}
+}
+
+func TestOneKeyQuotaLeavesOthers(t *testing.T) {
+	e := newTestEnv(t, nil)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	worker := e.approve(t, "worker-1", laptopSpec)
+	c := e.httpClient()
+	for i := range sign.PerKeyQuota {
+		if code, out := send(t, c, e.request(t, laptop, "GET", "/v1/self", nil, time.Now())); code != http.StatusOK {
+			t.Fatalf("laptop %d: %d %s", i+1, code, out)
+		}
+	}
+	code, out := send(t, c, e.request(t, laptop, "GET", "/v1/self", nil, time.Now()))
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("laptop over its quota: %d %s, want 503", code, out)
+	}
+	if code, out := send(t, c, e.request(t, worker, "GET", "/v1/self", nil, time.Now())); code != http.StatusOK {
+		t.Fatalf("worker-1 while laptop is at its quota: %d %s", code, out)
+	}
+}
+
+func TestDeclarativeBodiesRequired(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "worker-1", client.Spec{
+		Perms:       []client.Perm{client.Scopes, client.Hosts},
+		ScopePrefix: "pool/", ScopeSecrets: []string{"example-token"}, HostPrefix: "pool-",
+	})
+	for _, c := range []struct {
+		target string
+		body   any
+		want   int
+	}{
+		{"/v1/scopes", nil, 400},
+		{"/v1/scopes", `{}`, 400},
+		{"/v1/scopes", `{"scopes":null}`, 400},
+		{"/v1/scopes", `{"scopes":{}}`, 200},
+		{"/v1/hosts", nil, 400},
+		{"/v1/hosts", `{}`, 400},
+		{"/v1/hosts", `{"hosts":null}`, 400},
+		{"/v1/hosts", `{"hosts":[]}`, 200},
+	} {
+		if code, out := e.do(t, key, "PUT", c.target, c.body); code != c.want {
+			t.Errorf("PUT %s %v: %d %s, want %d", c.target, c.body, code, out, c.want)
+		}
+	}
+	e.approve(t, "laptop", laptopSpec)
+	pending := newKey(t)
+	if _, err := e.svc.Enroll(pending.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/clients/laptop", nil); code != http.StatusBadRequest {
+		t.Errorf("client set without body: %d %s, want 400", code, out)
+	}
+	if code, out := e.admin(t, "POST", "/v1/admin/clients/worker-2/approve", nil); code != http.StatusBadRequest {
+		t.Errorf("approve without body: %d %s, want 400", code, out)
+	}
+	if got := e.svc.State.View().Clients["laptop"].Perms; len(got) != 2 {
+		t.Errorf("laptop perms changed to %v", got)
 	}
 }
 

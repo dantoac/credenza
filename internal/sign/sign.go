@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -147,18 +148,23 @@ func Verify(r *http.Request, body []byte, key func(fp string) (ed25519.PublicKey
 	return fp, nil
 }
 
-// NonceCache remembers recently used nonces per key. It is safe for
-// concurrent use.
+// PerKeyQuota is the most live nonces a NonceCache holds for one key, so
+// one key that sends requests fast blocks only itself.
+const PerKeyQuota = 256
+
+// NonceCache remembers recently used nonces per key, at most PerKeyQuota
+// live ones for each key. It is safe for concurrent use.
 type NonceCache struct {
-	mu   sync.Mutex
-	max  int
-	seen map[string]time.Time
+	mu    sync.Mutex
+	max   int
+	seen  map[string]time.Time
+	perFP map[string]int // live entries of seen by fingerprint
 }
 
 // NewNonceCache returns a cache that holds at most n live nonces. An n
 // below 1 is taken as 1.
 func NewNonceCache(n int) *NonceCache {
-	return &NonceCache{max: max(n, 1), seen: make(map[string]time.Time)}
+	return &NonceCache{max: max(n, 1), seen: make(map[string]time.Time), perFP: make(map[string]int)}
 }
 
 // Use records the nonce and reports true, or reports false if the same
@@ -168,26 +174,52 @@ func (c *NonceCache) Use(fp, nonce string, now time.Time) bool {
 	return c.Take(fp, nonce, now) == nil
 }
 
-// Take records the nonce. It returns ErrReplay if the same (fp, nonce)
-// was already seen within 2*Window. When the cache is full it drops
-// expired entries first and, if it is still full, returns ErrBusy.
-func (c *NonceCache) Take(fp, nonce string, now time.Time) error {
-	k := fp + "\x00" + nonce
+func nonceKey(fp, nonce string) string { return fp + "\x00" + nonce }
+
+// Seen reports whether (fp, nonce) was recorded within 2*Window, without
+// recording it.
+func (c *NonceCache) Seen(fp, nonce string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if at, ok := c.seen[k]; ok && now.Sub(at) <= 2*Window {
+	at, ok := c.seen[nonceKey(fp, nonce)]
+	return ok && now.Sub(at) <= 2*Window
+}
+
+// Take records the nonce. It returns ErrReplay if the same (fp, nonce)
+// was already seen within 2*Window. When the cache is full, or fp holds
+// PerKeyQuota live nonces, it drops expired entries first and, if there
+// is still no room, returns ErrBusy.
+func (c *NonceCache) Take(fp, nonce string, now time.Time) error {
+	k := nonceKey(fp, nonce)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	at, ok := c.seen[k]
+	if ok && now.Sub(at) <= 2*Window {
 		return ErrReplay
 	}
-	if _, ok := c.seen[k]; !ok && len(c.seen) >= c.max {
-		for key, at := range c.seen {
-			if now.Sub(at) > 2*Window {
-				delete(c.seen, key)
-			}
-		}
-		if len(c.seen) >= c.max {
+	if !ok && (len(c.seen) >= c.max || c.perFP[fp] >= PerKeyQuota) {
+		c.dropExpired(now)
+		if len(c.seen) >= c.max || c.perFP[fp] >= PerKeyQuota {
 			return ErrBusy
 		}
 	}
+	if _, ok := c.seen[k]; !ok {
+		c.perFP[fp]++
+	}
 	c.seen[k] = now
 	return nil
+}
+
+// dropExpired forgets the entries older than 2*Window. c.mu must be held.
+func (c *NonceCache) dropExpired(now time.Time) {
+	for key, at := range c.seen {
+		if now.Sub(at) <= 2*Window {
+			continue
+		}
+		delete(c.seen, key)
+		fp, _, _ := strings.Cut(key, "\x00")
+		if c.perFP[fp]--; c.perFP[fp] <= 0 {
+			delete(c.perFP, fp)
+		}
+	}
 }

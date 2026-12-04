@@ -27,8 +27,9 @@ const (
 	maxBody = 256 << 10
 	// nonceCapacity is the size of the shared nonce cache.
 	nonceCapacity = 4096
-	// pendingNonceCapacity is the size of the nonce cache of pending keys.
-	pendingNonceCapacity = 256
+	// pendingNonceCapacity is the size of the nonce cache of pending
+	// keys: a full quota for each key that can be pending at once.
+	pendingNonceCapacity = service.MaxPending * sign.PerKeyQuota
 
 	headerTimeout  = 10 * time.Second
 	readTimeout    = 30 * time.Second
@@ -57,10 +58,8 @@ type Server struct {
 	svc    *service.Service
 	fp     string // the server's own fingerprint, part of every signature
 	nonces *sign.NonceCache
-	// pendingNonces is the quota of the keys still pending, which anyone
-	// can create by enrolling: their nonces go here first and then to
-	// nonces, so at most pendingNonceCapacity live entries of nonces are
-	// theirs.
+	// pendingNonces holds the nonces of the keys still pending, which
+	// anyone can create by enrolling, so they never fill nonces.
 	pendingNonces *sign.NonceCache
 	conns         *conns
 	enroll        *rateLimiter
