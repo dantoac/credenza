@@ -1,26 +1,27 @@
 // Copyright (C) 2026 Daniel Aguayo
 // SPDX-License-Identifier: Apache-2.0
 
-// Package policy reads the broker's policy file: which grants each
-// project gets on mint, and which host, method and path each grant's
-// token may reach. Every error starts with "policy: ".
+// Package policy holds the rules of credenza: scopes (the grants a client
+// may ask tokens for), destination-bound secrets (Binding) and which host,
+// method and path each grant's token may reach. Every error starts with
+// "policy: ".
 package policy
 
 import (
 	"encoding/json/v2"
 	"fmt"
-	"io"
 	"net/netip"
-	"os"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
-// Policy is the content of policy.json.
+// Policy is the content of the credenza 2 policy.json.
+//
+// Deprecated: kept only because internal/token and internal/proxy tests
+// still use it. It goes away with the rewrite of those packages.
 type Policy struct {
 	Version  int                `json:"version"` // must be 1
 	Projects map[string][]Grant `json:"projects"`
@@ -28,12 +29,14 @@ type Policy struct {
 
 // Grant is one secret a project's tasks may use through a temporary token.
 type Grant struct {
-	Env         string        `json:"env"`          // ^[A-Z_][A-Z0-9_]{0,63}$, unique per project
-	Secret      string        `json:"secret"`       // store.ValidSecretName rules
-	TTLText     string        `json:"ttl"`          // time.ParseDuration, 0 < ttl <= 24h
-	TokenPrefix string        `json:"token_prefix"` // optional, ^[A-Za-z0-9_-]{0,32}$, empty means "fbt_"
-	Allow       []Rule        `json:"allow"`        // at least one
-	TTL         time.Duration `json:"-"`            // set by Parse
+	Env         string        `json:"env"`                   // ^[A-Z_][A-Z0-9_]{0,63}$, unique per project
+	Secret      string        `json:"secret"`                // store.ValidSecretName rules
+	TTLText     string        `json:"ttl"`                   // time.ParseDuration, 0 < ttl <= 24h
+	TokenPrefix string        `json:"token_prefix"`          // optional, ^[A-Za-z0-9_-]{0,32}$, empty means DefaultTokenPrefix
+	Allow       []Rule        `json:"allow"`                 // at least one
+	Unset       []string      `json:"unset,omitempty"`       // variable names (ValidEnv) the client removes from the task environment
+	LocalLogin  []string      `json:"local_login,omitempty"` // paths starting "~/", no ".." segment
+	TTL         time.Duration `json:"-"`                     // set by validation
 }
 
 // Rule allows requests to one host with the listed methods and paths.
@@ -55,6 +58,8 @@ var (
 )
 
 // ValidProject reports whether s is an "owner/repo" project name.
+//
+// Deprecated: internal/token still calls it; scopes use ValidScopeName.
 func ValidProject(s string) bool {
 	return projectName.MatchString(s)
 }
@@ -95,63 +100,11 @@ func Parse(b []byte) (*Policy, error) {
 	return &p, nil
 }
 
-// Load reads and parses the policy file at path. It refuses a file that
-// is not a regular file, is not owned by the running user, or is group or
-// world writable. O_NONBLOCK keeps the open of a FIFO from waiting for a
-// writer; it does not change reads of a regular file.
-func Load(path string) (*Policy, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, fmt.Errorf("policy: %w", err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("policy: %w", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("policy: %s: not a regular file", path)
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, fmt.Errorf("policy: %s: cannot read file owner", path)
-	}
-	if uint64(st.Uid) != uint64(os.Getuid()) {
-		return nil, fmt.Errorf("policy: %s: owned by uid %d, want uid %d", path, st.Uid, os.Getuid())
-	}
-	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
-		return nil, fmt.Errorf("policy: %s: group or world writable (mode %04o)", path, perm)
-	}
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return nil, fmt.Errorf("policy: %w", err)
-	}
-	return Parse(b)
-}
-
 // Grants returns the grants of project and whether the policy lists it.
 // A listed project may have no grants; mint denies it like a missing one.
 func (p *Policy) Grants(project string) ([]Grant, bool) {
 	g, ok := p.Projects[project]
 	return g, ok
-}
-
-// Hosts returns the distinct rule hosts of every grant, sorted.
-func (p *Policy) Hosts() []string {
-	seen := map[string]bool{}
-	var hosts []string
-	for _, grants := range p.Projects {
-		for _, g := range grants {
-			for _, r := range g.Allow {
-				if !seen[r.Host] {
-					seen[r.Host] = true
-					hosts = append(hosts, r.Host)
-				}
-			}
-		}
-	}
-	sort.Strings(hosts)
-	return hosts
 }
 
 // Allows reports whether a request to host with method and cleanPath (the
@@ -224,6 +177,16 @@ func (g *Grant) validate(at string) error {
 	for j, r := range g.Allow {
 		if err := r.validate(fmt.Sprintf("%s.allow[%d]", at, j)); err != nil {
 			return err
+		}
+	}
+	for j, name := range g.Unset {
+		if !envName.MatchString(name) {
+			return fmt.Errorf("policy: %s.unset[%d]: %q must match %s", at, j, name, envName)
+		}
+	}
+	for j, p := range g.LocalLogin {
+		if !validLocalLogin(p) {
+			return fmt.Errorf("policy: %s.local_login[%d]: %q must start with \"~/\" and have no \"..\" segment", at, j, p)
 		}
 	}
 	return nil

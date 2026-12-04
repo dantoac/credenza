@@ -1,0 +1,83 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package policy
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestBindingHeaderFixedList(t *testing.T) {
+	if err := (Binding{Header: "Cookie"}).Validate(); err == nil {
+		t.Error("Cookie: Validate succeeded, want error")
+	} else if !strings.HasPrefix(err.Error(), "policy: ") {
+		t.Errorf("error %q lacks the policy: prefix", err)
+	}
+	if err := (Binding{Header: "X-Api-Key"}).Validate(); err != nil {
+		t.Errorf("X-Api-Key: %v", err)
+	}
+	if err := (Binding{Header: "Authorization"}).Validate(); err != nil {
+		t.Errorf("Authorization: %v", err)
+	}
+	if err := (Binding{Header: "authorization"}).Validate(); err == nil {
+		t.Error("lowercase authorization: Validate succeeded, want error")
+	}
+}
+
+func TestBindingValidate(t *testing.T) {
+	tests := []struct {
+		name string
+		b    Binding
+		want string // "" means success
+	}{
+		{"no hosts", Binding{Header: "Authorization"}, ""},
+		{"hosts and deny", Binding{Hosts: []string{"api.example.com"}, Header: "Authorization", DenyPaths: []string{"/tokens/", "/admin"}}, ""},
+		{"bad host", Binding{Hosts: []string{"API.example.com"}, Header: "Authorization"}, "hosts[0]"},
+		{"ip host", Binding{Hosts: []string{"192.0.2.1"}, Header: "Authorization"}, "hosts[0]"},
+		{"repeated host", Binding{Hosts: []string{"api.example.com", "example.com", "api.example.com"}, Header: "Authorization"}, "hosts[2]"},
+		{"bad deny path", Binding{Header: "Authorization", DenyPaths: []string{"tokens"}}, "deny_paths[0]"},
+		{"deny path dotdot", Binding{Header: "Authorization", DenyPaths: []string{"/a/../b"}}, "deny_paths[0]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.b.Validate()
+			if tt.want == "" {
+				if err != nil {
+					t.Errorf("Validate: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Validate error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestBindingDenies(t *testing.T) {
+	b := Binding{DenyPaths: []string{"/tokens/", "/admin"}}
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"/tokens/", true},
+		{"/tokens/x", true},
+		{"/tokens/x/y", true},
+		{"/tokens", false},
+		{"/tokensx", false},
+		{"/admin", true},
+		{"/admin/", false},
+		{"/admin/x", false},
+		{"/administrator", false},
+		{"/", false},
+	}
+	for _, tt := range tests {
+		if got := b.Denies(tt.path); got != tt.want {
+			t.Errorf("Denies(%q) = %v, want %v", tt.path, got, tt.want)
+		}
+	}
+	if (Binding{}).Denies("/anything") {
+		t.Error("empty binding denies a path")
+	}
+}

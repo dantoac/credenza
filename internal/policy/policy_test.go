@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -227,90 +226,6 @@ func TestCleanRequestPath(t *testing.T) {
 	// Build the URL directly so the decoded path holds a raw backslash.
 	if _, ok := CleanRequestPath(&url.URL{Path: `/a\b`}); ok {
 		t.Error(`CleanRequestPath(/a\b) ok = true, want false`)
-	}
-}
-
-func writePolicy(t *testing.T, mode os.FileMode) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(path, readValid(t), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Chmod after writing, so the umask does not mask the bits under test.
-	if err := os.Chmod(path, mode); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func TestLoadPermissions(t *testing.T) {
-	tests := []struct {
-		mode os.FileMode
-		want string // "" means success
-	}{
-		{0o644, ""},
-		{0o600, ""},
-		{0o664, "group or world writable"},
-		{0o646, "group or world writable"},
-	}
-	for _, tt := range tests {
-		p, err := Load(writePolicy(t, tt.mode))
-		if tt.want == "" {
-			if err != nil {
-				t.Errorf("mode %o: Load: %v", tt.mode, err)
-			} else if _, ok := p.Grants("example/app"); !ok {
-				t.Errorf("mode %o: loaded policy has no example/app", tt.mode)
-			}
-			continue
-		}
-		if err == nil || !strings.Contains(err.Error(), tt.want) {
-			t.Errorf("mode %o: Load error = %v, want %q", tt.mode, err, tt.want)
-		}
-	}
-}
-
-func TestLoadRejects(t *testing.T) {
-	dir := t.TempDir()
-	if _, err := Load(filepath.Join(dir, "missing.json")); err == nil || !strings.HasPrefix(err.Error(), "policy: ") {
-		t.Errorf("missing file: Load error = %v, want policy: prefix", err)
-	}
-	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "regular file") {
-		t.Errorf("directory: Load error = %v, want regular file error", err)
-	}
-	fifo := filepath.Join(dir, "fifo.json")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := Load(fifo)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "regular file") {
-			t.Errorf("FIFO: Load error = %v, want regular file error", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("FIFO: Load blocked")
-	}
-	bad := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(bad, []byte(`{"version": 2}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), "version") {
-		t.Errorf("version 2: Load error = %v, want version error", err)
-	}
-}
-
-func TestHosts(t *testing.T) {
-	p, err := Parse(readValid(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"api.anthropic.com", "api.github.com", "github.com"}
-	if got := p.Hosts(); !slices.Equal(got, want) {
-		t.Errorf("Hosts() = %v, want %v", got, want)
 	}
 }
 
