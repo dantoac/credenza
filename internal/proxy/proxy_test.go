@@ -456,7 +456,7 @@ func TestProxySubstitutesToken(t *testing.T) {
 				t.Errorf("upstream got %+v", got)
 			}
 			e := h.lastAudit()
-			if e.Event != "proxy" || e.Task != "T1" || e.Secret != c.secret || e.Host != c.host ||
+			if e.Event != "proxy" || e.Scope != "example/app" || e.Secret != c.secret || e.Host != c.host ||
 				e.Method != c.method || e.Path != c.path || e.Decision != "allow" || e.Reason != "" {
 				t.Errorf("audit %+v", e)
 			}

@@ -82,8 +82,8 @@ func TestWriteAppendsJSONLines(t *testing.T) {
 	}
 	local := time.Date(2026, 10, 31, 9, 0, 0, 0, time.FixedZone("CLT", -3*3600))
 	for _, e := range []Event{
-		{Event: "mint", Task: "t1", Project: "example/app", Secret: "github-app", Decision: "allow"},
-		{Time: local, Event: "proxy", Host: "api.github.com", Method: "GET", Path: "/repos/example/app", Client: "10.0.0.5", Decision: "deny", Reason: "path"},
+		{Event: "mint", Actor: "worker-1", Scope: "example/app", Secret: "github-app", Decision: "allow"},
+		{Time: local, Event: "proxy", Host: "api.github.com", Method: "GET", Path: "/repos/example/app", Client: "worker-1", Addr: "192.0.2.5", Decision: "deny", Reason: "path"},
 	} {
 		if err := l.Write(e); err != nil {
 			t.Fatal(err)
@@ -96,7 +96,7 @@ func TestWriteAppendsJSONLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Write(Event{Event: "revoke", Task: "t1", Decision: "allow"}); err != nil {
+	if err := l.Write(Event{Event: "revoke", Lease: "ls_example", Decision: "allow"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Close(); err != nil {
@@ -272,7 +272,7 @@ func TestOpenRepairsTornTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Write(Event{Event: "revoke", Task: "t1", Decision: "allow"}); err != nil {
+	if err := l.Write(Event{Event: "revoke", Lease: "ls_example", Decision: "allow"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Close(); err != nil {
@@ -301,7 +301,7 @@ func TestConcurrentWrites(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range 20 {
-				e := Event{Event: "proxy", Task: fmt.Sprintf("g%d-%d", g, i), Decision: "deny", Reason: "path"}
+				e := Event{Event: "proxy", Actor: fmt.Sprintf("g%d-%d", g, i), Decision: "deny", Reason: "path"}
 				if i%5 == 0 {
 					e.Decision = "allow"
 				}
@@ -329,7 +329,7 @@ func TestConcurrentWrites(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
 			t.Fatalf("line %d %q: %v", i, line, err)
 		}
-		seen[e.Task] = true
+		seen[e.Actor] = true
 	}
 	if len(seen) != 1000 {
 		t.Fatalf("got %d distinct events, want 1000", len(seen))
@@ -340,15 +340,18 @@ func TestEventHasNoValueField(t *testing.T) {
 	want := []struct{ name, tag string }{
 		{"Time", "time"},
 		{"Event", "event"},
-		{"Task", "task,omitempty"},
-		{"Project", "project,omitempty"},
+		{"Actor", "actor,omitempty"},
+		{"Lease", "lease,omitempty"},
+		{"Scope", "scope,omitempty"},
 		{"Secret", "secret,omitempty"},
 		{"Host", "host,omitempty"},
 		{"Method", "method,omitempty"},
 		{"Path", "path,omitempty"},
 		{"Client", "client,omitempty"},
+		{"Addr", "addr,omitempty"},
 		{"Decision", "decision"},
 		{"Reason", "reason,omitempty"},
+		{"Diff", "diff,omitempty"},
 	}
 	typ := reflect.TypeFor[Event]()
 	if typ.NumField() != len(want) {
@@ -417,10 +420,10 @@ func TestSyncOnAllowOnly(t *testing.T) {
 	l := newLog(f, clock)
 	events := []Event{
 		{Event: "proxy", Host: "api.github.com", Decision: "allow"},
-		{Event: "mint", Task: "t1", Decision: "allow"},
-		{Event: "revoke", Task: "t1", Decision: "allow"},
+		{Event: "mint", Actor: "owner", Decision: "allow"},
+		{Event: "revoke", Lease: "ls_example", Decision: "allow"},
 		{Event: "proxy", Host: "api.github.com", Decision: "deny", Reason: "path"},
-		{Event: "mint", Task: "t2", Decision: "deny", Reason: "policy"},
+		{Event: "mint", Actor: "owner", Decision: "deny", Reason: "policy"},
 	}
 	for _, e := range events {
 		if err := l.Write(e); err != nil {
@@ -473,7 +476,7 @@ func TestConcurrentWritesSerialized(t *testing.T) {
 				if i%5 == 0 {
 					d = "allow"
 				}
-				if err := l.Write(Event{Event: "proxy", Task: fmt.Sprintf("g%d-%d", g, i), Decision: d}); err != nil {
+				if err := l.Write(Event{Event: "proxy", Actor: fmt.Sprintf("g%d-%d", g, i), Decision: d}); err != nil {
 					t.Error(err)
 				}
 			}
@@ -492,7 +495,7 @@ func TestAuditLineWorstCase(t *testing.T) {
 	// json.Marshal escapes <, >, &, control bytes and U+2028 to 6 bytes
 	// each, so a line is bounded by six times the capped fields plus the
 	// fixed fields.
-	const bound = 6*(MaxHost+MaxMethod+MaxPath) + 256
+	const bound = 6*(MaxHost+MaxMethod+MaxPath+MaxDiff) + 256
 	f := &fakeFile{}
 	l := newLog(f, clock)
 	e := Event{
@@ -500,6 +503,7 @@ func TestAuditLineWorstCase(t *testing.T) {
 		Host:     strings.Repeat("<", 10<<10),
 		Method:   strings.Repeat("\x01", 10<<10),
 		Path:     strings.Repeat("\u2028", 10<<10),
+		Diff:     strings.Repeat("&", 10<<10),
 		Decision: "deny",
 		Reason:   "port",
 	}
@@ -517,7 +521,7 @@ func TestWriteAfterTornWriteStartsNewLine(t *testing.T) {
 	if err := l.Write(Event{Event: "proxy", Decision: "deny", Reason: "path"}); !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("torn write: got %v, want ENOSPC", err)
 	}
-	if err := l.Write(Event{Event: "mint", Task: "t1", Decision: "allow"}); err != nil {
+	if err := l.Write(Event{Event: "mint", Actor: "owner", Decision: "allow"}); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSuffix(f.buf.String(), "\n"), "\n")
@@ -543,5 +547,102 @@ func TestWriteAfterClose(t *testing.T) {
 		if err := l.Write(Event{Event: "proxy", Decision: d}); !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("%s after Close: got %v, want os.ErrClosed", d, err)
 		}
+	}
+}
+
+func TestEventDiffCut(t *testing.T) {
+	f := &fakeFile{}
+	l := newLog(f, clock)
+	// A 10 KiB diff whose 2-byte rune straddles the cut.
+	e := Event{Event: "scope", Actor: "owner", Scope: "pool/a", Diff: straddle(MaxDiff), Decision: "allow"}
+	if err := l.Write(e); err != nil {
+		t.Fatal(err)
+	}
+	var got Event
+	if err := json.Unmarshal(f.buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Diff) > MaxDiff {
+		t.Fatalf("diff is %d bytes, want <= %d", len(got.Diff), MaxDiff)
+	}
+	if !utf8.ValidString(got.Diff) || strings.ContainsRune(got.Diff, utf8.RuneError) {
+		t.Fatalf("diff is not clean UTF-8")
+	}
+	if got.Diff != strings.Repeat("a", MaxDiff-1) {
+		t.Fatalf("diff cut wrong: %d bytes", len(got.Diff))
+	}
+	// A short multi-line diff is kept whole.
+	short := "+ host api.example.com\n- host example.com"
+	f.buf.Reset()
+	if err := l.Write(Event{Event: "scope", Diff: short, Decision: "allow"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(f.buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Diff != short {
+		t.Fatalf("diff = %q, want %q", got.Diff, short)
+	}
+}
+
+func TestEventFieldsJSON(t *testing.T) {
+	f := &fakeFile{}
+	l := newLog(f, clock)
+	e := Event{
+		Event: "proxy", Actor: "worker-1", Lease: "ls_example", Scope: "pool/a",
+		Client: "worker-1", Addr: "192.0.2.5", Diff: "+ x", Decision: "allow",
+	}
+	if err := l.Write(e); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(f.buf.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{
+		"actor": "worker-1", "lease": "ls_example", "scope": "pool/a",
+		"client": "worker-1", "addr": "192.0.2.5", "diff": "+ x",
+	} {
+		if raw[k] != want {
+			t.Errorf("key %q = %v, want %q", k, raw[k], want)
+		}
+	}
+	for _, k := range []string{"task", "project"} {
+		if _, ok := raw[k]; ok {
+			t.Errorf("key %q present, want removed", k)
+		}
+	}
+	// Empty optional fields are omitted.
+	f.buf.Reset()
+	if err := l.Write(Event{Event: "revoke", Decision: "deny"}); err != nil {
+		t.Fatal(err)
+	}
+	raw = nil
+	if err := json.Unmarshal(f.buf.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"actor", "lease", "scope", "client", "addr", "diff"} {
+		if _, ok := raw[k]; ok {
+			t.Errorf("empty key %q not omitted", k)
+		}
+	}
+}
+
+func TestChangeEventsSynced(t *testing.T) {
+	f := &fakeFile{}
+	l := newLog(f, clock)
+	for _, ev := range []string{"secret", "scope", "client", "ca", "enroll"} {
+		if err := l.Write(Event{Event: ev, Actor: "owner", Decision: "allow"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.syncs != 5 {
+		t.Fatalf("syncs after allow change events = %d, want 5", f.syncs)
+	}
+	if err := l.Write(Event{Event: "scope", Actor: "owner", Decision: "deny", Reason: "invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.syncs != 5 {
+		t.Fatalf("a deny change event synced: syncs = %d, want 5", f.syncs)
 	}
 }

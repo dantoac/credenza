@@ -170,7 +170,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.countDeny(w, reasonNotConnect)
 		return
 	}
-	ev := audit.Event{Event: "proxy", Method: r.Method, Client: client.String()}
+	ev := audit.Event{Event: "proxy", Method: r.Method, Addr: client.String()}
 	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host, port = r.Host, ""
@@ -260,7 +260,7 @@ type tunnel struct {
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Client: t.client}
+	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Addr: t.client}
 	if !strings.EqualFold(stripPort(r.Host), t.host) {
 		t.deny(w, ev, reasonHostMismatch)
 		return
@@ -289,7 +289,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonToken)
 		return
 	}
-	ev.Task, ev.Project, ev.Secret = scope.Task, scope.Project, scope.Secret
+	ev.Scope, ev.Secret = scope.Project, scope.Secret
 	cleanPath, ok := policy.CleanRequestPath(r.URL)
 	if !ok {
 		t.deny(w, ev, reasonPath)
@@ -443,7 +443,7 @@ func (h *Handler) deny(w http.ResponseWriter, ev audit.Event, reason string) {
 // episode of counted denies starts. Allows are never limited. A failed
 // deny write still denies.
 func (h *Handler) audit(ev audit.Event, reason string) {
-	if ok, first := h.limiter.allow(ev.Client, h.cfg.Now()); !ok {
+	if ok, first := h.limiter.allow(ev.Addr, h.cfg.Now()); !ok {
 		if !first {
 			h.count(reasonRateLimited)
 			return

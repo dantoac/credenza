@@ -7,10 +7,10 @@
 // events are synced to disk before Write returns; deny events are not, so
 // a flood of denies costs no fsync.
 //
-// Host, Method and Path are cut to MaxHost, MaxMethod and MaxPath bytes.
-// encoding/json escapes <, >, &, control bytes and U+2028/U+2029 to six
-// bytes each, so those three fields take at most 6*(253+16+512) = 4686
-// bytes of a line.
+// Host, Method, Path and Diff are cut to MaxHost, MaxMethod, MaxPath and
+// MaxDiff bytes. encoding/json escapes <, >, &, control bytes and
+// U+2028/U+2029 to six bytes each, so those four fields take at most
+// 6*(253+16+512+4096) = 29262 bytes of a line.
 package audit
 
 import (
@@ -28,17 +28,20 @@ import (
 
 // Event has no field that can carry a secret or a token value.
 type Event struct {
-	Time     time.Time `json:"time"`  // UTC, RFC 3339 with nanoseconds (encoding/json default)
-	Event    string    `json:"event"` // "mint" | "renew" | "revoke" | "proxy" | "secret" | "policy"
-	Task     string    `json:"task,omitempty"`
-	Project  string    `json:"project,omitempty"`
+	Time     time.Time `json:"time"`             // UTC, RFC 3339 with nanoseconds (encoding/json default)
+	Event    string    `json:"event"`            // "mint" | "renew" | "revoke" | "proxy" | "direct" | "secret" | "scope" | "client" | "ca" | "enroll"
+	Actor    string    `json:"actor,omitempty"`  // client that asked, or "owner"
+	Lease    string    `json:"lease,omitempty"`  // lease id, never the token
+	Scope    string    `json:"scope,omitempty"`  // scope name
 	Secret   string    `json:"secret,omitempty"` // secret name
 	Host     string    `json:"host,omitempty"`
 	Method   string    `json:"method,omitempty"`
 	Path     string    `json:"path,omitempty"`   // URL path only, never the query
-	Client   string    `json:"client,omitempty"` // remote IP
+	Client   string    `json:"client,omitempty"` // proxy client name
+	Addr     string    `json:"addr,omitempty"`   // remote IP
 	Decision string    `json:"decision"`         // "allow" | "deny"
 	Reason   string    `json:"reason,omitempty"` // short code, see Task 8 and Task 9; renew: "live=<n>" on allow, "gone", "max-session" or "project" on deny; secret: "add", "replace" or "rm"; policy: "sha256=<hex>" on allow, "invalid sha256=<hex>" or "failed sha256=<hex>" on deny
+	Diff     string    `json:"diff,omitempty"`   // change lines joined with "\n", cut to MaxDiff bytes
 }
 
 // Byte limits for the fields a client controls.
@@ -46,6 +49,7 @@ const (
 	MaxHost   = 253
 	MaxMethod = 16
 	MaxPath   = 512
+	MaxDiff   = 4096
 )
 
 // file is what Log writes to; *os.File satisfies it, tests pass a fake.
@@ -141,8 +145,8 @@ func newLog(f file, now func() time.Time) *Log {
 }
 
 // Write appends e as one JSON line in a single write. It sets Time to now
-// when zero, stores it in UTC, and cuts Host, Method and Path to MaxHost,
-// MaxMethod and MaxPath bytes of valid UTF-8. When e.Decision is "allow"
+// when zero, stores it in UTC, and cuts Host, Method, Path and Diff to
+// MaxHost, MaxMethod, MaxPath and MaxDiff bytes of valid UTF-8. When e.Decision is "allow"
 // it then syncs the file and returns the sync error.
 func (l *Log) Write(e Event) error {
 	if e.Time.IsZero() {
@@ -152,6 +156,7 @@ func (l *Log) Write(e Event) error {
 	e.Host = cut(e.Host, MaxHost)
 	e.Method = cut(e.Method, MaxMethod)
 	e.Path = cut(e.Path, MaxPath)
+	e.Diff = cut(e.Diff, MaxDiff)
 	b, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("encode audit event: %w", err)

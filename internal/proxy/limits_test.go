@@ -267,7 +267,7 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 	if len(events) != 4 {
 		t.Fatalf("audit has %d events, want 4 (the burst and one rate-limited)", len(events))
 	}
-	if e := events[3]; e.Reason != "rate-limited" || e.Decision != "deny" || e.Client == "" || e.Host != "api.github.com" {
+	if e := events[3]; e.Reason != "rate-limited" || e.Decision != "deny" || e.Addr == "" || e.Host != "api.github.com" {
 		t.Fatalf("episode event %+v", e)
 	}
 	h.clock.Advance(time.Second)
