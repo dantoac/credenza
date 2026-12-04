@@ -134,6 +134,8 @@ func Seal(d *Data, passphrase string, iter int) ([]byte, error) {
 
 // Open decrypts a blob made by Seal. Any authentication failure returns
 // ErrWrongPassphrase without a cause. A credenza 2 store returns ErrLegacy.
+// The data is validated, which also fills each grant's TTL; data that fails
+// validation is an error.
 func Open(blob []byte, passphrase string) (*Data, error) {
 	if bytes.HasPrefix(blob, []byte(magicV2)) {
 		return nil, ErrLegacy
@@ -160,6 +162,9 @@ func Open(blob []byte, passphrase string) (*Data, error) {
 	}
 	if d.Clients == nil {
 		d.Clients = map[string]client.Client{}
+	}
+	if err := d.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid store data: %w", err)
 	}
 	return &d, nil
 }

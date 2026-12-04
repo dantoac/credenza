@@ -16,9 +16,11 @@ import (
 const backupTimeFormat = "20060102T150405.000000000Z"
 
 // Backup copies the store file at storePath to
-// dir/store-<now in UTC>.enc (0600), creating dir with mode 0700 if needed.
-// The copy is written to a temporary file and renamed into place; only then
-// are the oldest copies beyond keep removed, in name order.
+// dir/store-<now in UTC>.enc (0600), creating dir with mode 0700 if needed
+// and removing group and other access from an existing dir. The copy is
+// written to a temporary file and renamed into place; only then are the
+// oldest other copies removed, in name order, so that keep copies remain
+// counting the one just written.
 func Backup(storePath, dir string, keep int, now time.Time) (err error) {
 	if keep < 1 {
 		return fmt.Errorf("backup keep %d must be at least 1", keep)
@@ -29,6 +31,17 @@ func Backup(storePath, dir string, keep int, now time.Time) (err error) {
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	// An existing dir loses any group and other access; the owner's bits
+	// are kept, so a dir the owner made read-only stays read-only.
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		if err := os.Chmod(dir, perm&^0o077); err != nil {
+			return err
+		}
 	}
 	f, err := os.CreateTemp(dir, ".backup-*")
 	if err != nil {
@@ -60,11 +73,12 @@ func Backup(storePath, dir string, keep int, now time.Time) (err error) {
 	if err := syncDir(dir); err != nil {
 		return fmt.Errorf("backup written, but syncing %s failed: %w", dir, err)
 	}
-	return prune(dir, keep)
+	return prune(dir, name, keep)
 }
 
-// prune removes the oldest store-*.enc files in dir beyond keep.
-func prune(dir string, keep int) error {
+// prune removes the oldest store-*.enc files in dir other than current,
+// leaving keep copies in total counting current.
+func prune(dir, current string, keep int) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -72,16 +86,17 @@ func prune(dir string, keep int) error {
 	var names []string
 	for _, e := range entries {
 		n := e.Name()
-		if e.Type().IsRegular() && strings.HasPrefix(n, "store-") && strings.HasSuffix(n, ".enc") {
+		if n != current && e.Type().IsRegular() && strings.HasPrefix(n, "store-") && strings.HasSuffix(n, ".enc") {
 			names = append(names, n)
 		}
 	}
-	if len(names) <= keep {
+	others := keep - 1
+	if len(names) <= others {
 		return nil
 	}
 	slices.Sort(names)
 	var errs []error
-	for _, n := range names[:len(names)-keep] {
+	for _, n := range names[:len(names)-others] {
 		if err := os.Remove(filepath.Join(dir, n)); err != nil {
 			errs = append(errs, err)
 		}

@@ -77,6 +77,9 @@ func TestBackupKeepsNewest(t *testing.T) {
 }
 
 func TestBackupFailureLeavesOldCopies(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
 	storePath, dir := backupFixture(t)
 	start := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
 	for i := range 3 {
@@ -104,5 +107,40 @@ func TestBackupRejectsKeep(t *testing.T) {
 	storePath, dir := backupFixture(t)
 	if err := Backup(storePath, dir, 0, time.Now()); err == nil {
 		t.Fatal("keep 0 accepted")
+	}
+}
+
+func TestBackupRestrictsExistingDir(t *testing.T) {
+	storePath, dir := backupFixture(t)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Backup(storePath, dir, 30, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := fi.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("dir mode %o, want 700", mode)
+	}
+}
+
+func TestBackupKeepsJustWritten(t *testing.T) {
+	storePath, dir := backupFixture(t)
+	later := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
+	earlier := later.Add(-time.Hour) // the clock went back between saves
+	for _, now := range []time.Time{later, earlier} {
+		if err := Backup(storePath, dir, 1, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"store-" + earlier.Format(backupTimeFormat) + ".enc"}
+	if got := listDir(t, dir); !slices.Equal(got, want) {
+		t.Fatalf("dir holds %v, want %v", got, want)
 	}
 }

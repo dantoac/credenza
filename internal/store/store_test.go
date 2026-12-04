@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
@@ -42,6 +43,7 @@ func sampleData() *Data {
 				Env:     "EXAMPLE_TOKEN",
 				Secret:  "example",
 				TTLText: "1h",
+				TTL:     time.Hour,
 				Allow:   []policy.Rule{{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{"/repos/"}}},
 			}}},
 		},
@@ -247,7 +249,7 @@ func TestOpenIterationBounds(t *testing.T) {
 func TestSaveAtomicAndMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.enc")
-	first := &Data{Version: 3, Secrets: map[string]Secret{"a": {Value: "EXAMPLE-NOT-A-SECRET-2"}}, Scopes: map[string]policy.Scope{}, Clients: map[string]client.Client{}}
+	first := &Data{Version: 3, Secrets: map[string]Secret{"a": {Value: "EXAMPLE-NOT-A-SECRET-2", Binding: policy.Binding{Header: "Authorization"}}}, Scopes: map[string]policy.Scope{}, Clients: map[string]client.Client{}}
 	second := sampleData()
 	for _, d := range []*Data{first, second} {
 		if err := Save(path, d, "right passphrase"); err != nil {
@@ -423,5 +425,41 @@ func TestCloneIsDeep(t *testing.T) {
 	}
 	if (*Data)(nil).Clone() != nil {
 		t.Fatal("nil clone is not nil")
+	}
+}
+
+func TestOpenFillsTTL(t *testing.T) {
+	d := sampleData()
+	g := &d.Scopes["laptop-dev"].Grants[0]
+	g.TTLText = "90m"
+	g.TTL = 0
+	blob, err := Seal(d, "right passphrase", MinIterations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(blob, "right passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl := got.Scopes["laptop-dev"].Grants[0].TTL; ttl != 90*time.Minute {
+		t.Fatalf("TTL after Open = %v, want 1h30m", ttl)
+	}
+}
+
+func TestOpenRejectsInvalidData(t *testing.T) {
+	d := sampleData()
+	c := d.Clients["laptop"]
+	c.Mint = []string{"nope"}
+	d.Clients["laptop"] = c
+	blob, err := Seal(d, "right passphrase", MinIterations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Open(blob, "right passphrase")
+	if err == nil || !strings.Contains(err.Error(), `scope "nope"`) {
+		t.Fatalf("got %v, want a validation error naming scope \"nope\"", err)
+	}
+	if strings.Contains(err.Error(), "EXAMPLE-NOT-A-SECRET") {
+		t.Fatal("secret value in error")
 	}
 }
