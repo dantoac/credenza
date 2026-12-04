@@ -339,8 +339,13 @@ func TestDropPresenterRevokesOrphans(t *testing.T) {
 		t.Fatal("the lease left with no presenters is still live")
 	}
 	after, ok := r.Lookup(both[0].Token)
-	if !ok || closed(sb.Done) || !reflect.DeepEqual(after.Presenters, []string{"worker-2"}) {
+	if !ok || !reflect.DeepEqual(after.Presenters, []string{"worker-2"}) {
 		t.Fatalf("shared lease after DropPresenter = %+v, %v; want live with [worker-2]", after, ok)
+	}
+	// The dropped presenter's requests in flight end; new ones under the
+	// narrowed lease get an open channel.
+	if !closed(sb.Done) || closed(after.Done) {
+		t.Fatal("DropPresenter must close the shared lease's old Done and give an open new one")
 	}
 	if r.HostAllowedFor("worker-1", "example.com") || !r.HostAllowedFor("worker-2", "example.com") {
 		t.Fatal("HostAllowedFor does not follow DropPresenter")

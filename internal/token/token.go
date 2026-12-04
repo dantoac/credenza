@@ -58,8 +58,9 @@ var ErrSelfLease = errors.New("a lease for its own owner cannot be renewed")
 // until Expires. Started is the mint time and never changes. Self marks a
 // lease minted for its own owner. Done is closed when the token leaves the
 // registry: on Revoke, RevokeOwner and DropPresenter, when Prune drops it
-// expired and when Renew drops or changes it; requests in flight with the
-// token end then.
+// expired and when Renew drops or changes it, and is replaced when
+// DropPresenter narrows the presenters; requests in flight with the token
+// end then.
 type Scope struct {
 	Lease, Owner, ScopeName, Env, Secret, Header string
 	DenyPaths, Presenters                        []string
@@ -301,7 +302,9 @@ func (r *Registry) RevokeOwner(owner string) int {
 
 // DropPresenter removes name from the presenters of every lease. A lease
 // left with no presenter is revoked, a Self lease included when name is
-// its owner. It returns the count of tokens revoked.
+// its owner. A lease that keeps other presenters closes and replaces the
+// Done channel of each token, so requests in flight end. It returns the
+// count of tokens revoked.
 func (r *Registry) DropPresenter(name string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -316,6 +319,12 @@ func (r *Registry) DropPresenter(name string) int {
 			continue
 		}
 		l.presenters = slices.Delete(slices.Clone(l.presenters), i, i+1)
+		// Narrowing the presenters is a scope change, as in Renew: the
+		// dropped presenter's requests in flight end now.
+		for _, e := range l.tokens {
+			close(e.done)
+			e.done = make(chan struct{})
+		}
 	}
 	return n
 }
