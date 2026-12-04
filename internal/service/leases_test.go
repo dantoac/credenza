@@ -291,3 +291,35 @@ func TestMintRacesClientRemove(t *testing.T) {
 		t.Fatalf("%d leases of the removed laptop survived", len(got))
 	}
 }
+
+// TestMintRacesScopeAndSecretChange changes the scope or the secret's
+// binding while Mint is between its checks and the registry insert: the
+// lease minted under the old content must not survive.
+func TestMintRacesScopeAndSecretChange(t *testing.T) {
+	narrower := exampleScope("example-token")
+	narrower.Grants[0].Allow[0].Methods = []string{"HEAD"}
+	denyAdmin := bind
+	denyAdmin.DenyPaths = []string{"/admin/"}
+	changes := map[string]func(s *Service) error{
+		"scope": func(s *Service) error { return s.ScopePut(OwnerPrincipal, "laptop-dev", narrower) },
+		"secret": func(s *Service) error {
+			return s.SecretSet(OwnerPrincipal, "example-token", "canary-3", denyAdmin, true)
+		},
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.svc.CA.(*fakeCA).onCheck = func() {
+				if err := change(e.svc); err != nil {
+					t.Error(err)
+				}
+			}
+			if _, err := e.svc.Mint(as("laptop"), MintRequest{}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("Mint racing the change: %v, want ErrConflict", err)
+			}
+			if got := e.svc.Tokens.Leases("laptop"); len(got) != 0 {
+				t.Fatalf("%d leases minted under the old content survived", len(got))
+			}
+		})
+	}
+}

@@ -6,6 +6,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
 
@@ -98,11 +99,11 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	if err != nil {
 		return MintResult{}, err
 	}
-	// A change saved since the view was read (a client, presenter or scope
-	// removed) revoked its leases before this one existed: check again
-	// against the view now, which a later change cannot miss, since it
-	// revokes after it publishes.
-	if err := recheckMint(s.State.View(), p, name, presenters, self); err != nil {
+	// A change saved since the view was read (a client, presenter, scope
+	// or secret binding changed or removed) revoked its leases before this
+	// one existed: check again against the view now, which a later change
+	// cannot miss, since it revokes after it publishes.
+	if err := recheckMint(s.State.View(), p, name, sc, grants, bindings, presenters, self); err != nil {
 		s.Tokens.Revoke(id, p.Name)
 		return MintResult{}, s.refused(ev, err)
 	}
@@ -204,15 +205,21 @@ func (s *Service) Leases(p Principal) []token.LeaseInfo {
 	return s.Tokens.Leases(p.Name)
 }
 
-// recheckMint repeats the checks of Mint on d for a lease of p on scope
-// with presenters.
-func recheckMint(d *store.Data, p Principal, scope string, presenters []string, self bool) error {
+// recheckMint repeats the checks of Mint on d for a lease of p on scope,
+// minted from content sc, with grants and their bindings, for presenters.
+// A scope or binding that changed meanwhile is ErrConflict: the request
+// may be retried.
+func recheckMint(d *store.Data, p Principal, scope string, sc policy.Scope, grants []policy.Grant, bindings map[string]policy.Binding, presenters []string, self bool) error {
 	c, err := caller(d, p, client.Mint)
 	if err != nil {
 		return err
 	}
-	if _, ok := d.Scopes[scope]; !ok || !slices.Contains(c.Mint, scope) {
+	now, ok := d.Scopes[scope]
+	if !ok || !slices.Contains(c.Mint, scope) {
 		return deny("scope", "client %q may not mint scope %q", p.Name, scope)
+	}
+	if !reflect.DeepEqual(now, sc) || !reflect.DeepEqual(bindingsFor(d, grants), bindings) {
+		return conflict("scope %q or one of its secrets changed during the mint; retry", scope)
 	}
 	asked := presenters
 	if self {
