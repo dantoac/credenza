@@ -1,0 +1,498 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"time"
+
+	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/service"
+)
+
+// networkRoutes are the routes of the network API. None of them is under
+// /v1/admin/.
+func (s *Server) networkRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/enroll", s.enrollKey)
+	mux.Handle("GET /v1/self", s.signed(s.self))
+	mux.Handle("GET /v1/ca", s.signed(s.ca))
+	mux.Handle("POST /v1/leases", s.signed(s.mint))
+	mux.Handle("GET /v1/leases", s.signed(s.leases))
+	mux.Handle("POST /v1/leases/{id}/renew", s.signed(s.renew))
+	mux.Handle("DELETE /v1/leases/{id}", s.signed(s.revoke))
+	mux.Handle("GET /v1/secrets", s.signed(s.secrets))
+	mux.Handle("PUT /v1/scopes", s.signed(s.setScopes))
+	mux.Handle("PUT /v1/hosts", s.signed(s.setHosts))
+	mux.Handle("POST /v1/hosts/{name}/rekey", s.signed(s.rekeyHost))
+	return mux
+}
+
+// adminRoutes are the routes of the admin socket, all under /v1/admin/;
+// every request acts as the owner.
+func (s *Server) adminRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("PUT /v1/admin/secrets/{name}", admin(s.secretSet))
+	mux.Handle("DELETE /v1/admin/secrets/{name}", admin(s.secretRemove))
+	mux.Handle("GET /v1/admin/secrets", admin(s.secretList))
+	mux.Handle("PUT /v1/admin/scopes/{name...}", admin(s.scopePut))
+	mux.Handle("DELETE /v1/admin/scopes/{name...}", admin(s.scopeRemove))
+	mux.Handle("GET /v1/admin/scopes", admin(s.scopeList))
+	mux.Handle("GET /v1/admin/clients", admin(s.clientList))
+	mux.Handle("GET /v1/admin/clients/pending", admin(s.pending))
+	mux.Handle("POST /v1/admin/clients/{name}/approve", admin(s.clientApprove))
+	mux.Handle("PUT /v1/admin/clients/{name}", admin(s.clientSet))
+	mux.Handle("DELETE /v1/admin/clients/{name}", admin(s.clientRemove))
+	mux.Handle("POST /v1/admin/clients/{name}/rekey", admin(s.clientRekey))
+	mux.Handle("POST /v1/admin/ca/domains", admin(s.addDomain))
+	mux.Handle("GET /v1/admin/ca", admin(s.adminCA))
+	return mux
+}
+
+// adminHandler serves an owner request with its body; a returned error
+// is answered by adminFail.
+type adminHandler func(w http.ResponseWriter, r *http.Request, body []byte) error
+
+func admin(h adminHandler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := readBody(w, r)
+		if err == nil {
+			err = h(w, r, body)
+		}
+		if err != nil {
+			adminFail(w, err)
+		}
+	})
+}
+
+// Network handlers.
+
+func (s *Server) enrollKey(w http.ResponseWriter, r *http.Request) {
+	addr, ok := remoteIP(r.RemoteAddr)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "unknown remote address")
+		return
+	}
+	if !s.enroll.allow(addr, s.now()) {
+		writeError(w, http.StatusTooManyRequests, "too many enrollments from this address, retry later")
+		return
+	}
+	body, err := readBody(w, r)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var req struct {
+		Key string `json:"key"`
+	}
+	if err := decode(body, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	pub, err := base64.StdEncoding.DecodeString(req.Key)
+	if err != nil {
+		s.fail(w, fmt.Errorf("%w: key is not base64", service.ErrUsage))
+		return
+	}
+	if _, err := s.svc.Enroll(ed25519.PublicKey(pub), addr); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"server": s.fp})
+}
+
+// self answers the client's own record. proxy_secret goes only here, to
+// the approved client itself over the signed channel, and is never
+// logged.
+func (s *Server) self(w http.ResponseWriter, _ *http.Request, p service.Principal, c client.Client, _ []byte) {
+	perms := make([]client.Perm, 0, len(c.Perms))
+	perms = append(perms, c.Perms...)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":          p.Name,
+		"perms":         perms,
+		"default_scope": c.DefaultScope,
+		"proxy_port":    s.cfg.ProxyPort,
+		"proxy_secret":  c.ProxySecret,
+		"unlock_hint":   s.cfg.UnlockHint,
+	})
+}
+
+func (s *Server) ca(w http.ResponseWriter, _ *http.Request, _ service.Principal, _ client.Client, _ []byte) {
+	writePEM(w, s.svc.CA.CertPEM())
+}
+
+func writePEM(w http.ResponseWriter, pem []byte) {
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(pem)
+}
+
+type issuedJSON struct {
+	Env   string `json:"env"`
+	Token string `json:"token"`
+}
+
+func (s *Server) mint(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
+	var req struct {
+		Scope      string   `json:"scope"`
+		Envs       []string `json:"envs"`
+		Presenters []string `json:"presenters"`
+	}
+	if err := decode(body, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	res, err := s.svc.Mint(p, service.MintRequest{Scope: req.Scope, Envs: req.Envs, Presenters: req.Presenters})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	tokens := make([]issuedJSON, 0, len(res.Tokens))
+	for _, t := range res.Tokens {
+		tokens = append(tokens, issuedJSON{Env: t.Env, Token: t.Token})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lease":       res.Lease,
+		"expires":     res.Expires.UTC(),
+		"tokens":      tokens,
+		"unset":       nonNil(res.Unset),
+		"local_login": nonNil(res.LocalLogin),
+	})
+}
+
+func (s *Server) leases(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, _ []byte) {
+	type leaseJSON struct {
+		Lease      string    `json:"lease"`
+		Scope      string    `json:"scope"`
+		Presenters []string  `json:"presenters"`
+		Expires    time.Time `json:"expires"`
+	}
+	out := []leaseJSON{}
+	for _, l := range s.svc.Leases(p) {
+		out = append(out, leaseJSON{Lease: l.Lease, Scope: l.Scope, Presenters: nonNil(l.Presenters), Expires: l.Expires.UTC()})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) renew(w http.ResponseWriter, r *http.Request, p service.Principal, _ client.Client, _ []byte) {
+	exp, err := s.svc.Renew(p, r.PathValue("id"))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"expires": exp.UTC()})
+}
+
+func (s *Server) revoke(w http.ResponseWriter, r *http.Request, p service.Principal, _ client.Client, _ []byte) {
+	if err := s.svc.Revoke(p, r.PathValue("id")); err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type secretJSON struct {
+	Name   string   `json:"name"`
+	Hosts  []string `json:"hosts"`
+	Header string   `json:"header"`
+}
+
+// secretsJSON lists secrets by name, hosts and header: there is no field
+// for a value.
+func secretsJSON(infos []service.SecretInfo) []secretJSON {
+	out := make([]secretJSON, 0, len(infos))
+	for _, i := range infos {
+		out = append(out, secretJSON{Name: i.Name, Hosts: nonNil(i.Hosts), Header: i.Header})
+	}
+	return out
+}
+
+func (s *Server) secrets(w http.ResponseWriter, _ *http.Request, p service.Principal, c client.Client, _ []byte) {
+	if !c.Has(client.Scopes) {
+		s.fail(w, fmt.Errorf("%w: client %q lacks the scopes permission", service.ErrForbidden, p.Name))
+		return
+	}
+	writeJSON(w, http.StatusOK, secretsJSON(s.svc.SecretInfos(p)))
+}
+
+// parseScopes decodes each raw scope strictly (policy.ParseScope).
+func parseScopes(raw map[string]json.RawMessage) (map[string]policy.Scope, error) {
+	out := make(map[string]policy.Scope, len(raw))
+	for name, b := range raw {
+		sc, err := policy.ParseScope(b)
+		if err != nil {
+			return nil, fmt.Errorf("%w: scope %q: %v", service.ErrUsage, name, err)
+		}
+		out[name] = sc
+	}
+	return out, nil
+}
+
+func (s *Server) setScopes(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
+	var req struct {
+		Scopes map[string]json.RawMessage `json:"scopes"`
+	}
+	if err := decode(body, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	desired, err := parseScopes(req.Scopes)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	diff, err := s.svc.SetScopes(p, desired)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"diff": nonNil(diff)})
+}
+
+// savedWarning is the warning of a change that is in force although its
+// backup or audit write failed; the detail goes to the error log.
+const savedWarning = "saved, but the backup or audit write failed on the server"
+
+func (s *Server) setHosts(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
+	var req struct {
+		Hosts []struct {
+			Name string         `json:"name"`
+			From []netip.Prefix `json:"from"`
+		} `json:"hosts"`
+	}
+	if err := decode(body, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	desired := make([]service.HostSpec, 0, len(req.Hosts))
+	for _, h := range req.Hosts {
+		desired = append(desired, service.HostSpec{Name: h.Name, From: h.From})
+	}
+	created, err := s.svc.SetHosts(p, desired)
+	if err != nil && len(created) == 0 {
+		s.fail(w, err)
+		return
+	}
+	if created == nil {
+		created = map[string]string{}
+	}
+	out := map[string]any{"created": created}
+	if err != nil {
+		s.logf("%v", err)
+		out["warning"] = savedWarning
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) rekeyHost(w http.ResponseWriter, r *http.Request, p service.Principal, _ client.Client, _ []byte) {
+	secret, err := s.svc.RekeyHost(p, r.PathValue("name"))
+	if err != nil && secret == "" {
+		s.fail(w, err)
+		return
+	}
+	out := map[string]any{"proxy_secret": secret}
+	if err != nil {
+		s.logf("%v", err)
+		out["warning"] = savedWarning
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// Admin handlers.
+
+func (s *Server) secretSet(w http.ResponseWriter, r *http.Request, body []byte) error {
+	var req struct {
+		Value     string   `json:"value"`
+		Hosts     []string `json:"hosts"`
+		Header    string   `json:"header"`
+		DenyPaths []string `json:"deny_paths"`
+		Replace   bool     `json:"replace"`
+	}
+	if err := decode(body, &req); err != nil {
+		return err
+	}
+	b := policy.Binding{Hosts: req.Hosts, Header: req.Header, DenyPaths: req.DenyPaths}
+	if err := s.svc.SecretSet(service.OwnerPrincipal, r.PathValue("name"), req.Value, b, req.Replace); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) secretRemove(w http.ResponseWriter, r *http.Request, _ []byte) error {
+	if err := s.svc.SecretRemove(service.OwnerPrincipal, r.PathValue("name")); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) secretList(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	writeJSON(w, http.StatusOK, secretsJSON(s.svc.SecretList(service.OwnerPrincipal)))
+	return nil
+}
+
+func (s *Server) scopePut(w http.ResponseWriter, r *http.Request, body []byte) error {
+	name := r.PathValue("name")
+	sc, err := policy.ParseScope(body)
+	if err != nil {
+		return fmt.Errorf("%w: scope %q: %v", service.ErrUsage, name, err)
+	}
+	if err := s.svc.ScopePut(service.OwnerPrincipal, name, sc); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) scopeRemove(w http.ResponseWriter, r *http.Request, _ []byte) error {
+	if err := s.svc.ScopeRemove(service.OwnerPrincipal, r.PathValue("name")); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) scopeList(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	writeJSON(w, http.StatusOK, s.svc.ScopeList(service.OwnerPrincipal))
+	return nil
+}
+
+// specJSON is a client.Spec on the wire.
+type specJSON struct {
+	Perms        []client.Perm  `json:"perms"`
+	From         []netip.Prefix `json:"from"`
+	Mint         []string       `json:"mint"`
+	DefaultScope string         `json:"default_scope"`
+	Accept       []string       `json:"accept"`
+	ScopePrefix  string         `json:"scope_prefix"`
+	ScopeSecrets []string       `json:"scope_secrets"`
+	HostPrefix   string         `json:"host_prefix"`
+	Direct       bool           `json:"direct"`
+	MaxConns     int            `json:"max_conns"`
+}
+
+func (j specJSON) spec() client.Spec {
+	return client.Spec{
+		Perms: j.Perms, From: j.From, Mint: j.Mint, DefaultScope: j.DefaultScope, Accept: j.Accept,
+		ScopePrefix: j.ScopePrefix, ScopeSecrets: j.ScopeSecrets, HostPrefix: j.HostPrefix,
+		Direct: j.Direct, MaxConns: j.MaxConns,
+	}
+}
+
+// clientJSON is a client record on the wire, without its proxy secret.
+type clientJSON struct {
+	Key       string `json:"key"`
+	CreatedBy string `json:"created_by"`
+	specJSON
+}
+
+func (s *Server) clientList(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	out := map[string]clientJSON{}
+	for name, c := range s.svc.ClientList(service.OwnerPrincipal) {
+		out[name] = clientJSON{Key: c.Key, CreatedBy: c.CreatedBy, specJSON: specJSON{
+			Perms: nonNil(c.Perms), From: nonNil(c.From), Mint: nonNil(c.Mint), DefaultScope: c.DefaultScope,
+			Accept: nonNil(c.Accept), ScopePrefix: c.ScopePrefix, ScopeSecrets: nonNil(c.ScopeSecrets),
+			HostPrefix: c.HostPrefix, Direct: c.Direct, MaxConns: c.MaxConns,
+		}}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *Server) pending(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	type pendingJSON struct {
+		Fingerprint string    `json:"fingerprint"`
+		Addr        string    `json:"addr"`
+		Since       time.Time `json:"since"`
+	}
+	out := []pendingJSON{}
+	for _, p := range s.svc.Pending() {
+		out = append(out, pendingJSON{Fingerprint: p.Fingerprint, Addr: p.Addr.String(), Since: p.Since.UTC()})
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *Server) clientApprove(w http.ResponseWriter, r *http.Request, body []byte) error {
+	var req struct {
+		Fingerprint string `json:"fingerprint"`
+		specJSON
+	}
+	if err := decode(body, &req); err != nil {
+		return err
+	}
+	if err := s.svc.ClientApprove(service.OwnerPrincipal, r.PathValue("name"), req.Fingerprint, req.spec()); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) clientSet(w http.ResponseWriter, r *http.Request, body []byte) error {
+	var req specJSON
+	if err := decode(body, &req); err != nil {
+		return err
+	}
+	if err := s.svc.ClientSet(service.OwnerPrincipal, r.PathValue("name"), req.spec()); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) clientRemove(w http.ResponseWriter, r *http.Request, _ []byte) error {
+	if err := s.svc.ClientRemove(service.OwnerPrincipal, r.PathValue("name")); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) clientRekey(w http.ResponseWriter, r *http.Request, body []byte) error {
+	var req struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := decode(body, &req); err != nil {
+		return err
+	}
+	if err := s.svc.ClientRekey(service.OwnerPrincipal, r.PathValue("name"), req.Fingerprint); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) addDomain(w http.ResponseWriter, _ *http.Request, body []byte) error {
+	var req struct {
+		Domain string `json:"domain"`
+	}
+	if err := decode(body, &req); err != nil {
+		return err
+	}
+	if err := s.svc.AddDomain(service.OwnerPrincipal, req.Domain); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) adminCA(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	writePEM(w, s.svc.CA.CertPEM())
+	return nil
+}
+
+// nonNil returns s, or an empty slice for nil, so JSON shows [] not null.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}

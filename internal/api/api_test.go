@@ -1,0 +1,860 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/service"
+	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/internal/state"
+	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/internal/token"
+)
+
+const testPass = "EXAMPLE-NOT-A-SECRET-1"
+
+func TestMain(m *testing.M) {
+	store.DefaultIterations = store.MinIterations
+	os.Exit(m.Run())
+}
+
+type fakeCA struct{}
+
+func (fakeCA) CheckHost(string) error   { return nil }
+func (fakeCA) CertPEM() []byte          { return []byte("EXAMPLE-CA-PEM\n") }
+func (fakeCA) AddDomain(d string) error { return nil }
+
+// syncBuffer is a log sink safe for the server's goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type testEnv struct {
+	svc       *service.Service
+	srv       *Server
+	addr      string // host:port of the network listener
+	serverPub ed25519.PublicKey
+	sock      string
+	logs      *syncBuffer
+}
+
+// newTestEnv starts a network server and an admin socket over a store
+// with the secret example-token and the scope laptop-dev, and no clients.
+func newTestEnv(t *testing.T, edit func(cfg *Config)) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.enc")
+	bind := policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"}
+	d := &store.Data{
+		Version: 3,
+		Secrets: map[string]store.Secret{
+			"example-token": {Value: "canary-1", Binding: bind},
+			"other-token":   {Value: "canary-2", Binding: bind},
+		},
+		Scopes: map[string]policy.Scope{
+			"laptop-dev": {Grants: []policy.Grant{{
+				Env: "EXAMPLE_TOKEN", Secret: "example-token", TTLText: "1h",
+				Allow: []policy.Rule{{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{"/"}}},
+			}}},
+		},
+		Clients: map[string]client.Client{},
+	}
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(path, d, testPass); err != nil {
+		t.Fatal(err)
+	}
+	alog, err := audit.Open(filepath.Join(dir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { alog.Close() })
+	svc := &service.Service{
+		State:  state.New(path, []byte(testPass), d, filepath.Join(dir, "backup"), 30, time.Now),
+		Tokens: token.NewRegistry(time.Now),
+		Audit:  alog,
+		CA:     fakeCA{},
+	}
+	_, idKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	cfg := Config{
+		Service:    svc,
+		Identity:   idKey,
+		ProxyPort:  8443,
+		UnlockHint: "example unlock hint",
+		ErrorLog:   log.New(logs, "", 0),
+	}
+	if edit != nil {
+		edit(&cfg)
+	}
+	srv := New(cfg)
+	svc.Closers = []service.ConnCloser{srv}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("", "crz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "admin.sock")
+	aln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.ServeNetwork(ln)
+	go srv.ServeAdmin(aln)
+	t.Cleanup(func() { srv.Close() })
+	return &testEnv{
+		svc: svc, srv: srv, addr: ln.Addr().String(),
+		serverPub: idKey.Public().(ed25519.PublicKey), sock: sock, logs: logs,
+	}
+}
+
+func (e *testEnv) serverFP() string { return sign.Fingerprint(e.serverPub) }
+
+// tlsConfig pins the server's public key, as a real client does.
+func (e *testEnv) tlsConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("no certificate")
+			}
+			cert, err := x509.ParseCertificate(raw[0])
+			if err != nil {
+				return err
+			}
+			pub, ok := cert.PublicKey.(ed25519.PublicKey)
+			if !ok || !pub.Equal(e.serverPub) {
+				return errors.New("server key does not match the pinned key")
+			}
+			return nil
+		},
+	}
+}
+
+func (e *testEnv) httpClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: e.tlsConfig()}}
+}
+
+func (e *testEnv) adminClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", e.sock)
+		},
+	}}
+}
+
+func encode(t *testing.T, body any) []byte {
+	t.Helper()
+	switch b := body.(type) {
+	case nil:
+		return nil
+	case []byte:
+		return b
+	case string:
+		return []byte(b)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// request builds a network request, signed with key at at when key is
+// not nil.
+func (e *testEnv) request(t *testing.T, key ed25519.PrivateKey, method, target string, body any, at time.Time) *http.Request {
+	t.Helper()
+	raw := encode(t, body)
+	r, err := http.NewRequest(method, "https://"+e.addr+target, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key != nil {
+		if err := sign.Sign(r, raw, key, e.serverFP(), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r
+}
+
+func send(t *testing.T, c *http.Client, r *http.Request) (int, []byte) {
+	t.Helper()
+	resp, err := c.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, out
+}
+
+// do sends a network request, signed now with key when key is not nil.
+func (e *testEnv) do(t *testing.T, key ed25519.PrivateKey, method, target string, body any) (int, []byte) {
+	t.Helper()
+	return send(t, e.httpClient(), e.request(t, key, method, target, body, time.Now()))
+}
+
+func (e *testEnv) admin(t *testing.T, method, target string, body any) (int, []byte) {
+	t.Helper()
+	r, err := http.NewRequest(method, "http://credenza-host"+target, bytes.NewReader(encode(t, body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return send(t, e.adminClient(), r)
+}
+
+func newKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+func fpOf(key ed25519.PrivateKey) string { return sign.Fingerprint(key.Public().(ed25519.PublicKey)) }
+
+// approve enrolls a new key directly on the service and approves it as
+// name with spec.
+func (e *testEnv) approve(t *testing.T, name string, spec client.Spec) ed25519.PrivateKey {
+	t.Helper()
+	key := newKey(t)
+	fp, err := e.svc.Enroll(key.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.ClientApprove(service.OwnerPrincipal, name, fp, spec); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+var laptopSpec = client.Spec{
+	Perms: []client.Perm{client.Mint, client.Proxy}, Mint: []string{"laptop-dev"}, DefaultScope: "laptop-dev",
+}
+
+func TestEnrollThenPendingThenApproved(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := newKey(t)
+	code, body := e.do(t, nil, "POST", "/v1/enroll",
+		map[string]string{"key": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))})
+	if code != http.StatusAccepted {
+		t.Fatalf("enroll: %d %s", code, body)
+	}
+	var enrolled struct{ Server string }
+	if err := json.Unmarshal(body, &enrolled); err != nil || enrolled.Server != e.serverFP() {
+		t.Fatalf("enroll body %s, want server %s (%v)", body, e.serverFP(), err)
+	}
+
+	code, body = e.do(t, key, "GET", "/v1/self", nil)
+	var pending struct{ Pending bool }
+	if code != http.StatusForbidden || json.Unmarshal(body, &pending) != nil || !pending.Pending {
+		t.Fatalf("pending self: %d %s", code, body)
+	}
+
+	if err := e.svc.ClientApprove(service.OwnerPrincipal, "laptop", fpOf(key), laptopSpec); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(t, key, "GET", "/v1/self", nil)
+	if code != http.StatusOK {
+		t.Fatalf("self: %d %s", code, body)
+	}
+	var self struct {
+		Name         string   `json:"name"`
+		Perms        []string `json:"perms"`
+		DefaultScope string   `json:"default_scope"`
+		ProxyPort    int      `json:"proxy_port"`
+		ProxySecret  string   `json:"proxy_secret"`
+		UnlockHint   string   `json:"unlock_hint"`
+	}
+	if err := json.Unmarshal(body, &self); err != nil {
+		t.Fatal(err)
+	}
+	if self.Name != "laptop" || self.DefaultScope != "laptop-dev" || self.ProxyPort != 8443 ||
+		self.UnlockHint != "example unlock hint" || len(self.Perms) != 2 || self.ProxySecret == "" {
+		t.Fatalf("self %+v", self)
+	}
+	if strings.Contains(e.logs.String(), self.ProxySecret) {
+		t.Fatal("proxy secret reached the error log")
+	}
+}
+
+func TestSignedRequestClockSkew(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.Now = func() time.Time { return time.Now().Add(5 * time.Minute) } })
+	key := e.approve(t, "laptop", laptopSpec)
+	at := time.Now()
+	code, body := send(t, e.httpClient(), e.request(t, key, "GET", "/v1/self", nil, at))
+	if code != http.StatusUnauthorized {
+		t.Fatalf("got %d %s, want 401", code, body)
+	}
+	msg := string(body)
+	if !strings.Contains(msg, "clock skew") || !strings.Contains(msg, "request "+at.UTC().Format(time.RFC3339)) {
+		t.Fatalf("body %s lacks the skew message with the request time", msg)
+	}
+	m := regexp.MustCompile(`server (\S+),`).FindStringSubmatch(msg)
+	if m == nil {
+		t.Fatalf("body %s lacks the server time", msg)
+	}
+	st, err := time.Parse(time.RFC3339, m[1])
+	if err != nil || st.Sub(at) < 4*time.Minute {
+		t.Fatalf("server time %q is not the skewed clock (%v)", m[1], err)
+	}
+}
+
+func TestReplayRejected(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	r := e.request(t, key, "GET", "/v1/self", nil, time.Now())
+	again := r.Clone(context.Background())
+	if code, body := send(t, e.httpClient(), r); code != http.StatusOK {
+		t.Fatalf("first: %d %s", code, body)
+	}
+	code, body := send(t, e.httpClient(), again)
+	if code != http.StatusUnauthorized || !strings.Contains(string(body), "replay") {
+		t.Fatalf("second: %d %s, want 401 replay", code, body)
+	}
+}
+
+func TestFromRangeEnforced(t *testing.T) {
+	e := newTestEnv(t, nil)
+	spec := laptopSpec
+	spec.From = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
+	key := e.approve(t, "laptop", spec)
+	if code, body := e.do(t, key, "GET", "/v1/self", nil); code != http.StatusForbidden {
+		t.Fatalf("got %d %s, want 403", code, body)
+	}
+}
+
+func TestAdminRoutesNotOnNetwork(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	body := map[string]any{"value": "canary-9", "hosts": []string{"api.example.com"}, "header": "Authorization"}
+	if code, out := e.do(t, nil, "PUT", "/v1/admin/secrets/x", body); code != http.StatusNotFound {
+		t.Fatalf("unsigned: %d %s, want 404", code, out)
+	}
+	if code, out := e.do(t, key, "PUT", "/v1/admin/secrets/x", body); code != http.StatusNotFound {
+		t.Fatalf("signed: %d %s, want 404", code, out)
+	}
+	if _, ok := e.svc.State.View().Secrets["x"]; ok {
+		t.Fatal("secret stored through the network")
+	}
+}
+
+func TestNetworkRoutesNotOnAdmin(t *testing.T) {
+	e := newTestEnv(t, nil)
+	if code, out := e.admin(t, "POST", "/v1/leases", map[string]any{}); code != http.StatusNotFound {
+		t.Fatalf("got %d %s, want 404", code, out)
+	}
+	if code, out := e.admin(t, "GET", "/v1/self", nil); code != http.StatusNotFound {
+		t.Fatalf("self: got %d %s, want 404", code, out)
+	}
+}
+
+func TestUnauthConnLimit(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.MaxUnauthPerIP = 2 })
+	var held []net.Conn
+	for range 2 {
+		c, err := net.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+		defer c.Close()
+	}
+	// Let the server accept both before the third arrives.
+	time.Sleep(100 * time.Millisecond)
+	third, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+	if err == nil {
+		third.Close()
+		t.Fatal("third unauthenticated connection completed a TLS handshake")
+	}
+	// A freed slot is usable again.
+	held[0].Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot not released: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// keepAlive sends a signed GET /v1/self on a raw TLS connection and
+// returns the connection, still open.
+func (e *testEnv) keepAlive(t *testing.T, key ed25519.PrivateKey) (*tls.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", e.addr, e.tlsConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	r := e.request(t, key, "GET", "/v1/self", nil, time.Now())
+	if err := r.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Close {
+		t.Fatalf("self: %d close=%v", resp.StatusCode, resp.Close)
+	}
+	return conn, br
+}
+
+// closedSoon reports whether the server closes conn within two seconds.
+func closedSoon(conn net.Conn, br *bufio.Reader) bool {
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err := br.ReadByte()
+	var ne net.Error
+	return err != nil && !(errors.As(err, &ne) && ne.Timeout())
+}
+
+func TestCloseClientDropsKeepAlive(t *testing.T) {
+	e := newTestEnv(t, nil)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	worker := e.approve(t, "worker-1", client.Spec{Perms: []client.Perm{client.Mint}, Mint: []string{"laptop-dev"}})
+	lconn, lbr := e.keepAlive(t, laptop)
+	wconn, wbr := e.keepAlive(t, worker)
+	e.srv.CloseClient("laptop")
+	if !closedSoon(lconn, lbr) {
+		t.Fatal("laptop's keep-alive connection is still open")
+	}
+	wconn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := wbr.ReadByte(); err == nil || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("worker-1's connection changed: %v", err)
+	}
+}
+
+func TestClientRemoveClosesConnections(t *testing.T) {
+	e := newTestEnv(t, nil)
+	laptop := e.approve(t, "laptop", laptopSpec)
+	conn, br := e.keepAlive(t, laptop)
+	if code, out := e.admin(t, "DELETE", "/v1/admin/clients/laptop", nil); code/100 != 2 {
+		t.Fatalf("remove: %d %s", code, out)
+	}
+	if !closedSoon(conn, br) {
+		t.Fatal("removed client's connection is still open")
+	}
+}
+
+func TestNoValueInResponses(t *testing.T) {
+	e := newTestEnv(t, nil)
+	put := map[string]any{"value": "canary-9", "hosts": []string{"api.example.com"}, "header": "Authorization"}
+	if code, out := e.admin(t, "PUT", "/v1/admin/secrets/new-token", put); code/100 != 2 {
+		t.Fatalf("secret put: %d %s", code, out)
+	}
+	if got := e.svc.State.View().Secrets["new-token"].Value; got != "canary-9" {
+		t.Fatalf("stored value %q", got)
+	}
+	code, out := e.admin(t, "GET", "/v1/admin/secrets", nil)
+	if code != http.StatusOK || !strings.Contains(string(out), "new-token") {
+		t.Fatalf("admin secrets: %d %s", code, out)
+	}
+	if bytes.Contains(out, []byte("canary-")) {
+		t.Fatalf("admin secrets carry a value: %s", out)
+	}
+	key := e.approve(t, "worker-1", client.Spec{
+		Perms: []client.Perm{client.Scopes}, ScopePrefix: "pool/", ScopeSecrets: []string{"example-token", "new-token"},
+	})
+	code, out = e.do(t, key, "GET", "/v1/secrets", nil)
+	if code != http.StatusOK || !strings.Contains(string(out), "new-token") {
+		t.Fatalf("secrets: %d %s", code, out)
+	}
+	if bytes.Contains(out, []byte("canary-")) {
+		t.Fatalf("secrets carry a value: %s", out)
+	}
+}
+
+func TestSessionTicketsDisabled(t *testing.T) {
+	e := newTestEnv(t, nil)
+	cfg := e.tlsConfig()
+	cfg.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+	for i := range 2 {
+		conn, err := tls.Dial("tcp", e.addr, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A request makes the client read any post-handshake ticket.
+		r, _ := http.NewRequest("GET", "https://"+e.addr+"/v1/nothing", nil)
+		r.Write(conn)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		st := conn.ConnectionState()
+		conn.Close()
+		if st.Version != tls.VersionTLS13 {
+			t.Fatalf("TLS version %x", st.Version)
+		}
+		if st.DidResume {
+			t.Fatalf("connection %d resumed a session", i+1)
+		}
+		if cn := st.PeerCertificates[0].Subject.CommonName; cn != "credenza" {
+			t.Fatalf("certificate CN %q", cn)
+		}
+	}
+}
+
+func TestCertificate(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	c, err := Certificate(key, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaf.Subject.CommonName != "credenza" || !leaf.NotAfter.Equal(now.AddDate(10, 0, 0)) {
+		t.Fatalf("CN %q, NotAfter %v", leaf.Subject.CommonName, leaf.NotAfter)
+	}
+	if pub, ok := leaf.PublicKey.(ed25519.PublicKey); !ok || !pub.Equal(key.Public()) {
+		t.Fatal("certificate does not carry the identity key")
+	}
+}
+
+func TestEscapedQueryRoundTrip(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "worker-1", client.Spec{
+		Perms: []client.Perm{client.Scopes}, ScopePrefix: "pool/", ScopeSecrets: []string{"example-token"},
+	})
+	code, out := e.do(t, key, "GET", "/v1/secrets?scope=pool%2Fa&x=a+b%20c", nil)
+	if code != http.StatusOK {
+		t.Fatalf("escaped query: %d %s", code, out)
+	}
+}
+
+func TestStatusOf(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want int
+	}{
+		{fmt.Errorf("%w: x", service.ErrUsage), 400},
+		{fmt.Errorf("%w: x", service.ErrForbidden), 403},
+		{fmt.Errorf("%w: x", service.ErrNotFound), 404},
+		{fmt.Errorf("%w: x", service.ErrConflict), 409},
+		{&sign.SkewError{}, 401},
+		{sign.ErrReplay, 401},
+		{sign.ErrBadSignature, 401},
+		{sign.ErrUnknownKey, 401},
+		{fmt.Errorf("%w: x", sign.ErrMalformed), 401},
+		{sign.ErrBusy, 503},
+		{errors.New("disk"), 500},
+	} {
+		if got := statusOf(c.err); got != c.want {
+			t.Errorf("statusOf(%v) = %d, want %d", c.err, got, c.want)
+		}
+	}
+}
+
+func TestBusyNonceCache(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.srv.nonces = sign.NewNonceCache(1)
+	key := e.approve(t, "laptop", laptopSpec)
+	if code, out := e.do(t, key, "GET", "/v1/self", nil); code != http.StatusOK {
+		t.Fatalf("first: %d %s", code, out)
+	}
+	code, out := e.do(t, key, "GET", "/v1/self", nil)
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(out), "server busy, retry") {
+		t.Fatalf("second: %d %s, want 503 server busy", code, out)
+	}
+}
+
+func TestRemoteIPStripsZone(t *testing.T) {
+	for in, want := range map[string]string{
+		"[fe80::1%en0]:443":      "fe80::1",
+		"[::ffff:192.0.2.7]:443": "192.0.2.7",
+		"192.0.2.8:443":          "192.0.2.8",
+	} {
+		got, ok := remoteIP(in)
+		if !ok || got.String() != want || got.Zone() != "" {
+			t.Errorf("remoteIP(%q) = %v %v, want %s", in, got, ok, want)
+		}
+	}
+	if _, ok := remoteIP("not an address"); ok {
+		t.Error("garbage address accepted")
+	}
+}
+
+func TestEnrollRateLimit(t *testing.T) {
+	e := newTestEnv(t, nil)
+	for i := range 6 {
+		key := newKey(t)
+		code, out := e.do(t, nil, "POST", "/v1/enroll",
+			map[string]string{"key": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))})
+		want := http.StatusAccepted
+		if i == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if code != want {
+			t.Fatalf("enroll %d: %d %s, want %d", i+1, code, out, want)
+		}
+	}
+}
+
+func TestEnrollBucketRefills(t *testing.T) {
+	l := newRateLimiter(5, time.Minute, 5)
+	t0 := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	a := netip.MustParseAddr("192.0.2.1")
+	for i := range 5 {
+		if !l.allow(a, t0) {
+			t.Fatalf("request %d refused", i+1)
+		}
+	}
+	if l.allow(a, t0) {
+		t.Fatal("sixth request allowed")
+	}
+	if !l.allow(netip.MustParseAddr("192.0.2.2"), t0) {
+		t.Fatal("another address shares the bucket")
+	}
+	if !l.allow(a, t0.Add(12*time.Second)) {
+		t.Fatal("one token not refilled after 12 s")
+	}
+	if l.allow(a, t0.Add(12*time.Second)) {
+		t.Fatal("more than one token refilled after 12 s")
+	}
+}
+
+func TestClientSlots(t *testing.T) {
+	s := newClientSlots(2)
+	if !s.acquire("laptop") || !s.acquire("laptop") {
+		t.Fatal("slots refused under the limit")
+	}
+	if s.acquire("laptop") {
+		t.Fatal("third concurrent request allowed")
+	}
+	if !s.acquire("worker-1") {
+		t.Fatal("another client shares the slots")
+	}
+	s.release("laptop")
+	if !s.acquire("laptop") {
+		t.Fatal("released slot not reusable")
+	}
+}
+
+func TestBodyTooLarge(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	big := bytes.Repeat([]byte("a"), maxBody+1)
+	if code, out := e.do(t, key, "POST", "/v1/leases", big); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("got %d %s, want 413", code, out)
+	}
+}
+
+func TestLeaseLifecycle(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	code, out := e.do(t, key, "POST", "/v1/leases", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("mint: %d %s", code, out)
+	}
+	var minted struct {
+		Lease  string `json:"lease"`
+		Tokens []struct {
+			Env   string `json:"env"`
+			Token string `json:"token"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal(out, &minted); err != nil || minted.Lease == "" || len(minted.Tokens) != 1 ||
+		minted.Tokens[0].Env != "EXAMPLE_TOKEN" || minted.Tokens[0].Token == "" {
+		t.Fatalf("mint body %s (%v)", out, err)
+	}
+	if bytes.Contains(out, []byte("canary-")) {
+		t.Fatal("mint response carries a secret value")
+	}
+	code, out = e.do(t, key, "GET", "/v1/leases", nil)
+	if code != http.StatusOK || !strings.Contains(string(out), minted.Lease) {
+		t.Fatalf("leases: %d %s", code, out)
+	}
+	// A Self lease cannot be renewed: ErrConflict.
+	if code, out = e.do(t, key, "POST", "/v1/leases/"+minted.Lease+"/renew", nil); code != http.StatusConflict {
+		t.Fatalf("renew self: %d %s, want 409", code, out)
+	}
+	if code, out = e.do(t, key, "DELETE", "/v1/leases/"+minted.Lease, nil); code != http.StatusNoContent {
+		t.Fatalf("revoke: %d %s", code, out)
+	}
+	if code, out = e.do(t, key, "DELETE", "/v1/leases/"+minted.Lease, nil); code != http.StatusNotFound {
+		t.Fatalf("revoke again: %d %s, want 404", code, out)
+	}
+	if code, out = e.do(t, key, "POST", "/v1/leases", map[string]any{"scope": "nope"}); code != http.StatusForbidden {
+		t.Fatalf("mint unknown scope: %d %s, want 403", code, out)
+	}
+	if code, out = e.do(t, key, "POST", "/v1/leases", `{"scope":`); code != http.StatusBadRequest {
+		t.Fatalf("bad json: %d %s, want 400", code, out)
+	}
+}
+
+func TestPermissionChecked(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	if code, out := e.do(t, key, "PUT", "/v1/hosts", map[string]any{"hosts": []any{}}); code != http.StatusForbidden {
+		t.Fatalf("hosts without the permission: %d %s, want 403", code, out)
+	}
+	if code, out := e.do(t, nil, "GET", "/v1/leases", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unsigned: %d %s, want 401", code, out)
+	}
+}
+
+func TestScopesAndHosts(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "worker-1", client.Spec{
+		Perms:       []client.Perm{client.Scopes, client.Hosts, client.Mint},
+		ScopePrefix: "pool/", ScopeSecrets: []string{"example-token"}, HostPrefix: "pool-",
+	})
+	scope := map[string]any{"grants": []any{map[string]any{
+		"env": "EXAMPLE_TOKEN", "secret": "example-token", "ttl": "1h",
+		"allow": []any{map[string]any{"host": "api.example.com", "methods": []string{"GET"}, "paths": []string{"/"}}},
+	}}}
+	code, out := e.do(t, key, "PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/a": scope}})
+	var diff struct{ Diff []string }
+	if code != http.StatusOK || json.Unmarshal(out, &diff) != nil || len(diff.Diff) == 0 {
+		t.Fatalf("scopes: %d %s", code, out)
+	}
+	code, out = e.do(t, key, "PUT", "/v1/hosts", map[string]any{
+		"hosts": []any{map[string]any{"name": "pool-1", "from": []string{"192.0.2.0/24"}}},
+	})
+	var created struct{ Created map[string]string }
+	if code != http.StatusOK || json.Unmarshal(out, &created) != nil || created.Created["pool-1"] == "" {
+		t.Fatalf("hosts: %d %s", code, out)
+	}
+	code, out = e.do(t, key, "POST", "/v1/hosts/pool-1/rekey", nil)
+	var rekey struct {
+		ProxySecret string `json:"proxy_secret"`
+	}
+	if code != http.StatusOK || json.Unmarshal(out, &rekey) != nil || rekey.ProxySecret == "" ||
+		rekey.ProxySecret == created.Created["pool-1"] {
+		t.Fatalf("rekey: %d %s", code, out)
+	}
+	if strings.Contains(e.logs.String(), rekey.ProxySecret) {
+		t.Fatal("proxy secret reached the error log")
+	}
+}
+
+func TestAdminApproveAndScopes(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := newKey(t)
+	if code, out := e.do(t, nil, "POST", "/v1/enroll",
+		map[string]string{"key": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))}); code != http.StatusAccepted {
+		t.Fatalf("enroll: %d %s", code, out)
+	}
+	code, out := e.admin(t, "GET", "/v1/admin/clients/pending", nil)
+	if code != http.StatusOK || !strings.Contains(string(out), fpOf(key)) || !strings.Contains(string(out), "127.0.0.1") {
+		t.Fatalf("pending: %d %s", code, out)
+	}
+	approve := map[string]any{
+		"fingerprint": fpOf(key), "perms": []string{"mint", "proxy"},
+		"mint": []string{"laptop-dev"}, "default_scope": "laptop-dev", "from": []string{"127.0.0.0/8"},
+	}
+	if code, out := e.admin(t, "POST", "/v1/admin/clients/laptop/approve", approve); code/100 != 2 {
+		t.Fatalf("approve: %d %s", code, out)
+	}
+	if code, out := e.do(t, key, "GET", "/v1/self", nil); code != http.StatusOK {
+		t.Fatalf("self after admin approve: %d %s", code, out)
+	}
+	code, out = e.admin(t, "GET", "/v1/admin/clients", nil)
+	if code != http.StatusOK || !strings.Contains(string(out), `"laptop"`) || strings.Contains(string(out), "proxy_secret") {
+		t.Fatalf("clients: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/clients/laptop", map[string]any{"perms": []string{"mint"}, "mint": []string{"laptop-dev"}}); code/100 != 2 {
+		t.Fatalf("client set: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "POST", "/v1/admin/clients/laptop/rekey", map[string]any{"fingerprint": "AAAA-BBBB-CCCC-DDDD"}); code != http.StatusNotFound {
+		t.Fatalf("rekey with no pending key: %d %s, want 404", code, out)
+	}
+
+	scope := `{"grants":[{"env":"EXAMPLE_TOKEN","secret":"example-token","ttl":"1h","allow":[{"host":"api.example.com","methods":["GET"],"paths":["/"]}]}]}`
+	if code, out := e.admin(t, "PUT", "/v1/admin/scopes/pool/a", scope); code/100 != 2 {
+		t.Fatalf("scope put: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/scopes/pool/b", `{"grants":[],"extra":1}`); code != http.StatusBadRequest {
+		t.Fatalf("scope with unknown member: %d %s, want 400", code, out)
+	}
+	code, out = e.admin(t, "GET", "/v1/admin/scopes", nil)
+	if code != http.StatusOK || !strings.Contains(string(out), `"pool/a"`) {
+		t.Fatalf("scopes: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "DELETE", "/v1/admin/scopes/pool/a", nil); code/100 != 2 {
+		t.Fatalf("scope rm: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "DELETE", "/v1/admin/secrets/other-token", nil); code/100 != 2 {
+		t.Fatalf("secret rm: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "POST", "/v1/admin/ca/domains", map[string]string{"domain": "example.com"}); code/100 != 2 {
+		t.Fatalf("ca domain: %d %s", code, out)
+	}
+	code, out = e.admin(t, "GET", "/v1/admin/ca", nil)
+	if code != http.StatusOK || string(out) != "EXAMPLE-CA-PEM\n" {
+		t.Fatalf("ca: %d %q", code, out)
+	}
+	if code, out := e.do(t, key, "GET", "/v1/ca", nil); code != http.StatusOK || string(out) != "EXAMPLE-CA-PEM\n" {
+		t.Fatalf("network ca: %d %q", code, out)
+	}
+}

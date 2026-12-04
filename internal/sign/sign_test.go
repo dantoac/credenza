@@ -297,3 +297,33 @@ func TestNonceCacheFull(t *testing.T) {
 		t.Fatal("live entry forgotten after purge")
 	}
 }
+
+func TestVerifyFullCacheIsBusyNotReplay(t *testing.T) {
+	pub, priv := newKey(t)
+	nonces := NewNonceCache(1)
+	first := signed(t, priv, nil, t0)
+	if _, err := Verify(first, nil, lookup(pub), serverFP, t0, nonces); err != nil {
+		t.Fatal(err)
+	}
+	second := signed(t, priv, nil, t0)
+	_, err := Verify(second, nil, lookup(pub), serverFP, t0, nonces)
+	if !errors.Is(err, ErrBusy) || errors.Is(err, ErrReplay) {
+		t.Fatalf("full cache: got %v, want ErrBusy only", err)
+	}
+	_, err = Verify(first, nil, lookup(pub), serverFP, t0, nonces)
+	if !errors.Is(err, ErrReplay) {
+		t.Fatalf("replay into a full cache: got %v, want ErrReplay", err)
+	}
+}
+
+func TestNewNonceCacheClampsMax(t *testing.T) {
+	for _, max := range []int{0, -3} {
+		c := NewNonceCache(max)
+		if !c.Use("k", "a", t0) {
+			t.Fatalf("max %d: first nonce rejected", max)
+		}
+		if c.Use("k", "b", t0) {
+			t.Fatalf("max %d: capacity is not 1", max)
+		}
+	}
+}

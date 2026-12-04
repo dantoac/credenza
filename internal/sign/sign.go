@@ -49,9 +49,11 @@ var (
 	ErrUnknownKey = errors.New("unknown key")
 	// ErrBadSignature reports a signature that does not verify.
 	ErrBadSignature = errors.New("bad signature")
-	// ErrReplay reports a nonce already seen inside the replay window, or a
-	// nonce cache that is full of live entries.
+	// ErrReplay reports a nonce already seen inside the replay window.
 	ErrReplay = errors.New("replayed request")
+	// ErrBusy reports a nonce cache full of live entries: the request may
+	// be genuine and can be retried.
+	ErrBusy = errors.New("nonce cache full")
 )
 
 var fingerprintRE = regexp.MustCompile(`^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$`)
@@ -139,8 +141,8 @@ func Verify(r *http.Request, body []byte, key func(fp string) (ed25519.PublicKey
 	if !ed25519.Verify(pub, msg, sig) {
 		return "", ErrBadSignature
 	}
-	if !nonces.Use(fp, nonce, now) {
-		return "", ErrReplay
+	if err := nonces.take(fp, nonce, now); err != nil {
+		return "", err
 	}
 	return fp, nil
 }
@@ -153,20 +155,28 @@ type NonceCache struct {
 	seen map[string]time.Time
 }
 
-// NewNonceCache returns a cache that holds at most max live nonces.
-func NewNonceCache(max int) *NonceCache {
-	return &NonceCache{max: max, seen: make(map[string]time.Time)}
+// NewNonceCache returns a cache that holds at most n live nonces. An n
+// below 1 is taken as 1.
+func NewNonceCache(n int) *NonceCache {
+	return &NonceCache{max: max(n, 1), seen: make(map[string]time.Time)}
 }
 
 // Use records the nonce and reports true, or reports false if the same
-// (fp, nonce) was already seen within 2*Window. When the cache is full it
-// drops expired entries first and, if it is still full, rejects.
+// (fp, nonce) was already seen within 2*Window or the cache is full (see
+// take).
 func (c *NonceCache) Use(fp, nonce string, now time.Time) bool {
+	return c.take(fp, nonce, now) == nil
+}
+
+// take records the nonce. It returns ErrReplay if the same (fp, nonce)
+// was already seen within 2*Window. When the cache is full it drops
+// expired entries first and, if it is still full, returns ErrBusy.
+func (c *NonceCache) take(fp, nonce string, now time.Time) error {
 	k := fp + "\x00" + nonce
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if at, ok := c.seen[k]; ok && now.Sub(at) <= 2*Window {
-		return false
+		return ErrReplay
 	}
 	if _, ok := c.seen[k]; !ok && len(c.seen) >= c.max {
 		for key, at := range c.seen {
@@ -175,9 +185,9 @@ func (c *NonceCache) Use(fp, nonce string, now time.Time) bool {
 			}
 		}
 		if len(c.seen) >= c.max {
-			return false
+			return ErrBusy
 		}
 	}
 	c.seen[k] = now
-	return true
+	return nil
 }
