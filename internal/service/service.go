@@ -202,14 +202,19 @@ func caller(d *store.Data, p Principal, perm client.Perm) (client.Client, error)
 }
 
 // removeClient deletes name from d and from the Accept list of every
-// other client.
+// other client. The clients name created pass to the owner, so a later
+// client with the same name does not inherit them.
 func removeClient(d *store.Data, name string) {
 	delete(d.Clients, name)
 	for n, c := range d.Clients {
-		if slices.Contains(c.Accept, name) {
-			c.Accept = slices.DeleteFunc(slices.Clone(c.Accept), func(a string) bool { return a == name })
-			d.Clients[n] = c
+		if !slices.Contains(c.Accept, name) && c.CreatedBy != name {
+			continue
 		}
+		c.Accept = slices.DeleteFunc(slices.Clone(c.Accept), func(a string) bool { return a == name })
+		if c.CreatedBy == name {
+			c.CreatedBy = OwnerPrincipal.Name
+		}
+		d.Clients[n] = c
 	}
 }
 

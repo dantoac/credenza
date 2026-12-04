@@ -212,7 +212,8 @@ func (s *Service) ClientApprove(p Principal, name, fingerprint string, spec clie
 // ClientSet replaces what the owner decides about the client name (see
 // client.Spec), checked as in ClientApprove. Its connections are closed
 // so the new rules apply to them; losing proxy drops it as presenter of
-// every lease, losing mint revokes its own leases.
+// every lease, losing mint revokes its own leases, and a minter dropped
+// from Accept loses every lease it minted for this client.
 func (s *Service) ClientSet(p Principal, name string, spec client.Spec) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -237,9 +238,23 @@ func (s *Service) ClientSet(p Principal, name string, spec client.Spec) error {
 		if old.Has(client.Mint) && !c.Has(client.Mint) {
 			s.Tokens.RevokeOwner(name)
 		}
+		for _, minter := range old.Accept {
+			if !slices.Contains(c.Accept, minter) {
+				s.revokeFor(minter, name)
+			}
+		}
 		s.closeClient(name)
 	})
 	return err
+}
+
+// revokeFor revokes every lease of owner that presenter may present.
+func (s *Service) revokeFor(owner, presenter string) {
+	for _, l := range s.Tokens.Leases(owner) {
+		if slices.Contains(l.Presenters, presenter) {
+			s.Tokens.Revoke(l.Lease, owner)
+		}
+	}
 }
 
 // applySpec sets spec on c after checking that every scope, secret and

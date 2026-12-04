@@ -41,8 +41,9 @@ type MintResult struct {
 
 // Mint opens a lease for p. p needs the mint permission and the scope in
 // its Mint list. A lease for p itself (no presenters, or only p) needs
-// the proxy permission and lasts MaxSelf; otherwise each presenter must
-// exist, hold proxy and accept p, and the lease follows the grants' TTL.
+// the proxy permission and lasts MaxSelf; otherwise p may not be among
+// the presenters (ErrUsage), each presenter must exist, hold proxy and
+// accept p, and the lease follows the grants' TTL.
 // Every rule host must pass the CA. Refusals are written to the audit
 // log as "mint" denies with reason "perm", "scope", "env" or
 // "presenter"; a mint writes one allow per grant, with the lease id,
@@ -116,7 +117,8 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 // to the live tokens and moves their expiry (token.Registry.Renew). A
 // lease p does not own is ErrNotFound, like an unknown one, so a client
 // cannot probe lease ids. When p lost the mint permission or the scope,
-// the lease is revoked and the renew refused. A Self lease cannot be
+// or a presenter no longer exists, lost proxy or no longer accepts p, the
+// lease is revoked and the renew refused. A Self lease cannot be
 // renewed (ErrConflict); a lease at its max session is revoked
 // (ErrNotFound).
 func (s *Service) Renew(p Principal, lease string) (time.Time, error) {
@@ -133,6 +135,11 @@ func (s *Service) Renew(p Principal, lease string) (time.Time, error) {
 		if _, ok := d.Scopes[ev.Scope]; !ok || !slices.Contains(c.Mint, ev.Scope) {
 			err = deny("scope", "client %q may no longer mint scope %q", p.Name, ev.Scope)
 		}
+	}
+	// The presenters are checked again: one that lost proxy or no longer
+	// accepts p ends the lease instead of extending it.
+	if err == nil && !slices.Equal(leases[i].Presenters, []string{p.Name}) {
+		err = checkPresenters(d, p.Name, leases[i].Presenters)
 	}
 	if err != nil {
 		s.Tokens.Revoke(lease, p.Name)
@@ -201,15 +208,29 @@ func presentersFor(d *store.Data, name string, c client.Client, asked []string) 
 		}
 		return []string{name}, true, nil
 	}
+	// A lease for name itself is Self, with its fixed lifetime; mixing
+	// name with other presenters would give it a renewable one.
+	if slices.Contains(ps, name) {
+		return nil, false, usage("a lease for %q itself cannot have other presenters", name)
+	}
+	if err := checkPresenters(d, name, ps); err != nil {
+		return nil, false, err
+	}
+	return ps, false, nil
+}
+
+// checkPresenters refuses a presenter that does not exist, lacks proxy or
+// does not accept tokens from owner.
+func checkPresenters(d *store.Data, owner string, ps []string) error {
 	for _, n := range ps {
 		pc, ok := d.Clients[n]
 		// One message for every case, so the answer does not tell which
 		// clients exist.
-		if !ok || !pc.Has(client.Proxy) || !pc.Accepts(name, n) {
-			return nil, false, deny("presenter", "client %q does not accept tokens from %q", n, name)
+		if !ok || !pc.Has(client.Proxy) || !slices.Contains(pc.Accept, owner) {
+			return deny("presenter", "client %q does not accept tokens from %q", n, owner)
 		}
 	}
-	return ps, false, nil
+	return nil
 }
 
 // bindingsFor returns the binding of every secret the grants name.

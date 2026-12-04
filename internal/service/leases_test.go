@@ -8,6 +8,9 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/store"
 )
 
 func TestMintNeedsMintPerm(t *testing.T) {
@@ -139,5 +142,58 @@ func TestRenewSelfLeaseConflict(t *testing.T) {
 	}
 	if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrConflict) {
 		t.Fatalf("Renew of a self lease: %v, want ErrConflict", err)
+	}
+}
+
+func TestMintSelfMixedWithOthersRefused(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"laptop", "worker-1"}})
+	if !errors.Is(err, ErrUsage) {
+		t.Fatalf("lease for itself and others: %v, want ErrUsage", err)
+	}
+}
+
+func TestRenewRechecksPresenters(t *testing.T) {
+	e := newEnv(t)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The owner narrows worker-1 to accept nobody.
+	spec := client.Spec{Perms: []client.Perm{client.Proxy}}
+	if err := e.svc.ClientSet(OwnerPrincipal, "worker-1", spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); ok {
+		t.Fatal("ClientSet left a lease of a minter worker-1 no longer accepts")
+	}
+	if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Renew after the lease was revoked: %v, want ErrNotFound", err)
+	}
+}
+
+func TestRenewRevokesWhenPresenterGone(t *testing.T) {
+	e := newEnv(t)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Changed behind the service's back, as another credenza process could.
+	if _, err := e.svc.State.Apply(func(d *store.Data) error {
+		w := d.Clients["worker-1"]
+		w.Accept = nil
+		d.Clients["worker-1"] = w
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Renew(as("laptop"), res.Lease); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Renew for a presenter that no longer accepts: %v, want ErrForbidden", err)
+	}
+	if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); ok {
+		t.Fatal("lease still live after a refused renew")
+	}
+	if ev := e.lastEvent(t, "renew"); ev.Reason != "presenter" {
+		t.Fatalf("audit %+v, want deny reason presenter", ev)
 	}
 }

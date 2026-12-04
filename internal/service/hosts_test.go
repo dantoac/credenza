@@ -102,3 +102,16 @@ func TestRekeyHost(t *testing.T) {
 		t.Fatalf("RekeyHost outside the prefix: %v, want ErrForbidden", err)
 	}
 }
+
+func TestRemovedCreatorHostsGoToOwner(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.svc.SetHosts(as("backend"), []HostSpec{{Name: "pool-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.ClientRemove(OwnerPrincipal, "backend"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.svc.State.View().Clients["pool-1"].CreatedBy; got != "owner" {
+		t.Fatalf("pool-1 CreatedBy %q after its creator was removed, want owner", got)
+	}
+}
