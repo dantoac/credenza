@@ -57,8 +57,10 @@ type Server struct {
 	svc    *service.Service
 	fp     string // the server's own fingerprint, part of every signature
 	nonces *sign.NonceCache
-	// pendingNonces serves the keys still pending, which anyone can
-	// create by enrolling, so they cannot fill nonces.
+	// pendingNonces is the quota of the keys still pending, which anyone
+	// can create by enrolling: their nonces go here first and then to
+	// nonces, so at most pendingNonceCapacity live entries of nonces are
+	// theirs.
 	pendingNonces *sign.NonceCache
 	conns         *conns
 	enroll        *rateLimiter

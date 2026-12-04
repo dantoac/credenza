@@ -316,6 +316,19 @@ func TestVerifyFullCacheIsBusyNotReplay(t *testing.T) {
 	}
 }
 
+func TestNonceCacheTake(t *testing.T) {
+	c := NewNonceCache(1)
+	if err := c.Take("k", "a", t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Take("k", "a", t0); !errors.Is(err, ErrReplay) {
+		t.Fatalf("got %v, want ErrReplay", err)
+	}
+	if err := c.Take("k", "b", t0); !errors.Is(err, ErrBusy) {
+		t.Fatalf("got %v, want ErrBusy", err)
+	}
+}
+
 func TestNewNonceCacheClampsMax(t *testing.T) {
 	for _, max := range []int{0, -3} {
 		c := NewNonceCache(max)

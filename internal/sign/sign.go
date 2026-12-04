@@ -141,7 +141,7 @@ func Verify(r *http.Request, body []byte, key func(fp string) (ed25519.PublicKey
 	if !ed25519.Verify(pub, msg, sig) {
 		return "", ErrBadSignature
 	}
-	if err := nonces.take(fp, nonce, now); err != nil {
+	if err := nonces.Take(fp, nonce, now); err != nil {
 		return "", err
 	}
 	return fp, nil
@@ -163,15 +163,15 @@ func NewNonceCache(n int) *NonceCache {
 
 // Use records the nonce and reports true, or reports false if the same
 // (fp, nonce) was already seen within 2*Window or the cache is full (see
-// take).
+// Take).
 func (c *NonceCache) Use(fp, nonce string, now time.Time) bool {
-	return c.take(fp, nonce, now) == nil
+	return c.Take(fp, nonce, now) == nil
 }
 
-// take records the nonce. It returns ErrReplay if the same (fp, nonce)
+// Take records the nonce. It returns ErrReplay if the same (fp, nonce)
 // was already seen within 2*Window. When the cache is full it drops
 // expired entries first and, if it is still full, returns ErrBusy.
-func (c *NonceCache) take(fp, nonce string, now time.Time) error {
+func (c *NonceCache) Take(fp, nonce string, now time.Time) error {
 	k := fp + "\x00" + nonce
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -41,15 +41,23 @@ func (s *Server) signed(h signedHandler) http.Handler {
 			return
 		}
 		// The key is looked up once, before Verify, to pick the nonce
-		// cache: a pending key never takes a nonce of the shared one.
+		// cache. A pending key, which anyone can get by enrolling, first
+		// takes a nonce of pendingNonces, a quota that keeps it from
+		// filling the shared cache, and then the same nonce of the shared
+		// cache too: every nonce lives in the shared cache, so a request
+		// sent while pending cannot be replayed once the key is approved.
 		pub, name, known := s.svc.KeyFor(r.Header.Get(sign.HeaderKey))
 		nonces := s.nonces
 		if name == "" {
 			nonces = s.pendingNonces
 		}
+		now := s.now()
 		fp, err := sign.Verify(r, body, func(string) (ed25519.PublicKey, bool) {
 			return pub, known
-		}, s.fp, s.now(), nonces)
+		}, s.fp, now, nonces)
+		if err == nil && name == "" {
+			err = s.nonces.Take(fp, r.Header.Get(sign.HeaderNonce), now)
+		}
 		if err != nil {
 			s.fail(w, err)
 			return

@@ -861,26 +861,44 @@ func TestAdminApproveAndScopes(t *testing.T) {
 
 func TestPendingKeysDoNotFillSharedNonces(t *testing.T) {
 	e := newTestEnv(t, nil)
-	e.srv.nonces = sign.NewNonceCache(1)
+	e.srv.pendingNonces = sign.NewNonceCache(2)
+	e.srv.nonces = sign.NewNonceCache(3)
 	laptop := e.approve(t, "laptop", laptopSpec)
 	pending := newKey(t)
 	if _, err := e.svc.Enroll(pending.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1")); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		if code, out := e.do(t, pending, "GET", "/v1/self", nil); code != http.StatusForbidden {
-			t.Fatalf("pending: %d %s", code, out)
+	for i := range 3 {
+		want := http.StatusForbidden
+		if i == 2 {
+			want = http.StatusServiceUnavailable // the pending quota is used up
+		}
+		if code, out := e.do(t, pending, "GET", "/v1/self", nil); code != want {
+			t.Fatalf("pending %d: %d %s, want %d", i+1, code, out, want)
 		}
 	}
 	if code, out := e.do(t, laptop, "GET", "/v1/self", nil); code != http.StatusOK {
 		t.Fatalf("approved after pending traffic: %d %s", code, out)
 	}
-	// A pending request is still protected against replay.
-	r := e.request(t, pending, "GET", "/v1/self", nil, time.Now())
+}
+
+func TestPendingRequestNotReplayableAfterApproval(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := newKey(t)
+	if _, err := e.svc.Enroll(key.Public().(ed25519.PublicKey), netip.MustParseAddr("127.0.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	r := e.request(t, key, "GET", "/v1/self", nil, time.Now())
 	again := r.Clone(context.Background())
-	send(t, e.httpClient(), r)
-	if code, out := send(t, e.httpClient(), again); code != http.StatusUnauthorized {
-		t.Fatalf("pending replay: %d %s, want 401", code, out)
+	if code, out := send(t, e.httpClient(), r); code != http.StatusForbidden {
+		t.Fatalf("pending: %d %s", code, out)
+	}
+	if err := e.svc.ClientApprove(service.OwnerPrincipal, "laptop", fpOf(key), laptopSpec); err != nil {
+		t.Fatal(err)
+	}
+	code, out := send(t, e.httpClient(), again)
+	if code != http.StatusUnauthorized || !strings.Contains(string(out), "replay") {
+		t.Fatalf("replay after approval: %d %s, want 401 replay", code, out)
 	}
 }
 
