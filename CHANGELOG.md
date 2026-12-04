@@ -5,6 +5,10 @@
 - credenza is now licensed under the Apache License 2.0 instead of the
   GNU GPL v3 or later. Copies of 2.0.0 already distributed keep their GPL
   terms.
+- CI scans the full git history for leaked secrets with gitleaks on every
+  push to `main` and on pull requests.
+- The runbook names the Pi's host `credenza-host` instead of `credenza`;
+  any hostname works.
 
 ## 2.0.0
 
