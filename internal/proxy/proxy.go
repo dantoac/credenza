@@ -4,9 +4,11 @@
 // Package proxy is the broker's data plane: an HTTP proxy that accepts
 // CONNECT from enrolled clients that pass Proxy-Authorization, intercepts
 // the TLS tunnel with a leaf certificate from the credenza CA, and forwards
-// each request upstream with the temporary token in its Authorization
-// header replaced by the real secret, when the token's scope allows the
-// host, method and path and the client may present the token.
+// each request upstream with the temporary token in its credential header
+// (one of policy.CredentialHeaders) replaced by the real secret, when the
+// token's scope allows the host, method and path, the secret is bound to
+// that header and does not forbid the path, and the client may present
+// the token.
 package proxy
 
 import (
@@ -21,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -110,7 +113,10 @@ const (
 	reasonNoToken      = "no-token"
 	reasonToken        = "token"
 	reasonPresenter    = "presenter"
+	reasonHeader       = "header"          // the token came in a header other than its secret's
+	reasonElsewhere    = "token-elsewhere" // the token text also appears in another header or the query
 	reasonPath         = "path"
+	reasonForbidden    = "forbidden-path" // a deny path of the secret
 	reasonScope        = "scope"
 	reasonSecret       = "secret"
 )
@@ -416,24 +422,22 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonUpgrade)
 		return
 	}
-	auths := r.Header.Values("Authorization")
-	if len(auths) == 0 {
+	found, err := FindCredential(r.Header, func(tok string) bool {
+		_, ok := h.cfg.Tokens.Lookup(tok)
+		return ok
+	})
+	if errors.Is(err, errNoCredential) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="credenza"`)
 		t.denyStatus(w, ev, reasonNoToken, http.StatusUnauthorized)
 		return
 	}
-	if len(auths) > 1 {
+	if err != nil {
 		t.deny(w, ev, reasonToken)
 		return
 	}
-	cred, ok := ParseAuthorization(auths[0])
+	scope, ok := h.cfg.Tokens.Lookup(found.Cred.Token)
 	if !ok {
-		t.deny(w, ev, reasonToken)
-		return
-	}
-	scope, ok := h.cfg.Tokens.Lookup(cred.Token)
-	if !ok {
-		t.deny(w, ev, reasonToken)
+		t.deny(w, ev, reasonToken) // revoked or expired since FindCredential
 		return
 	}
 	ev.Lease, ev.Scope, ev.Secret = scope.Lease, scope.ScopeName, scope.Secret
@@ -441,9 +445,21 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonPresenter)
 		return
 	}
+	if found.Header != scope.Header {
+		t.deny(w, ev, reasonHeader)
+		return
+	}
+	if tokenElsewhere(r, found) {
+		t.deny(w, ev, reasonElsewhere)
+		return
+	}
 	cleanPath, ok := policy.CleanRequestPath(r.URL)
 	if !ok {
 		t.deny(w, ev, reasonPath)
+		return
+	}
+	if (policy.Binding{DenyPaths: scope.DenyPaths}).Denies(cleanPath) {
+		t.deny(w, ev, reasonForbidden)
 		return
 	}
 	if !allows(scope.Rules, t.host, r.Method, cleanPath) {
@@ -461,9 +477,10 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "credenza: audit log unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	auth := cred.WithSecret(secret)
-	_, authCred, _ := strings.Cut(auth, " ")
-	fw := &forward{host: t.host, lease: scope.Lease, secret: secret, auth: auth, cred: authCred}
+	fw := &forward{
+		host: t.host, lease: scope.Lease, secret: secret, header: found.Header,
+		value: found.Cred.WithSecret(secret), cred: found.Cred.credential(secret),
+	}
 	// The allow holds while the token stays in the registry: Done closes
 	// on revoke, when a renew drops the token and when Prune drops it
 	// expired, so a renewed lease keeps a long stream open and a lapsed
@@ -504,6 +521,28 @@ func (t *tunnel) denyStatus(w http.ResponseWriter, ev audit.Event, reason string
 	http.Error(w, "credenza: denied ("+reason+")", status)
 }
 
+// tokenElsewhere reports whether the token text of found appears in a
+// header other than found.Header or in the query, raw or decoded: a copy
+// there would reach upstream untouched.
+func tokenElsewhere(r *http.Request, found Found) bool {
+	tok := found.Cred.Token
+	for name, vals := range r.Header {
+		if name == found.Header {
+			continue
+		}
+		for _, v := range vals {
+			if strings.Contains(v, tok) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(r.URL.RawQuery, tok) {
+		return true
+	}
+	q, err := url.QueryUnescape(r.URL.RawQuery)
+	return err == nil && strings.Contains(q, tok)
+}
+
 func allows(rules []policy.Rule, host, method, cleanPath string) bool {
 	for _, rule := range rules {
 		if rule.Allows(host, method, cleanPath) {
@@ -517,8 +556,9 @@ func allows(rules []policy.Rule, host, method, cleanPath string) bool {
 type forward struct {
 	host, lease string
 	secret      string // the real secret
-	auth        string // the rewritten Authorization value
-	cred        string // auth without its scheme: Basic holds the secret only in base64
+	header      string // the credential header the token came in
+	value       string // the rewritten value of header
+	cred        string // value without its scheme: Basic holds the secret only in base64
 }
 
 type forwardKey struct{}
@@ -528,14 +568,15 @@ func forwardOf(ctx context.Context) *forward {
 	return fw
 }
 
-// rewrite sends the request to the tunnel host with the real credential.
-// The path is left as received, so the path checked is the path forwarded.
+// rewrite sends the request to the tunnel host with the real credential
+// in the header the token came in; no other header changes. The path is
+// left as received, so the path checked is the path forwarded.
 func rewrite(pr *httputil.ProxyRequest) {
 	fw := forwardOf(pr.In.Context())
 	pr.Out.URL.Scheme = "https"
 	pr.Out.URL.Host = fw.host
 	pr.Out.Host = fw.host
-	pr.Out.Header.Set("Authorization", fw.auth)
+	pr.Out.Header.Set(fw.header, fw.value)
 }
 
 // scrubResponse drops every response header and trailer whose value
@@ -556,8 +597,8 @@ func (h *Handler) scrubResponse(resp *http.Response) error {
 func (h *Handler) scrubHeader(hdr http.Header, fw *forward) {
 	for name, vals := range hdr {
 		for _, v := range vals {
-			// cred is a substring of the rewritten Authorization value,
-			// so this also catches an echo of the whole value.
+			// cred is a substring of the rewritten header value, so
+			// this also catches an echo of the whole value.
 			if strings.Contains(v, fw.secret) || strings.Contains(v, fw.cred) {
 				delete(hdr, name)
 				h.cfg.ErrorLog.Printf("credenza: proxy: dropped response header %s carrying a credential (lease %s)", name, fw.lease)

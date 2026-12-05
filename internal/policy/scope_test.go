@@ -165,7 +165,7 @@ func TestDefaultTokenPrefix(t *testing.T) {
 	if DefaultTokenPrefix != "crz_" {
 		t.Errorf("DefaultTokenPrefix = %q, want crz_", DefaultTokenPrefix)
 	}
-	if got := strings.Join(CredentialHeaders, ","); got != "Authorization,X-Api-Key" {
+	if got := strings.Join(CredentialHeaders, ","); got != "Authorization,X-Api-Key,X-Auth-Key" {
 		t.Errorf("CredentialHeaders = %s", got)
 	}
 }

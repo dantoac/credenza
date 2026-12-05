@@ -20,6 +20,12 @@ func TestBindingHeaderFixedList(t *testing.T) {
 	if err := (Binding{Header: "Authorization"}).Validate(); err != nil {
 		t.Errorf("Authorization: %v", err)
 	}
+	if err := (Binding{Header: "X-Auth-Key"}).Validate(); err != nil {
+		t.Errorf("X-Auth-Key: %v", err)
+	}
+	if err := (Binding{Header: "X-Auth-Email"}).Validate(); err == nil {
+		t.Error("X-Auth-Email: Validate succeeded, want error")
+	}
 	if err := (Binding{Header: "authorization"}).Validate(); err == nil {
 		t.Error("lowercase authorization: Validate succeeded, want error")
 	}

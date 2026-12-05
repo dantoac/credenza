@@ -39,7 +39,24 @@ import (
 const (
 	ghSecret = "canary-1-EXAMPLE-NOT-A-SECRET"
 	clSecret = "canary-2-EXAMPLE-NOT-A-SECRET"
+	// keySecret is the secret of the bound-secret tests (mintBound).
+	keySecret = "canary-3-EXAMPLE-NOT-A-SECRET"
 )
+
+// testScope is the scope example/app of the harness tokens.
+const testScope = `{"grants": [
+  {"env": "GH_TOKEN", "secret": "github-app", "ttl": "8h",
+   "allow": [
+     {"host": "api.github.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
+     {"host": "api.github.com", "methods": ["POST"], "paths": ["/graphql"]},
+     {"host": "github.com", "methods": ["GET", "POST"],
+      "paths": ["/example/app.git/info/refs", "/example/app.git/git-upload-pack", "/example/app.git/git-receive-pack",
+                "/example/app/info/refs", "/example/app/git-upload-pack", "/example/app/git-receive-pack"]}]},
+  {"env": "CLAUDE_CODE_OAUTH_TOKEN", "secret": "claude-oauth", "ttl": "8h", "token_prefix": "ex_",
+   "allow": [
+     {"host": "api.anthropic.com", "methods": ["GET", "HEAD", "POST"],
+      "paths": ["/v1/messages", "/v1/messages/count_tokens", "/api/hello", "/api/oauth/", "/api/event_logging/"]}]}
+]}`
 
 // lockedBuffer is a bytes.Buffer safe for concurrent writes and reads.
 type lockedBuffer struct {
@@ -92,6 +109,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 type upstreamRequest struct {
 	Method, Host, Path, RawQuery string
 	Authorization, AnthropicBeta string
+	Header                       http.Header
 	BodySum                      [sha256.Size]byte
 }
 
@@ -159,15 +177,11 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	}
 	t.Cleanup(upstreamTransport.CloseIdleConnections)
 
-	b, err := os.ReadFile("../policy/testdata/valid.json")
+	scope, err := policy.ParseScope([]byte(testScope))
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol, err := policy.Parse(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.grants, _ = pol.Grants("example/app")
+	h.grants = scope.Grants
 	h.tokens = token.NewRegistry(h.clock.Now)
 	h.ghTok, h.clTok = h.mint("laptop")
 
@@ -190,7 +204,7 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 
 	authority, caPool := newCA(t)
 	h.caPool = caPool
-	secrets := map[string]string{"github-app": ghSecret, "claude-oauth": clSecret}
+	secrets := map[string]string{"github-app": ghSecret, "claude-oauth": clSecret, "example-key": keySecret}
 	cfg := Config{
 		CA:     authority,
 		Tokens: h.tokens,
@@ -322,6 +336,7 @@ func (h *harness) serveUpstream(w http.ResponseWriter, r *http.Request) {
 	h.last = upstreamRequest{
 		Method: r.Method, Host: r.Host, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
 		Authorization: r.Header.Get("Authorization"), AnthropicBeta: r.Header.Get("anthropic-beta"),
+		Header:  r.Header.Clone(),
 		BodySum: sha256.Sum256(body),
 	}
 	respond := h.respond
@@ -1105,5 +1120,214 @@ func TestProxyAuditFailureFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(h.errLog.String(), "audit") {
 		t.Errorf("ErrorLog %q has no audit failure line", h.errLog.String())
+	}
+}
+
+// mintBound mints a lease of laptop with one grant, EXAMPLE_KEY, for the
+// secret example-key bound by b (hosts default to api.example.com). The
+// grant allows GET and POST on api.example.com for paths, "/" when none.
+func (h *harness) mintBound(b policy.Binding, paths ...string) string {
+	h.t.Helper()
+	if len(paths) == 0 {
+		paths = []string{"/"}
+	}
+	if len(b.Hosts) == 0 {
+		b.Hosts = []string{"api.example.com"}
+	}
+	g := policy.Grant{Env: "EXAMPLE_KEY", Secret: "example-key", TTL: time.Hour,
+		Allow: []policy.Rule{{Host: "api.example.com", Methods: []string{"GET", "POST"}, Paths: paths}}}
+	_, _, issued, err := h.tokens.Mint(token.MintSpec{
+		Owner: "laptop", Scope: "example/key", Presenters: []string{"laptop"},
+		Grants: []policy.Grant{g}, Bindings: map[string]policy.Binding{"example-key": b},
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return issued[0].Token
+}
+
+// wantDenied checks a 403 with reason, its audit event and no upstream hit.
+func (h *harness) wantDenied(resp *http.Response, body, reason string) {
+	h.t.Helper()
+	if resp.StatusCode != http.StatusForbidden {
+		h.t.Fatalf("status %d, body %q, want 403", resp.StatusCode, body)
+	}
+	if want := "credenza: denied (" + reason + ")\n"; body != want {
+		h.t.Errorf("body %q, want %q", body, want)
+	}
+	if n := h.hitCount(); n != 0 {
+		h.t.Errorf("upstream hit %d times", n)
+	}
+	if e := h.lastAudit(); e.Decision != "deny" || e.Reason != reason {
+		h.t.Errorf("audit %+v, want deny %s", e, reason)
+	}
+}
+
+func TestXApiKeyRewritten(t *testing.T) {
+	for _, header := range []string{"X-Api-Key", "X-Auth-Key"} {
+		t.Run(header, func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: header})
+			h.setRespond(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Echo", r.Header.Get(header))
+				w.Header().Set("X-Other", "kept")
+				io.WriteString(w, "ok")
+			})
+			req := newRequest(t, "POST", "https://api.example.com/v1/items?page=2", "")
+			req.Header.Set(header, tok)
+			req.Header.Set("X-Auth-Email", "owner@example.com")
+			resp, body := h.do(req)
+			if resp.StatusCode != http.StatusOK || body != "ok" {
+				t.Fatalf("status %d, body %q", resp.StatusCode, body)
+			}
+			got, hits := h.upstream()
+			if hits != 1 {
+				t.Errorf("upstream hits %d, want 1", hits)
+			}
+			if v := got.Header.Values(header); len(v) != 1 || v[0] != keySecret {
+				t.Errorf("upstream %s = %q, want the secret", header, v)
+			}
+			if v := got.Header.Values("Authorization"); len(v) != 0 {
+				t.Errorf("upstream Authorization = %q, want none", v)
+			}
+			if v := got.Header.Values("X-Auth-Email"); len(v) != 1 || v[0] != "owner@example.com" {
+				t.Errorf("upstream X-Auth-Email = %q, want it unchanged", v)
+			}
+			if got.Path != "/v1/items" || got.RawQuery != "page=2" {
+				t.Errorf("upstream path %q query %q", got.Path, got.RawQuery)
+			}
+			if v := resp.Header.Values("X-Echo"); len(v) != 0 {
+				t.Errorf("response X-Echo = %q, want it dropped", v)
+			}
+			if v := resp.Header.Get("X-Other"); v != "kept" {
+				t.Errorf("response X-Other = %q, want kept", v)
+			}
+			if e := h.lastAudit(); e.Decision != "allow" || e.Secret != "example-key" || e.Host != "api.example.com" {
+				t.Errorf("audit %+v", e)
+			}
+		})
+	}
+}
+
+func TestHeaderMismatchDenied(t *testing.T) {
+	h := newHarness(t)
+	tok := h.mintBound(policy.Binding{Header: "Authorization"})
+	req := newRequest(t, "GET", "https://api.example.com/v1/items", "")
+	req.Header.Set("X-Api-Key", tok)
+	resp, body := h.do(req)
+	h.wantDenied(resp, body, "header")
+}
+
+func TestTokenElsewhereDenied(t *testing.T) {
+	cases := []struct {
+		name   string
+		query  func(tok string) string
+		header func(tok string) http.Header
+		reason string
+	}{
+		{"custom header", nil, func(tok string) http.Header { return http.Header{"X-Custom": {"v=" + tok}} }, "token-elsewhere"},
+		{"cookie", nil, func(tok string) http.Header { return http.Header{"Cookie": {"a=" + tok}} }, "token-elsewhere"},
+		{"query", func(tok string) string { return "key=" + tok }, nil, "token-elsewhere"},
+		{"encoded query", func(tok string) string { return fmt.Sprintf("key=%%%02x%s", tok[0], tok[1:]) }, nil, "token-elsewhere"},
+		// Two candidates in credential headers: FindCredential refuses it
+		// before the elsewhere check.
+		{"x-api-key too", nil, func(tok string) http.Header { return http.Header{"X-Api-Key": {tok}} }, "token"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: "Authorization"})
+			req := newRequest(t, "GET", "https://api.example.com/v1/items", "Bearer "+tok)
+			if c.query != nil {
+				req.URL.RawQuery = c.query(tok)
+			}
+			if c.header != nil {
+				for k, v := range c.header(tok) {
+					req.Header[k] = v
+				}
+			}
+			resp, body := h.do(req)
+			h.wantDenied(resp, body, c.reason)
+		})
+	}
+}
+
+func TestForbiddenPathDenied(t *testing.T) {
+	h := newHarness(t)
+	tok := h.mintBound(policy.Binding{Header: "Authorization", DenyPaths: []string{"/tokens/"}}, "/")
+	resp, body := h.do(newRequest(t, "GET", "https://api.example.com/tokens/x", "Bearer "+tok))
+	h.wantDenied(resp, body, "forbidden-path")
+	resp, body = h.do(newRequest(t, "GET", "https://api.example.com/tokensx", "Bearer "+tok))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/tokensx: status %d, body %q", resp.StatusCode, body)
+	}
+}
+
+func TestBasicGitStillWorks(t *testing.T) {
+	cases := []struct {
+		name string
+		auth func(tok string) string
+		want string
+	}{
+		{"git basic", func(tok string) string { return basic("x-access-token", tok) }, basic("x-access-token", keySecret)},
+		{"token scheme", func(tok string) string { return "Token " + tok }, "Token " + keySecret},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: "Authorization"})
+			resp, body := h.do(newRequest(t, "GET", "https://api.example.com/repo.git/info/refs?service=git-upload-pack", c.auth(tok)))
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d, body %q", resp.StatusCode, body)
+			}
+			if got, _ := h.upstream(); got.Authorization != c.want {
+				t.Errorf("upstream Authorization %q, want %q", got.Authorization, c.want)
+			}
+		})
+	}
+}
+
+func TestDenyPathExactVsSubtree(t *testing.T) {
+	cases := []struct {
+		deny   string
+		path   string
+		denied bool
+	}{
+		{"/admin", "/admin", true},
+		{"/admin", "/admin/x", false},
+		{"/admin", "/admin/", false},
+		{"/admin", "/administrator", false},
+		{"/admin", "/Admin", false},
+		{"/admin/", "/admin/x", true},
+		{"/admin/", "/admin/x/y", true},
+		{"/admin/", "/admin/", true},
+		{"/admin/", "/admin", false},
+		{"/admin/", "/ADMIN/x", false},
+	}
+	h := newHarness(t)
+	for _, c := range cases {
+		t.Run(c.deny+" "+c.path, func(t *testing.T) {
+			// The same table holds for an allow rule path.
+			rule := policy.Rule{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{c.deny}}
+			if got := rule.Allows("api.example.com", "GET", c.path); got != c.denied {
+				t.Errorf("Rule.Allows = %v, want %v", got, c.denied)
+			}
+			b := policy.Binding{Header: "Authorization", DenyPaths: []string{c.deny}}
+			if got := b.Denies(c.path); got != c.denied {
+				t.Errorf("Binding.Denies = %v, want %v", got, c.denied)
+			}
+			tok := h.mintBound(b, "/")
+			resp, body := h.do(newRequest(t, "GET", "https://api.example.com"+c.path, "Bearer "+tok))
+			want := http.StatusOK
+			if c.denied {
+				want = http.StatusForbidden
+			}
+			if resp.StatusCode != want {
+				t.Fatalf("status %d, body %q, want %d", resp.StatusCode, body, want)
+			}
+			if c.denied && body != "credenza: denied (forbidden-path)\n" {
+				t.Errorf("body %q", body)
+			}
+		})
 	}
 }

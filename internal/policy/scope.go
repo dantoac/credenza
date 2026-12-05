@@ -89,7 +89,7 @@ func (s *Scope) Validate(secrets func(name string) (Binding, bool)) error {
 				return fmt.Errorf("policy: %s.allow[%d].host: %q is not a host of secret %q", at, j, r.Host, g.Secret)
 			}
 			for k, p := range r.Paths {
-				if denies(b.DenyPaths, p) {
+				if b.Denies(p) {
 					return fmt.Errorf("policy: %s.allow[%d].paths[%d]: %q is a deny path of secret %q or inside one", at, j, k, p, g.Secret)
 				}
 			}

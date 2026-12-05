@@ -24,6 +24,19 @@ func checkPolicyPath(p string) error {
 	return nil
 }
 
+// matchPath reports whether cleanPath (the result of CleanRequestPath)
+// matches one of the policy paths: equal to it, or inside it when it ends
+// in "/". The comparison is case-sensitive. Allow rules and deny paths
+// both match with it.
+func matchPath(paths []string, cleanPath string) bool {
+	for _, p := range paths {
+		if cleanPath == p || (strings.HasSuffix(p, "/") && strings.HasPrefix(cleanPath, p)) {
+			return true
+		}
+	}
+	return false
+}
+
 // CleanRequestPath returns u.Path and true when it is safe to match
 // against policy paths: absolute, no encoded slash or backslash, no empty
 // segment and no "." or ".." segment. The decoded path also has no "%"
