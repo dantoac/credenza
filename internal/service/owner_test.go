@@ -231,10 +231,10 @@ func TestScopeVerbs(t *testing.T) {
 	}
 }
 
-func newCAEnv(t *testing.T) (*env, *ca.Live, string) {
+func newCAEnv(t *testing.T, domains ...string) (*env, *ca.Live, string) {
 	t.Helper()
 	e := newEnvWith(t, func(d *store.Data) {
-		certPEM, keyPEM, err := ca.New(ca.DefaultName, []string{"example.com"}, time.Now().UTC())
+		certPEM, keyPEM, err := ca.New(ca.DefaultName, domains, time.Now().UTC())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,7 +266,7 @@ func checkStoredCA(t *testing.T, e *env, path, certPEM, keyPEM string) {
 }
 
 func TestAddDomain(t *testing.T) {
-	e, live, path := newCAEnv(t)
+	e, live, path := newCAEnv(t, "example.com")
 	initial := e.svc.State.View().CA
 	if err := e.svc.AddDomain(OwnerPrincipal, "example.org"); err != nil {
 		t.Fatal(err)
@@ -280,8 +280,54 @@ func TestAddDomain(t *testing.T) {
 	}
 }
 
-func TestAddDomainSaveFails(t *testing.T) {
+func TestAddDomainRejectsInvalidHost(t *testing.T) {
+	e, live, path := newCAEnv(t, "example.com")
+	before := live.Get()
+	initial := e.svc.State.View()
+	domains := []string{"*.example.org", "example.org.", "example.org:443", ""}
+	for _, domain := range domains {
+		if err := e.svc.AddDomain(OwnerPrincipal, domain); !errors.Is(err, ErrUsage) {
+			t.Errorf("AddDomain(%q) error = %v, want ErrUsage", domain, err)
+		}
+	}
+	if live.Get() != before || e.svc.State.View() != initial {
+		t.Error("invalid domain changed the live CA or store view")
+	}
+	checkStoredCA(t, e, path, initial.CA.CertPEM, initial.CA.KeyPEM)
+	events := e.events(t)
+	if len(events) != len(domains) {
+		t.Fatalf("got %d audit events, want %d", len(events), len(domains))
+	}
+	for _, ev := range events {
+		if ev.Event != "ca" || ev.Actor != "owner" || ev.Host != "" ||
+			ev.Decision != "deny" || ev.Reason != "invalid-domain" || ev.Diff != "" {
+			t.Errorf("audit %+v, want a deny without the invalid value or a diff", ev)
+		}
+	}
+}
+
+func TestAddDomainRejectsUnconstrainedCA(t *testing.T) {
 	e, live, path := newCAEnv(t)
+	before := live.Get()
+	initial := e.svc.State.View()
+	err := e.svc.AddDomain(OwnerPrincipal, "example.org")
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "CA has no name constraints; nothing to add") {
+		t.Fatalf("AddDomain error = %v, want ErrConflict with the CA refusal", err)
+	}
+	if live.Get() != before || e.svc.State.View() != initial {
+		t.Error("refusal changed the live CA or store view")
+	}
+	checkStoredCA(t, e, path, initial.CA.CertPEM, initial.CA.KeyPEM)
+	events := e.events(t)
+	if len(events) != 1 || events[0].Event != "ca" || events[0].Actor != "owner" ||
+		events[0].Host != "example.org" || events[0].Decision != "deny" ||
+		events[0].Reason != "unconstrained" || events[0].Diff != "" {
+		t.Fatalf("audit %+v, want one deny for the unconstrained CA", events)
+	}
+}
+
+func TestAddDomainSaveFails(t *testing.T) {
+	e, live, path := newCAEnv(t, "example.com")
 	initial := e.svc.State.View()
 	old := live.Get()
 	unlock, err := store.Lock(path)
@@ -302,7 +348,7 @@ func TestAddDomainSaveFails(t *testing.T) {
 }
 
 func TestAddDomainRejectsStoreCAReplacement(t *testing.T) {
-	e, live, path := newCAEnv(t)
+	e, live, path := newCAEnv(t, "example.com")
 	before := live.Get()
 	certPEM, keyPEM, err := ca.New(ca.DefaultName, []string{"example.com"}, e.clock.Now())
 	if err != nil {
@@ -326,7 +372,7 @@ func TestAddDomainRejectsStoreCAReplacement(t *testing.T) {
 }
 
 func TestAddDomainBackupFails(t *testing.T) {
-	e, live, path := newCAEnv(t)
+	e, live, path := newCAEnv(t, "example.com")
 	initial := e.svc.State.View()
 	backupPath := filepath.Join(filepath.Dir(path), "backup")
 	if err := os.WriteFile(backupPath, nil, 0o600); err != nil {
@@ -345,7 +391,7 @@ func TestAddDomainBackupFails(t *testing.T) {
 }
 
 func TestAddDomainAuditFails(t *testing.T) {
-	e, live, path := newCAEnv(t)
+	e, live, path := newCAEnv(t, "example.com")
 	initial := e.svc.State.View()
 	if err := e.svc.Audit.Close(); err != nil {
 		t.Fatal(err)

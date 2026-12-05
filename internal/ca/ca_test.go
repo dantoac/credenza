@@ -118,6 +118,9 @@ func TestReissueSameKeyAndSubject(t *testing.T) {
 	if renewed.cert.SerialNumber.Cmp(old.cert.SerialNumber) == 0 {
 		t.Error("reissued certificate kept the original serial")
 	}
+	if !renewed.cert.NotBefore.Equal(old.cert.NotBefore) {
+		t.Error("reissued certificate changed NotBefore")
+	}
 	if !renewed.cert.NotAfter.Equal(old.cert.NotAfter) {
 		t.Error("reissued certificate changed NotAfter")
 	}

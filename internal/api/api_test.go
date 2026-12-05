@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/refresh"
@@ -859,6 +860,32 @@ func TestAdminApproveAndScopes(t *testing.T) {
 	}
 	if code, out := e.do(t, key, "GET", "/v1/ca", nil); code != http.StatusOK || string(out) != "EXAMPLE-CA-PEM\n" {
 		t.Fatalf("network ca: %d %q", code, out)
+	}
+}
+
+func TestAdminAddDomainRefusals(t *testing.T) {
+	e := newTestEnv(t, func(cfg *Config) {
+		certPEM, keyPEM, err := ca.New(ca.DefaultName, nil, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := ca.Load(certPEM, keyPEM, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Service.CA = ca.NewLive(root)
+	})
+	for _, tt := range []struct {
+		domain string
+		status int
+	}{
+		{"*.example.org", http.StatusBadRequest},
+		{"example.org", http.StatusConflict},
+	} {
+		code, out := e.admin(t, "POST", "/v1/admin/ca/domains", map[string]string{"domain": tt.domain})
+		if code != tt.status {
+			t.Errorf("add %q: %d %s, want %d", tt.domain, code, out, tt.status)
+		}
 	}
 }
 

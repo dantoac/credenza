@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/sign"
@@ -497,10 +498,18 @@ func (s *Service) AddDomain(p Principal, domain string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
-	ev := audit.Event{Event: "ca", Actor: p.Name, Host: domain}
+	ev := audit.Event{Event: "ca", Actor: p.Name}
+	if !policy.ValidHost(domain) {
+		return s.refused(ev, &deniedError{
+			reason: "invalid-domain",
+			err:    usage("CA domain must be a lowercase DNS name with a dot"),
+		})
+	}
+	ev.Host = domain
 	var afterSaveErr error
 	err := s.CA.AddDomain(domain, func(certPEM []byte) error {
 		current, _ := pem.Decode(s.CA.CertPEM())
+		// change calls done when Apply reports a save, even if backup or audit fails.
 		saved := false
 		_, err := s.change(&ev, func(d *store.Data) error {
 			if d.CA == nil {
@@ -508,6 +517,8 @@ func (s *Service) AddDomain(p Principal, domain string) error {
 			}
 			stored, _ := pem.Decode([]byte(d.CA.CertPEM))
 			if current == nil || stored == nil || stored.Type != current.Type || !bytes.Equal(stored.Bytes, current.Bytes) {
+				// A directory sync error after rename can leave the newer CA on disk.
+				// Restart serve to load it.
 				return conflict("stored CA changed; restart serve")
 			}
 			d.CA.CertPEM = string(certPEM)
@@ -521,6 +532,12 @@ func (s *Service) AddDomain(p Principal, domain string) error {
 		afterSaveErr = err
 		return nil
 	})
+	if errors.Is(err, ca.ErrNoNameConstraints) {
+		return s.refused(ev, &deniedError{
+			reason: "unconstrained",
+			err:    conflict("%w", err),
+		})
+	}
 	if err != nil {
 		return err
 	}

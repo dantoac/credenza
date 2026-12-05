@@ -40,6 +40,9 @@ const (
 
 var nameConstraintsOID = asn1.ObjectIdentifier{2, 5, 29, 30}
 
+// ErrNoNameConstraints means the CA has no name constraints to extend.
+var ErrNoNameConstraints = errors.New("CA has no name constraints; nothing to add")
+
 // New creates an ECDSA P-256 CA: CN name (see ValidName), NotBefore now-1h, NotAfter now+10y,
 // IsCA, BasicConstraintsValid, MaxPathLenZero, KeyUsageCertSign|KeyUsageCRLSign,
 // ExtKeyUsage ServerAuth (verifiers that check EKU along the chain refuse
@@ -189,20 +192,20 @@ func (c *CA) Domains() []string {
 }
 
 // Reissue extends a constrained CA's permitted DNS domains using its
-// existing subject, key and expiry.
+// existing subject, key and validity period.
 func Reissue(certPEM, keyPEM []byte, add []string, now time.Time) ([]byte, error) {
 	c, err := Load(certPEM, keyPEM, func() time.Time { return now })
 	if err != nil {
 		return nil, err
 	}
-	reissued, err := c.reissue(add, now)
+	reissued, err := c.reissue(add)
 	if err != nil {
 		return nil, err
 	}
 	return reissued.CertPEM(), nil
 }
 
-func (c *CA) reissue(add []string, now time.Time) (*CA, error) {
+func (c *CA) reissue(add []string) (*CA, error) {
 	tmpl := *c.cert
 	// Preserve the original extensions except the name constraints, which
 	// CreateCertificate rebuilds from the template's constraint fields.
@@ -215,7 +218,7 @@ func (c *CA) reissue(add []string, now time.Time) (*CA, error) {
 		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, ext)
 	}
 	if !hasConstraints {
-		return nil, errors.New("CA has no name constraints; nothing to add")
+		return nil, ErrNoNameConstraints
 	}
 	tmpl.PermittedDNSDomains = nil
 	seen := make(map[string]bool, len(c.cert.PermittedDNSDomains)+len(add))
@@ -238,7 +241,6 @@ func (c *CA) reissue(add []string, now time.Time) (*CA, error) {
 		}
 		tmpl.SerialNumber = serial
 	}
-	tmpl.NotBefore = now.UTC().Add(-backdate)
 	tmpl.SignatureAlgorithm = x509.UnknownSignatureAlgorithm
 	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &c.key.PublicKey, c.key)
 	if err != nil {
@@ -288,7 +290,7 @@ func (l *Live) AddDomain(domain string, save func(certPEM []byte) error) error {
 	defer l.mu.Unlock()
 
 	current := l.Get()
-	reissued, err := current.reissue([]string{domain}, current.now())
+	reissued, err := current.reissue([]string{domain})
 	if err != nil {
 		return err
 	}
