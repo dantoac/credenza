@@ -1335,33 +1335,42 @@ func TestBasicGitStillWorks(t *testing.T) {
 }
 
 func TestDenyPathExactVsSubtree(t *testing.T) {
+	// One table, two semantics: an allow rule path is exact unless it ends
+	// in "/" and is case-sensitive; a deny path covers itself, its
+	// trailing-slash form and its subtree, case-insensitively.
 	cases := []struct {
-		deny   string
-		path   string
-		denied bool
+		entry, path     string
+		allowed, denied bool
 	}{
-		{"/admin", "/admin", true},
-		{"/admin", "/admin/x", false},
-		{"/admin", "/admin/", false},
-		{"/admin", "/administrator", false},
-		{"/admin", "/Admin", false},
-		{"/admin/", "/admin/x", true},
-		{"/admin/", "/admin/x/y", true},
-		{"/admin/", "/admin/", true},
-		{"/admin/", "/admin", false},
-		{"/admin/", "/ADMIN/x", false},
+		{"/admin", "/admin", true, true},
+		{"/admin", "/admin/", false, true},
+		{"/admin", "/admin/x", false, true},
+		{"/admin", "/Admin", false, true},
+		{"/admin", "/Admin/X", false, true},
+		{"/admin", "/ADMIN/x", false, true},
+		{"/admin", "/administrator", false, false},
+		{"/admin/", "/admin", false, true},
+		{"/admin/", "/admin/", true, true},
+		{"/admin/", "/admin/x", true, true},
+		{"/admin/", "/admin/x/y", true, true},
+		{"/admin/", "/Admin/X", false, true},
+		{"/admin/", "/ADMIN/x", false, true},
+		{"/admin/", "/adminx", false, false},
+		{"/", "/anything", true, true},
 	}
 	h := newHarness(t)
 	for _, c := range cases {
-		t.Run(c.deny+" "+c.path, func(t *testing.T) {
-			// The same table holds for an allow rule path.
-			rule := policy.Rule{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{c.deny}}
-			if got := rule.Allows("api.example.com", "GET", c.path); got != c.denied {
-				t.Errorf("Rule.Allows = %v, want %v", got, c.denied)
+		t.Run(c.entry+" "+c.path, func(t *testing.T) {
+			rule := policy.Rule{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{c.entry}}
+			if got := rule.Allows("api.example.com", "GET", c.path); got != c.allowed {
+				t.Errorf("Rule.Allows = %v, want %v", got, c.allowed)
 			}
-			b := policy.Binding{Header: "Authorization", DenyPaths: []string{c.deny}}
+			b := policy.Binding{Header: "Authorization", DenyPaths: []string{c.entry}}
 			if got := b.Denies(c.path); got != c.denied {
 				t.Errorf("Binding.Denies = %v, want %v", got, c.denied)
+			}
+			if got := policy.DeniesPath(b.DenyPaths, c.path); got != c.denied {
+				t.Errorf("DeniesPath = %v, want %v", got, c.denied)
 			}
 			tok := h.mintBound(b, "/")
 			resp, body := h.do(newRequest(t, "GET", "https://api.example.com"+c.path, "Bearer "+tok))
@@ -1376,5 +1385,55 @@ func TestDenyPathExactVsSubtree(t *testing.T) {
 				t.Errorf("body %q", body)
 			}
 		})
+	}
+}
+
+// TestAuditPathRedacted: no audit event stores a path holding the token
+// text, whatever the deny and wherever it happens.
+func TestAuditPathRedacted(t *testing.T) {
+	cases := []struct {
+		name   string
+		send   func(h *harness, tok string) // sends one request with tok in its path
+		reason string
+	}{
+		{"upgrade before the credential", func(h *harness, tok string) {
+			h.rawRequest("api.example.com", "GET /v1/"+tok+" HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer "+tok+"\r\nUpgrade: h2c\r\n\r\n")
+		}, "upgrade"},
+		{"path only, no credential header", func(h *harness, tok string) {
+			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/"+tok, ""))
+		}, "no-token"},
+		{"unparsable authorization", func(h *harness, tok string) {
+			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/"+tok, "Digest "+tok))
+		}, "token"},
+		{"token elsewhere", func(h *harness, tok string) {
+			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/x"+tok+"y", "Bearer "+tok))
+		}, "token-elsewhere"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: "Authorization"})
+			c.send(h, tok)
+			if n := h.hitCount(); n != 0 {
+				t.Errorf("upstream hit %d times", n)
+			}
+			e := h.waitAudit(1)[0]
+			if e.Reason != c.reason || e.Path != "<redacted>" {
+				t.Errorf("audit reason %q path %q, want %s <redacted>", e.Reason, e.Path, c.reason)
+			}
+			b, err := os.ReadFile(h.auditPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(b), tok) {
+				t.Errorf("audit log holds the token: %s", b)
+			}
+		})
+	}
+	h := newHarness(t)
+	tok := h.mintBound(policy.Binding{Header: "Authorization"})
+	h.do(newRequest(t, "GET", "https://api.example.com/v1/items", "Bearer "+tok))
+	if e := h.lastAudit(); e.Decision != "allow" || e.Path != "/v1/items" {
+		t.Errorf("allow audit %+v, want path /v1/items", e)
 	}
 }

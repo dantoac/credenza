@@ -24,11 +24,13 @@ func checkPolicyPath(p string) error {
 	return nil
 }
 
-// matchPath reports whether cleanPath (the result of CleanRequestPath)
-// matches one of the policy paths: equal to it, or inside it when it ends
-// in "/". The comparison is case-sensitive. Allow rules and deny paths
-// both match with it.
-func matchPath(paths []string, cleanPath string) bool {
+// Allow and deny paths match differently, each failing closed: a request
+// path must match an allow path narrowly, and a deny path broadly.
+
+// allowsPath reports whether cleanPath (the result of CleanRequestPath)
+// matches one of the allow rule paths: equal to it, or inside it when it
+// ends in "/". The comparison is case-sensitive.
+func allowsPath(paths []string, cleanPath string) bool {
 	for _, p := range paths {
 		if cleanPath == p || (strings.HasSuffix(p, "/") && strings.HasPrefix(cleanPath, p)) {
 			return true
@@ -38,9 +40,20 @@ func matchPath(paths []string, cleanPath string) bool {
 }
 
 // DeniesPath reports whether cleanPath (the result of CleanRequestPath)
-// is one of denyPaths or lies inside one ending in "/": see matchPath.
+// falls under one of denyPaths. A deny path covers itself, its
+// trailing-slash form and its whole subtree, compared case-insensitively,
+// so an upstream that folds case or ignores a trailing slash cannot be
+// reached around it: "/admin" and "/admin/" both deny "/admin",
+// "/admin/", "/admin/x" and "/Admin/X", but not "/administrator".
 func DeniesPath(denyPaths []string, cleanPath string) bool {
-	return matchPath(denyPaths, cleanPath)
+	p := strings.ToLower(cleanPath)
+	for _, d := range denyPaths {
+		d = strings.TrimSuffix(strings.ToLower(d), "/")
+		if p == d || strings.HasPrefix(p, d+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // CleanRequestPath returns u.Path and true when it is safe to match

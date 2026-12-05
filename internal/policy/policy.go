@@ -108,10 +108,10 @@ func (p *Policy) Grants(project string) ([]Grant, bool) {
 }
 
 // Allows reports whether a request to host with method and cleanPath (the
-// result of CleanRequestPath) matches r. Paths match as deny paths do: see
-// matchPath.
+// result of CleanRequestPath) matches r: a rule path ending in "/" is a
+// prefix, any other must equal cleanPath, case-sensitive (see allowsPath).
 func (r Rule) Allows(host, method, cleanPath string) bool {
-	return host == r.Host && slices.Contains(r.Methods, method) && matchPath(r.Paths, cleanPath)
+	return host == r.Host && slices.Contains(r.Methods, method) && allowsPath(r.Paths, cleanPath)
 }
 
 func (p *Policy) validate() error {

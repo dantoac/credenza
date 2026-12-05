@@ -407,7 +407,7 @@ type tunnel struct {
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Client: t.client, Addr: t.addr.String()}
+	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: h.auditPath(r), Client: t.client, Addr: t.addr.String()}
 	rec, ok := h.checkClient(t.client, t.secret, t.addr)
 	if !ok {
 		// The client's record no longer admits this tunnel: end it.
@@ -451,7 +451,6 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tokenInPath(r.URL, found.Cred.Token) {
-		ev.Path = "" // the audit log must not hold the token
 		t.deny(w, ev, reasonElsewhere)
 		return
 	}
@@ -530,6 +529,32 @@ func (t *tunnel) denyStatus(w http.ResponseWriter, ev audit.Event, reason string
 		w.Header().Set("Connection", "close")
 	}
 	http.Error(w, "credenza: denied ("+reason+")", status)
+}
+
+// redactedPath replaces, in audit events, a path that may hold a token.
+const redactedPath = "<redacted>"
+
+// auditPath returns the path of r to audit: redactedPath when it holds
+// the text of a token presented in a credential header, live or not, or
+// when one of its segments is a live token. Every audit event of a tunnel
+// request uses it, so the audit log never holds a token sent in the path,
+// whatever check denies the request.
+func (h *Handler) auditPath(r *http.Request) string {
+	p := r.URL.Path
+	for _, tok := range presentedTokens(r.Header) {
+		if strings.Contains(p, tok) {
+			return redactedPath
+		}
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" {
+			continue
+		}
+		if _, ok := h.cfg.Tokens.Lookup(seg); ok {
+			return redactedPath
+		}
+	}
+	return p
 }
 
 // tokenInPath reports whether tok appears in the path of u, decoded or as
