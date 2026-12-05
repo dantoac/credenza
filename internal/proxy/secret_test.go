@@ -4,9 +4,13 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"strings"
 	"sync"
 	"testing"
@@ -106,9 +110,17 @@ func TestRenewableInjectsCurrentValue(t *testing.T) {
 		if i == 1 {
 			src.set("EXAMPLE-ACCESS-2", nil)
 		}
-		resp, body := h.do(newRequest(t, "POST", renewableURL, "Bearer "+tok))
+		req := newRequest(t, "POST", renewableURL, "Bearer "+tok)
+		reused := false
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		}))
+		resp, body := h.do(req)
 		if resp.StatusCode != http.StatusOK || body != "ok" {
 			t.Fatalf("request %d: status %d, body %q", i, resp.StatusCode, body)
+		}
+		if i == 1 && !reused {
+			t.Fatal("the second request opened another tunnel")
 		}
 		got, hits := h.upstream()
 		if hits != i+1 || got.Authorization != want {
@@ -211,20 +223,29 @@ func TestRenewableConcurrentRequests(t *testing.T) {
 		Type: store.TypeRefresh, RefreshToken: "EXAMPLE-REFRESH-1", Profile: "chatgpt-codex",
 		Binding: policy.Binding{Hosts: []string{renewableHost}, Header: "Authorization"},
 	}}}
+	const n = 10
 	var mu sync.Mutex
-	exchanges := 0
-	started := make(chan struct{}, 1)
+	exchanges, arrivals := 0, 0
+	arrived := make(chan struct{})
 	release := make(chan struct{})
 	m := refresh.New(refresh.Config{
 		Secrets: func() map[string]refresh.Entry { return refresh.Entries(d) },
-		Secret:  func(name string) (refresh.Entry, bool) { return refresh.EntryOf(d, name) },
-		Rotate:  func(string, string, string) error { return nil },
-		Audit:   func(audit.Event) {},
+		// Called once per Token, under the Manager's lock: it counts the
+		// requests that reached the Manager.
+		Secret: func(name string) (refresh.Entry, bool) {
+			mu.Lock()
+			if arrivals++; arrivals == n {
+				close(arrived)
+			}
+			mu.Unlock()
+			return refresh.EntryOf(d, name)
+		},
+		Rotate: func(string, string, string) error { return nil },
+		Audit:  func(audit.Event) {},
 		Exchange: func(ctx context.Context, _ policy.Profile, _ string, now time.Time) (refresh.Result, error) {
 			mu.Lock()
 			exchanges++
 			mu.Unlock()
-			started <- struct{}{}
 			select {
 			case <-release:
 			case <-ctx.Done():
@@ -234,7 +255,8 @@ func TestRenewableConcurrentRequests(t *testing.T) {
 		},
 	})
 	src := &refresh.Source{View: func() *store.Data { return d }, Manager: m}
-	h := newHarness(t, withSource(src))
+	// Ten clients from one address authenticate at once.
+	h := newHarness(t, withSource(src), func(c *Config) { c.MaxUnauthPerIP = 2 * n })
 	tok := h.mintRenewable()
 
 	var amu sync.Mutex
@@ -246,7 +268,6 @@ func TestRenewableConcurrentRequests(t *testing.T) {
 		io.WriteString(w, "ok")
 	})
 
-	const n = 10
 	var wg sync.WaitGroup
 	errs := make(chan string, n)
 	for range n {
@@ -264,14 +285,13 @@ func TestRenewableConcurrentRequests(t *testing.T) {
 			}
 		})
 	}
+	// Every request is in the Manager before the renewal ends: all but the
+	// first wait on it.
 	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Exchange never called")
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the requests never all reached the Manager")
 	}
-	// Give the other requests time to reach the Manager and wait on the
-	// renewal in flight; any that arrive later find the token cached.
-	time.Sleep(200 * time.Millisecond)
 	close(release)
 	wg.Wait()
 	close(errs)
@@ -333,5 +353,202 @@ func TestAccessTokenEchoScrubbed(t *testing.T) {
 	}
 	if resp.Header.Get("X-Other") != "kept" {
 		t.Errorf("X-Other dropped")
+	}
+	for _, name := range []string{"X-Echo", "X-Token"} {
+		if strings.Contains(h.errLog.String(), name) {
+			t.Errorf("ErrorLog names the remote header %s", name)
+		}
+	}
+}
+
+// blockingSource is a renewable SecretSource whose Value waits for release
+// or for its context to end.
+type blockingSource struct {
+	fakeSource
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func newBlockingSource() *blockingSource {
+	return &blockingSource{
+		fakeSource: fakeSource{value: "EXAMPLE-ACCESS-1", scheme: "Bearer", renewable: true},
+		arrived:    make(chan struct{}, 1),
+		release:    make(chan struct{}),
+	}
+}
+
+func (b *blockingSource) Value(ctx context.Context, name string) (string, string, bool, error) {
+	b.arrived <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return "", "", true, ctx.Err()
+	}
+	return b.fakeSource.Value(ctx, name)
+}
+
+// renewalRace sends a request whose renewal blocks, runs during while it
+// waits, and checks the request was denied with reason token, audited, and
+// never forwarded.
+func renewalRace(t *testing.T, during func(h *harness, src *blockingSource)) {
+	src := newBlockingSource()
+	h := newHarness(t, withSource(src))
+	tok := h.mintRenewable()
+	type result struct {
+		resp *http.Response
+		body string
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := h.client.Do(newRequest(t, "POST", renewableURL, "Bearer "+tok))
+		if err != nil {
+			done <- result{}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		done <- result{resp, string(b)}
+	}()
+	select {
+	case <-src.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never asked for the value")
+	}
+	during(h, src)
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request did not end")
+	}
+	if r.resp == nil {
+		t.Fatal("request failed")
+	}
+	h.wantDenied(r.resp, r.body, reasonToken)
+	for _, e := range h.auditEvents() {
+		if e.Decision == "allow" {
+			t.Fatalf("allow audited: %+v", e)
+		}
+	}
+}
+
+func TestRevokeDuringRenewal(t *testing.T) {
+	renewalRace(t, func(h *harness, _ *blockingSource) {
+		// The wait ends on revoke without the value being released.
+		if n := h.tokens.RevokeSecret(renewableName); n != 1 {
+			t.Fatalf("RevokeSecret = %d, want 1", n)
+		}
+	})
+}
+
+func TestExpiryDuringRenewal(t *testing.T) {
+	renewalRace(t, func(h *harness, src *blockingSource) {
+		h.clock.Advance(2 * time.Hour)
+		close(src.release)
+	})
+}
+
+func TestInterimHeadersScrubbed(t *testing.T) {
+	h := newHarness(t, withSource(renewableSource()))
+	tok := h.mintRenewable()
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Hint", r.Header.Get("Authorization"))
+		w.Header().Set("X-Hint-Token", "EXAMPLE-ACCESS-1")
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("X-Hint")
+		w.Header().Del("X-Hint-Token")
+		w.Header().Del("Link")
+		w.Header().Set("X-Echo", r.Header.Get("Authorization"))
+		io.WriteString(w, "ok")
+	})
+	var mu sync.Mutex
+	var interim []http.Header
+	req := newRequest(t, "POST", renewableURL, "Bearer "+tok)
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		Got1xxResponse: func(code int, hdr textproto.MIMEHeader) error {
+			mu.Lock()
+			defer mu.Unlock()
+			interim = append(interim, http.Header(hdr).Clone())
+			return nil
+		},
+	}))
+	resp, body := h.do(req)
+	if resp.StatusCode != http.StatusOK || body != "ok" {
+		t.Fatalf("status %d, body %q", resp.StatusCode, body)
+	}
+	if v := resp.Header.Get("X-Echo"); v != "" {
+		t.Errorf("final X-Echo reached the agent: %q", v)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(interim) != 1 {
+		t.Fatalf("interim responses %d, want the 103", len(interim))
+	}
+	for name, vals := range interim[0] {
+		for _, v := range vals {
+			if strings.Contains(v, "EXAMPLE-ACCESS-1") {
+				t.Errorf("interim header %s carries the access token", name)
+			}
+		}
+	}
+	if interim[0].Get("Link") == "" {
+		t.Errorf("unrelated interim header dropped: %v", interim[0])
+	}
+}
+
+func TestUpstreamErrorLogFixed(t *testing.T) {
+	h := newHarness(t, withSource(renewableSource()))
+	tok := h.mintRenewable()
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// A malformed header line: the parser's error quotes it.
+		io.WriteString(brw, "HTTP/1.1 200 OK\r\nBroken line "+r.Header.Get("Authorization")+"\r\n\r\n")
+		brw.Flush()
+	})
+	resp, body := h.do(newRequest(t, "POST", renewableURL, "Bearer "+tok))
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %d, body %q, want 502", resp.StatusCode, body)
+	}
+	log := h.errLog.String()
+	if strings.Contains(log, "EXAMPLE-ACCESS-1") || strings.Contains(log, "Broken") {
+		t.Fatalf("ErrorLog carries remote text: %q", log)
+	}
+	if !strings.Contains(log, "credenza: proxy: upstream error (lease ") {
+		t.Fatalf("ErrorLog %q has no upstream error line", log)
+	}
+}
+
+func TestWebSocketReasonPhraseNormalized(t *testing.T) {
+	h := newHarness(t, withSource(renewableSource()))
+	tok := h.mintRenewable()
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("Sec-WebSocket-Key")
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.WriteString(brw, "HTTP/1.1 101 Switching "+r.Header.Get("Authorization")+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+			"Sec-WebSocket-Accept: "+wsAccept(key)+"\r\n\r\n")
+		brw.Flush()
+	})
+	tc, err := h.tunnelAs("laptop", renewableHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	io.WriteString(tc, "GET /backend-api/codex/responses HTTP/1.1\r\nHost: "+renewableHost+"\r\nAuthorization: Bearer "+tok+"\r\n"+
+		"Sec-WebSocket-Key: "+base64.StdEncoding.EncodeToString([]byte("EXAMPLE-NONCE-16"))+"\r\nSec-WebSocket-Version: 13\r\n"+wsUpgrade+"\r\n")
+	line, err := bufio.NewReader(tc).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line != "HTTP/1.1 101 Switching Protocols\r\n" {
+		t.Fatalf("status line %q, want the standard 101 text", line)
 	}
 }

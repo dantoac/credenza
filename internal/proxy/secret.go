@@ -10,6 +10,7 @@ import (
 
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/refresh"
+	"github.com/dantoac/credenza/internal/token"
 )
 
 // SecretSource gives the proxy the value to inject for a secret. The
@@ -32,12 +33,30 @@ const (
 	reasonRefresh    = "refresh"     // the renewable secret could not be renewed now
 )
 
-// secretValue asks the source for the value of the secret name. On
-// failure it denies the request (403 secret when there is no value, 503
-// with a fixed line when a renewable secret cannot give one) and returns
-// false; nothing is forwarded.
-func (t *tunnel) secretValue(ctx context.Context, w http.ResponseWriter, ev audit.Event, name string) (value, scheme string, renewable, ok bool) {
-	value, scheme, renewable, err := t.h.cfg.Secret.Value(ctx, name)
+// secretValue asks the source for the value of the secret of scope, the
+// scope of tok. A renewal may make it wait: the wait ends when the request
+// ends or the token leaves the registry, and the token, the client record
+// and the presenter rule are checked again once it is over, so a lease
+// revoked or expired meanwhile is denied (token, client or presenter)
+// before anything is audited as allowed. On failure it denies the request
+// (403 secret when there is no value, 503 with a fixed line when a
+// renewable secret cannot give one) and returns false; nothing is
+// forwarded.
+func (t *tunnel) secretValue(ctx context.Context, w http.ResponseWriter, ev audit.Event, tok string, scope token.Scope) (value, scheme string, renewable, ok bool) {
+	vctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-scope.Done:
+			cancel()
+		case <-vctx.Done():
+		}
+	}()
+	name := scope.Secret
+	value, scheme, renewable, err := t.h.cfg.Secret.Value(vctx, name)
+	cancel()
+	if !t.stillAllowed(w, ev, tok, scope) {
+		return "", "", false, false
+	}
 	switch {
 	case errors.Is(err, refresh.ErrNoSecret), err == nil && value == "":
 		t.deny(w, ev, reasonSecret)
@@ -49,6 +68,35 @@ func (t *tunnel) secretValue(ctx context.Context, w http.ResponseWriter, ev audi
 		return value, scheme, renewable, true
 	}
 	return "", "", false, false
+}
+
+// stillAllowed checks again what a wait may have changed: tok is still in
+// the registry with the same grant (its Done not closed), the client's
+// record still admits the tunnel and the client may still present it.
+func (t *tunnel) stillAllowed(w http.ResponseWriter, ev audit.Event, tok string, scope token.Scope) bool {
+	again, ok := t.h.cfg.Tokens.Lookup(tok)
+	if ok {
+		select {
+		case <-scope.Done:
+			ok = false
+		default:
+		}
+	}
+	if !ok {
+		t.deny(w, ev, reasonToken)
+		return false
+	}
+	rec, ok := t.h.checkClient(t.client, t.secret, t.addr)
+	if !ok {
+		w.Header().Set("Connection", "close")
+		t.deny(w, ev, reasonClient)
+		return false
+	}
+	if !t.presents(rec, again) {
+		t.deny(w, ev, reasonPresenter)
+		return false
+	}
+	return true
 }
 
 // unavailable audits a deny with reason and answers 503 with body, which

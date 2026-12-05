@@ -235,8 +235,8 @@ func TestWebSocket101HeadersScrubbed(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(h.errLog.String(), "dropped response header X-Echo") {
-		t.Error("the dropped header was not logged")
+	if !strings.Contains(h.errLog.String(), dropLine) || strings.Contains(h.errLog.String(), "X-Echo") {
+		t.Errorf("ErrorLog %q, want a drop line without the header name", h.errLog.String())
 	}
 }
 

@@ -985,9 +985,12 @@ func TestProxyScrubsEchoedCredential(t *testing.T) {
 			if resp.Header.Get("X-Other") != "fine" || resp.Trailer.Get("X-Other-Trailer") != "fine" {
 				t.Errorf("unrelated header or trailer dropped: %v %v", resp.Header, resp.Trailer)
 			}
+			if n := strings.Count(h.errLog.String(), dropLine); n != 3 {
+				t.Errorf("ErrorLog %q has %d drop lines, want 3", h.errLog.String(), n)
+			}
 			for _, name := range []string{"X-Echo", "X-Echo-Cred", "X-Echo-Trailer"} {
-				if !strings.Contains(h.errLog.String(), "dropped response header "+name+" ") {
-					t.Errorf("ErrorLog %q has no drop line for %s", h.errLog.String(), name)
+				if strings.Contains(h.errLog.String(), name) {
+					t.Errorf("ErrorLog %q names the remote header %s", h.errLog.String(), name)
 				}
 			}
 			if strings.Contains(h.errLog.String(), ghSecret) {

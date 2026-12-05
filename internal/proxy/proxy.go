@@ -106,6 +106,10 @@ func NewServer(addr string, h http.Handler, errLog *log.Logger) *http.Server {
 	}
 }
 
+// dropLine is the ErrorLog text of a response header dropped because it
+// carried a credential; the header's name is remote text and is not logged.
+const dropLine = "credenza: proxy: dropped a response header carrying a credential"
+
 // Deny reasons written to the audit log and to deny bodies.
 const (
 	reasonClient       = "client" // a failed Proxy-Authorization: counted, not audited; audited in a tunnel whose client record changed
@@ -198,7 +202,7 @@ func New(cfg Config) *Handler {
 		Rewrite:        rewrite,
 		FlushInterval:  -1,
 		Transport:      cfg.Upstream,
-		ErrorLog:       cfg.ErrorLog,
+		ErrorLog:       log.New(withheld{cfg.ErrorLog}, "", 0),
 		ErrorHandler:   h.upstreamError,
 		ModifyResponse: h.scrubResponse,
 	}
@@ -525,7 +529,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonScope)
 		return
 	}
-	secret, scheme, renewable, ok := t.secretValue(r.Context(), w, ev, scope.Secret)
+	secret, scheme, renewable, ok := t.secretValue(r.Context(), w, ev, found.Cred.Token, scope)
 	if !ok {
 		return
 	}
@@ -556,6 +560,11 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ends, which ends its copy and closes the tunnel.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	select {
+	case <-scope.Done:
+		cancel() // revoked after the last check: ReverseProxy sends nothing
+	default:
+	}
 	go func() {
 		select {
 		case <-scope.Done:
@@ -563,7 +572,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 		}
 	}()
-	h.rp.ServeHTTP(w, r.WithContext(context.WithValue(ctx, forwardKey{}, fw)))
+	h.rp.ServeHTTP(&interimScrubber{ResponseWriter: w, h: h, fw: fw}, r.WithContext(context.WithValue(ctx, forwardKey{}, fw)))
 	if t.hijacked.Load() {
 		// ReverseProxy hijacked the conn for a 101 and has closed it.
 		t.ln.Close()
@@ -720,10 +729,14 @@ func rewrite(pr *httputil.ProxyRequest) {
 }
 
 // scrubResponse drops every response header and trailer whose value
-// carries the real secret or the rewritten credential. Bodies are
-// streamed, not scanned. A 401 to a request with a renewable secret marks
-// the value it used stale; the response reaches the agent as it is and
-// the request is not repeated.
+// carries the real secret or the rewritten credential; interimScrubber
+// does the same for 1xx responses. Bodies are streamed, not scanned: the
+// upstream is the credential's own issuer, and a credential it echoes in
+// a body reaches the agent (accepted residual risk). A 401 to a request
+// with a renewable secret marks the value it used stale; the response
+// reaches the agent as it is and the request is not repeated. The reason
+// phrase of a 101, which ReverseProxy writes back as received, is
+// replaced by the standard text.
 func (h *Handler) scrubResponse(resp *http.Response) error {
 	fw := forwardOf(resp.Request.Context())
 	if fw == nil {
@@ -734,6 +747,7 @@ func (h *Handler) scrubResponse(resp *http.Response) error {
 	}
 	h.scrubHeader(resp.Header, fw)
 	if resp.StatusCode == http.StatusSwitchingProtocols {
+		resp.Status = "101 " + http.StatusText(http.StatusSwitchingProtocols)
 		// The body is the upgraded connection: ReverseProxy needs it
 		// writable, and a 101 has no trailers.
 		return nil
@@ -751,11 +765,40 @@ func (h *Handler) scrubHeader(hdr http.Header, fw *forward) {
 			// this also catches an echo of the whole value.
 			if strings.Contains(v, fw.secret) || strings.Contains(v, fw.cred) {
 				delete(hdr, name)
-				h.cfg.ErrorLog.Printf("credenza: proxy: dropped response header %s carrying a credential (lease %s)", name, fw.lease)
+				h.cfg.ErrorLog.Printf("%s (lease %s)", dropLine, fw.lease)
 				break
 			}
 		}
 	}
+}
+
+// interimScrubber scrubs the headers of each 1xx response but the 101
+// (a final response, scrubbed by scrubResponse) before ReverseProxy
+// writes it: ReverseProxy forwards interim responses from its round trip,
+// before ModifyResponse runs. Unwrap keeps Flush and Hijack reachable
+// through http.ResponseController.
+type interimScrubber struct {
+	http.ResponseWriter
+	h  *Handler
+	fw *forward
+}
+
+func (s *interimScrubber) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		s.h.scrubHeader(s.Header(), s.fw)
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *interimScrubber) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// withheld is the writer of ReverseProxy's own logger: its lines may
+// quote remote text, so each becomes one fixed line.
+type withheld struct{ l *log.Logger }
+
+func (w withheld) Write(p []byte) (int, error) {
+	w.l.Print("credenza: proxy: reverse proxy error (details withheld)")
+	return len(p), nil
 }
 
 // trailerScrubber runs close after the body it wraps is closed.
@@ -775,8 +818,26 @@ func (h *Handler) upstreamError(w http.ResponseWriter, r *http.Request, err erro
 	if fw := forwardOf(r.Context()); fw != nil {
 		lease = fw.lease
 	}
-	h.cfg.ErrorLog.Printf("credenza: proxy: upstream error (lease %s): %v", lease, err)
+	h.cfg.ErrorLog.Printf("credenza: proxy: upstream error (lease %s): %s", lease, upstreamCategory(err))
 	http.Error(w, "credenza: upstream error", http.StatusBadGateway)
+}
+
+// upstreamCategory returns a fixed category for an upstream failure. The
+// error text is never logged: the HTTP parser quotes remote bytes in it,
+// which may hold the injected credential.
+func upstreamCategory(err error) string {
+	var ne net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	case errors.As(err, new(*tls.CertificateVerificationError)), errors.As(err, new(tls.AlertError)), errors.As(err, new(tls.RecordHeaderError)):
+		return "tls"
+	case errors.As(err, new(*net.OpError)):
+		return "connect"
+	}
+	return "transport"
 }
 
 // audit writes a deny event, or counts it when the client is over its
