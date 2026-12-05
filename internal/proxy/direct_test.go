@@ -8,14 +8,19 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/token"
 )
 
 // Passing fixtures must be outside the documentation ranges because the
@@ -335,52 +340,96 @@ func TestDirectCloseClientAndQuota(t *testing.T) {
 }
 
 func TestDirectIdleTimeout(t *testing.T) {
-	const timeout = 400 * time.Millisecond
-	upstream, peer := net.Pipe()
-	defer upstream.Close()
-	defer peer.Close()
-	h := newHarness(t, func(cfg *Config) {
-		cfg.Resolver = resolveTestPublicAddr
-		cfg.DialDirect = func(context.Context, netip.AddrPort) (net.Conn, error) { return upstream, nil }
-	})
-	if got := h.handler.directIdleTimeout; got != 10*time.Minute {
-		t.Errorf("default idle timeout = %s, want 10 minutes", got)
+	auditLog, err := audit.Open(filepath.Join(t.TempDir(), "audit.log"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	h.handler.directIdleTimeout = timeout
-	h.setClient("laptop", func(c *client.Client) {
-		c.Direct = true
-		c.MaxConns = 1
-	})
-	conn, br, resp := h.rawConnect("example.com:443", "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("CONNECT = %d, want 200", resp.StatusCode)
-	}
-	deadline := time.Now().Add(4 * time.Second)
-	conn.SetDeadline(deadline)
-	peer.SetDeadline(deadline)
-	// Keep each direction active on its own for longer than the timeout.
-	for _, direction := range []struct {
-		src io.Writer
-		dst io.Reader
-	}{{conn, peer}, {peer, br}} {
-		for range 6 {
-			time.Sleep(timeout / 5)
-			if _, err := io.WriteString(direction.src, "a"); err != nil {
-				t.Fatalf("write while active: %v", err)
-			}
-			if n, err := io.ReadFull(direction.dst, make([]byte, 1)); n != 1 || err != nil {
-				t.Fatalf("read while active = %d, %v", n, err)
+	defer auditLog.Close()
+
+	synctest.Test(t, func(t *testing.T) {
+		const proxySecret = "EXAMPLE-NOT-A-SECRET"
+		conn, downstream := net.Pipe()
+		upstream, peer := net.Pipe()
+		defer conn.Close()
+		defer downstream.Close()
+		defer upstream.Close()
+		defer peer.Close()
+
+		h := New(Config{
+			Tokens: token.NewRegistry(time.Now),
+			Client: func(name string) (client.Client, bool) {
+				return client.Client{ProxySecret: proxySecret, Perms: []client.Perm{client.Proxy}, Direct: true, MaxConns: 1}, name == "laptop"
+			},
+			Audit:      auditLog,
+			ErrorLog:   log.New(io.Discard, "", 0),
+			Resolver:   resolveTestPublicAddr,
+			DialDirect: func(context.Context, netip.AddrPort) (net.Conn, error) { return upstream, nil },
+		})
+		const timeout = 10 * time.Minute
+		if got := h.directIdleTimeout; got != timeout {
+			t.Fatalf("default idle timeout = %s, want %s", got, timeout)
+		}
+		// In-memory connections let the real CONNECT handler and relay run
+		// on the simulated clock.
+		listener := &fakeListener{conns: make(chan net.Conn, 1)}
+		listener.conns <- &fakeConn{
+			Conn:   downstream,
+			remote: net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.10:1001")),
+		}
+		defer close(listener.conns)
+		server := NewServer("", h, h.cfg.ErrorLog)
+		go server.Serve(h.Listener(listener))
+
+		if _, err := fmt.Fprintf(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: %s\r\n\r\n",
+			basic("laptop", proxySecret)); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT = %d, want 200", resp.StatusCode)
+		}
+		synctest.Wait()
+
+		// Keep each direction active on its own for longer than the timeout.
+		for _, direction := range []struct {
+			name string
+			src  io.Writer
+			dst  io.Reader
+		}{{"to upstream", conn, peer}, {"to client", peer, br}} {
+			for range 2 {
+				synctest.Sleep(3 * timeout / 4)
+				if _, err := io.WriteString(direction.src, "a"); err != nil {
+					t.Fatalf("write %s while active: %v", direction.name, err)
+				}
+				var data [1]byte
+				if _, err := io.ReadFull(direction.dst, data[:]); err != nil || data[0] != 'a' {
+					t.Fatalf("read %s while active = %q, %v", direction.name, data, err)
+				}
+				// Wait for the relay to record the completed I/O before
+				// advancing simulated time.
+				synctest.Wait()
 			}
 		}
-	}
-	conn.SetReadDeadline(time.Now().Add(2 * timeout))
-	if _, err := br.ReadByte(); err != io.EOF {
-		t.Fatalf("client read after idle timeout = %v, want EOF", err)
-	}
-	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
-		t.Errorf("upstream read after idle timeout = %v, want EOF", err)
-	}
-	wantDirectQuotaReleased(h)
+
+		synctest.Sleep(timeout - time.Nanosecond)
+		if got := directQuotaInUse(h); got != 1 {
+			t.Fatalf("quota slots just before idle expiry = %d, want one", got)
+		}
+		synctest.Sleep(time.Nanosecond)
+		if got := directQuotaInUse(h); got != 0 {
+			t.Fatalf("quota slots at idle expiry = %d, want zero", got)
+		}
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Errorf("client read after idle expiry = %v, want EOF", err)
+		}
+		if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+			t.Errorf("upstream read after idle expiry = %v, want EOF", err)
+		}
+	})
 }
 
 func TestDirectTCPHalfCloseReleasesQuota(t *testing.T) {
@@ -445,13 +494,9 @@ func directTCPPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 
 func wantDirectQuotaReleased(h *harness) {
 	h.t.Helper()
-	table := h.handler.conns
 	deadline := time.Now().Add(time.Second)
 	for {
-		table.mu.Lock()
-		inUse := len(table.byClient["laptop"])
-		table.mu.Unlock()
-		if inUse == 0 {
+		if directQuotaInUse(h.handler) == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -459,6 +504,13 @@ func wantDirectQuotaReleased(h *harness) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func directQuotaInUse(h *Handler) int {
+	table := h.conns
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	return len(table.byClient["laptop"])
 }
 
 type observedDirectConn struct {
