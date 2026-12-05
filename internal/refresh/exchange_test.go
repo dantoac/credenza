@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -412,8 +414,7 @@ func TestExchangeRefusesNonHTTPS(t *testing.T) {
 	}))
 	defer srv.Close()
 	for _, u := range []string{srv.URL + "/oauth/token", "", "ftp://example.com/x", "://bad"} {
-		p := profileFor(httptest.NewTLSServer(nil))
-		p.TokenURL = u
+		p := policy.Profile{ClientID: "example-client", Encoding: "json", Scheme: "Bearer", Lifetime: []string{"expires_in"}, TokenURL: u}
 		_, err := Exchange(context.Background(), srv.Client(), p, "EXAMPLE-REFRESH-1", testNow)
 		if err == nil {
 			t.Errorf("no error for %q", u)
@@ -486,7 +487,10 @@ func TestExchangeMalformedStatusLineCarriesNoText(t *testing.T) {
 func TestExchangeTransportErrorTexts(t *testing.T) {
 	// timeout: the server never answers
 	hang := make(chan struct{})
-	slow := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	slow := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	// the certificate step below makes the server log a handshake error
+	slow.Config.ErrorLog = log.New(io.Discard, "", 0)
+	slow.StartTLS()
 	defer slow.Close()
 	defer close(hang)
 
@@ -527,11 +531,23 @@ func TestExchangeTransportErrorTexts(t *testing.T) {
 	if err == nil || err.Error() != "refresh: connection failed" {
 		t.Errorf("connection: %v", err)
 	}
+}
 
-	// name resolution failed: the .invalid TLD never resolves (RFC 6761)
-	p.TokenURL = "https://credenza-host.invalid/oauth/token"
-	_, err = Exchange(context.Background(), NewHTTPClient(), p, "EXAMPLE-REFRESH-1", testNow)
-	if err == nil || (err.Error() != "refresh: name resolution failed" && err.Error() != "refresh: request failed") {
-		t.Errorf("dns: %v", err)
+func TestTransportErrorMapping(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"dns", &net.DNSError{Err: "body-canary-1", Name: "credenza-host.invalid"}, "refresh: name resolution failed"},
+		{"dns timeout", &net.DNSError{Err: "x", IsTimeout: true}, "refresh: request timed out"},
+		{"dial", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("body-canary-1")}, "refresh: connection failed"},
+		{"read", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("body-canary-1")}, "refresh: request failed"},
+		{"other", errors.New("body-canary-1"), "refresh: request failed"},
+	}
+	for _, c := range cases {
+		if got := transportError(c.err).Error(); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }
