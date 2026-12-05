@@ -12,19 +12,23 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/dantoac/credenza/internal/apiclient"
+	"github.com/dantoac/credenza/internal/service"
 )
 
 const enrollSyntax = "credenza enroll [-config <file>] [-force] <https-url>"
 
 // enrollEvery is how often enroll asks whether the owner approved the
-// key, and enrollTimeout how long it waits: as long as serve keeps a
-// pending enrollment. Tests shorten enrollEvery.
+// key, and enrollTimeout how long it waits: a little less than serve
+// keeps a pending enrollment, whose clock starts first, so the wait ends
+// with "not approved" and not with the expired key's "invalid
+// signature". Tests shorten enrollEvery.
 var (
 	enrollEvery   = 3 * time.Second
-	enrollTimeout = 15 * time.Minute
+	enrollTimeout = service.PendingTTL - 30*time.Second
 )
 
 // enroll creates a client key, sends it to the credenza at the URL,
@@ -67,9 +71,13 @@ func (c *cli) enroll(args []string) int {
 	defer cancel()
 	if err := client.WaitApproved(ctx, enrollEvery); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && c.ctx.Err() == nil {
-			return c.fail(fmt.Errorf("not approved within %v; run credenza enroll again", enrollTimeout))
+			return c.fail(notApproved(err))
 		}
 		return c.fail(c.interrupted(err))
+	}
+	// A configuration may have appeared at the path during the wait.
+	if err := checkConfigTarget(path, *force); err != nil {
+		return c.fail(fmt.Errorf("approved as %s, but %w", cfg.Name, err))
 	}
 	if err := cfg.Save(path); err != nil {
 		return c.fail(fmt.Errorf("approved as %s, but saving %s failed: %w", cfg.Name, path, err))
@@ -86,19 +94,33 @@ func (c *cli) interrupted(err error) error {
 	return err
 }
 
-// checkConfigTarget refuses, before any network use, a path that holds a
-// configuration (unless force) or whose directory exists with a mode
-// other than 0700, where the configuration could not be saved.
+// checkConfigTarget refuses, before any network use, a path where the
+// configuration could not be saved after the approval: one that holds a
+// configuration (unless force), that is not a regular file, or whose
+// directory cannot be created or has a mode other than 0700. It creates a
+// missing directory with mode 0700.
 func checkConfigTarget(path string, force bool) error {
-	if _, err := os.Lstat(path); err == nil {
+	if fi, err := os.Lstat(path); err == nil {
 		if !force {
 			return fmt.Errorf("a client configuration exists at %s; use -force to replace it", path)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", path)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := apiclient.CheckDir(filepath.Dir(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return nil
+	return apiclient.CheckDir(dir)
+}
+
+// notApproved is enroll's error when the wait ends by its timeout. err
+// is WaitApproved's, which may name the network failure of the last
+// attempt after context.DeadlineExceeded.
+func notApproved(err error) error {
+	last := strings.TrimPrefix(err.Error(), context.DeadlineExceeded.Error())
+	return fmt.Errorf("not approved within %v%s; run credenza enroll again", enrollTimeout, last)
 }

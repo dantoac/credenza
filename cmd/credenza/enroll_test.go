@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dantoac/credenza/internal/apiclient"
+	"github.com/dantoac/credenza/internal/service"
 	"github.com/dantoac/credenza/internal/sign"
 )
 
@@ -186,5 +189,95 @@ func TestEnrollUsage(t *testing.T) {
 	f = credenza(t, 1, nil, "enroll", "-config", filepath.Join(dir, "client.json"), "https://127.0.0.1:1")
 	if !strings.Contains(f.errb.String(), "0700") {
 		t.Fatalf("stderr %q", f.errb)
+	}
+}
+
+// TestEnrollTargetChecks: before any network use, enroll refuses a target
+// that is not a regular file even with -force, creates a missing
+// directory with mode 0700, and refuses one it cannot create.
+func TestEnrollTargetChecks(t *testing.T) {
+	dir := privateDir(t)
+	target := filepath.Join(dir, "client.json")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := credenza(t, 1, nil, "enroll", "-config", target, "-force", "https://127.0.0.1:1")
+	if !strings.Contains(f.errb.String(), "not a regular file") || f.out.Len() != 0 {
+		t.Fatalf("stdout %q, stderr %q", f.out, f.errb)
+	}
+
+	missing := filepath.Join(dir, "sub", "client.json")
+	f = credenza(t, 1, nil, "enroll", "-config", missing, "https://127.0.0.1:1")
+	if !strings.Contains(f.errb.String(), "does not answer") {
+		t.Fatalf("stderr %q", f.errb)
+	}
+	fi, err := os.Stat(filepath.Dir(missing))
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("directory not created 0700 before the network use: %v, %v", fi, err)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	f = credenza(t, 1, nil, "enroll", "-config", filepath.Join(locked, "credenza", "client.json"), "https://127.0.0.1:1")
+	if strings.Contains(f.errb.String(), "does not answer") || f.out.Len() != 0 {
+		t.Fatalf("stdout %q, stderr %q: want a refusal before the network use", f.out, f.errb)
+	}
+}
+
+// TestEnrollFileAppearsDuringWait: a configuration created at the path
+// during the wait is not replaced without -force.
+func TestEnrollFileAppearsDuringWait(t *testing.T) {
+	fastEnroll(t)
+	s := startServe(t, setupDir(t))
+	s.ownerSetup(t)
+	path := filepath.Join(privateDir(t), "client.json")
+
+	r := startEnroll(t, context.Background(), "-config", path, "https://"+s.apiAddr)
+	var fp string
+	waitFor(t, "the approve instruction", func() bool {
+		m := clientKeyRE.FindStringSubmatch(r.io.out.String())
+		if m != nil && strings.Contains(r.io.out.String(), "on the credenza host run:") {
+			fp = m[1]
+			return true
+		}
+		return false
+	})
+	const other = `{"url":"https://credenza-host:8443"}`
+	if err := os.WriteFile(path, []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	approve := map[string]any{"fingerprint": fp}
+	for k, v := range laptopSpec {
+		approve[k] = v
+	}
+	s.adminOK(t, "POST", "/v1/admin/clients/laptop/approve", approve)
+	if code := r.wait(t); code != 1 || !strings.Contains(r.io.errb.String(), "-force") {
+		t.Fatalf("exit %d, stderr %q", code, r.io.errb)
+	}
+	if got := readFile(t, path); got != other {
+		t.Fatalf("config replaced with %q", got)
+	}
+}
+
+// TestEnrollTimeout: enroll stops waiting before serve forgets the
+// pending key, and its message keeps the last failed attempt.
+func TestEnrollTimeout(t *testing.T) {
+	if enrollTimeout >= service.PendingTTL {
+		t.Fatalf("enrollTimeout %v is not shorter than the server's PendingTTL %v", enrollTimeout, service.PendingTTL)
+	}
+	want := fmt.Sprintf("not approved within %v; run credenza enroll again", enrollTimeout)
+	if got := notApproved(context.DeadlineExceeded).Error(); got != want {
+		t.Fatalf("notApproved = %q, want %q", got, want)
+	}
+	last := errors.New("credenza at https://credenza-host:8443: EOF")
+	got := notApproved(fmt.Errorf("%w; last attempt: %w", context.DeadlineExceeded, last)).Error()
+	if got != fmt.Sprintf("not approved within %v; last attempt: %v; run credenza enroll again", enrollTimeout, last) {
+		t.Fatalf("notApproved = %q", got)
 	}
 }
