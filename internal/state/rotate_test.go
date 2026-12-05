@@ -187,3 +187,32 @@ func TestRotateAfterPasswdFails(t *testing.T) {
 		t.Fatalf("err = %v, want one that says restart serve", err)
 	}
 }
+
+// A rotation whose save reached the disk but returned an error (the
+// directory sync after the rename failed) is repeated: the repeat finds
+// the new token stored, succeeds and publishes the disk view.
+func TestRotateIdempotentAfterWrittenSave(t *testing.T) {
+	s, path, _ := refreshState(t)
+	d, err := store.Load(path, testPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := d.Secrets["example-codex"]
+	sec.RefreshToken = "EXAMPLE-REFRESH-2"
+	d.Secrets["example-codex"] = sec
+	if err := store.Save(path, d, testPass); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.View().Secrets["example-codex"].RefreshToken; got != "EXAMPLE-REFRESH-1" {
+		t.Fatalf("view before the repeat = %q", got)
+	}
+	if err := s.Rotate("example-codex", "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"); err != nil {
+		t.Fatalf("repeated Rotate = %v, want nil", err)
+	}
+	if got := s.View().Secrets["example-codex"].RefreshToken; got != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("view after the repeat = %q, want EXAMPLE-REFRESH-2", got)
+	}
+	if got := diskToken(t, path); got != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("disk refresh token = %q", got)
+	}
+}

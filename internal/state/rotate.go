@@ -22,6 +22,9 @@ var ErrRotateStale = errors.New("secret changed since the refresh started")
 // saves and publishes, but makes no backup and computes no diff. A backup
 // per rotation would push the useful copies out, and an old copy holds a
 // dead refresh token anyway. Nothing is published unless Save succeeds.
+// A disk that already holds newToken (a repeat after a Save that wrote
+// the file but failed afterwards) is a success: the disk view is
+// published.
 func (s *State) Rotate(name, oldToken, newToken string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -36,6 +39,12 @@ func (s *State) Rotate(name, oldToken, newToken string) error {
 		return err
 	}
 	sec, ok := d.Secrets[name]
+	if ok && sec.Renewable() && newToken != "" && sec.RefreshToken == newToken {
+		// A repeat of a rotation whose save reached the disk but
+		// returned an error: done, publish what the disk holds.
+		s.view.Store(d)
+		return nil
+	}
 	if !ok || !sec.Renewable() || sec.RefreshToken != oldToken {
 		return fmt.Errorf("secret %q: %w", name, ErrRotateStale)
 	}

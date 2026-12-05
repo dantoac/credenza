@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
@@ -81,6 +82,8 @@ func Entries(d *store.Data) map[string]Entry {
 // Config is what a Manager needs from the rest of serve.
 type Config struct {
 	// Secrets returns the renewable secrets of the current store view.
+	// It is called with the Manager's lock held, so the views it sees
+	// move only forward; it must not call back into the Manager.
 	Secrets func() map[string]Entry
 	// Rotate stores new as the refresh token of name if old is still the
 	// stored one; it returns state.ErrRotateStale otherwise.
@@ -119,13 +122,17 @@ type Manager struct {
 
 	mu     sync.Mutex
 	states map[string]*secretState
+
+	// waits counts the callers that waited on a renewal; tests read it.
+	waits atomic.Int64
 }
 
 // secretState is the in-memory state of one secret. Its fields change
 // only with Manager.mu held.
 type secretState struct {
 	refresh     string // refresh token this state belongs to and sends
-	rotatedFrom string // refresh token replaced by the last rotation
+	rotatedFrom string // refresh token replaced by the last rotation, until the view shows refresh
+	burned      string // refresh token sent in a renewal whose result was dropped; never sent again
 
 	access      string
 	expires     time.Time
@@ -137,10 +144,11 @@ type secretState struct {
 	needsLogin bool
 	lastError  string
 
-	failing bool // inside a run of failures, already audited
-	wait    time.Duration
-	retryAt time.Time
-	held    *Result // renewed, but its rotated refresh token is not stored yet
+	failing    bool   // inside a run of failures
+	failReason string // reason last audited in this run: "transient" or "rotate-write"
+	wait       time.Duration
+	retryAt    time.Time
+	held       *renewal // renewed, but its rotated refresh token is not stored yet
 
 	flight *flight
 }
@@ -161,11 +169,17 @@ func (f *flight) wait(ctx context.Context) (string, error) {
 	}
 }
 
+// renewal is a successful Exchange and when it was made.
+type renewal struct {
+	res Result
+	at  time.Time
+}
+
 // job is what one renewal works from, read under the lock when it starts.
 type job struct {
 	name, refresh, trigger string
 	profile                policy.Profile
-	held                   *Result
+	held                   *renewal
 }
 
 // New returns a Manager. Its maintenance clock starts now.
@@ -190,15 +204,16 @@ func New(cfg Config) *Manager {
 // marked stale. Callers that arrive during a renewal wait for it, or
 // until ctx ends; the renewal itself runs with its own timeout.
 func (m *Manager) Token(ctx context.Context, name string) (string, error) {
+	m.mu.Lock()
 	e, ok := m.cfg.Secrets()[name]
 	if !ok {
+		m.mu.Unlock()
 		return "", ErrNoSecret
 	}
-	m.mu.Lock()
 	st := m.stateFor(name, e)
 	if f := st.flight; f != nil {
 		m.mu.Unlock()
-		return f.wait(ctx)
+		return m.await(ctx, f)
 	}
 	now := m.cfg.Now()
 	switch {
@@ -213,6 +228,9 @@ func (m *Manager) Token(ctx context.Context, name string) (string, error) {
 		tok, err := st.current(now)
 		m.mu.Unlock()
 		return tok, err
+	case st.spent():
+		m.mu.Unlock()
+		return "", ErrUnavailable
 	}
 	trigger := "request"
 	if st.stale {
@@ -220,6 +238,12 @@ func (m *Manager) Token(ctx context.Context, name string) (string, error) {
 	}
 	f := m.start(name, st, e, trigger)
 	m.mu.Unlock()
+	return m.await(ctx, f)
+}
+
+// await waits for the renewal f, or until ctx ends.
+func (m *Manager) await(ctx context.Context, f *flight) (string, error) {
+	m.waits.Add(1)
 	return f.wait(ctx)
 }
 
@@ -252,12 +276,12 @@ func (m *Manager) Forget(name string) {
 // Status returns the state of the renewable secret name, false when the
 // store has no such renewable secret.
 func (m *Manager) Status(name string) (Status, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	e, ok := m.cfg.Secrets()[name]
 	if !ok {
 		return Status{}, false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	st := m.stateFor(name, e)
 	s := Status{State: "idle", Expires: st.expires, LastRefresh: st.lastRefresh, LastError: st.lastError}
 	switch {
@@ -286,12 +310,12 @@ func (m *Manager) Run(ctx context.Context) {
 }
 
 // pass renews, one after another, every secret that is not waiting for a
-// login or a retry and either has a live session and no fresh token, or
-// went Maintenance without a renewal. It also drops the state of secrets
-// the store no longer has.
+// login or a retry and either has a renewal held for its rotation write,
+// has a live session and no fresh token, or went Maintenance without a
+// renewal. It also drops the state of secrets the store no longer has.
 func (m *Manager) pass(ctx context.Context) {
-	entries := m.cfg.Secrets()
 	m.mu.Lock()
+	entries := m.cfg.Secrets()
 	for name, st := range m.states {
 		if _, ok := entries[name]; !ok && st.flight == nil {
 			delete(m.states, name)
@@ -302,19 +326,23 @@ func (m *Manager) pass(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		e := entries[name]
 		live := m.cfg.Live != nil && m.cfg.Live(name)
 		m.mu.Lock()
+		// Read the store again: an earlier renewal of this pass may have
+		// taken long enough for this secret to rotate meanwhile.
+		e, ok := m.cfg.Secrets()[name]
+		if !ok {
+			m.mu.Unlock()
+			continue
+		}
 		st := m.stateFor(name, e)
 		now := m.cfg.Now()
 		trigger := ""
 		switch {
-		case st.flight != nil, st.needsLogin, now.Before(st.retryAt):
-		case live:
-			if !st.fresh(now, e.Profile.Margin()) {
-				trigger = "background"
-			}
-		default:
+		case st.flight != nil, st.needsLogin, now.Before(st.retryAt), st.spent():
+		case st.held != nil, live && !st.fresh(now, e.Profile.Margin()):
+			trigger = "background"
+		case !live:
 			since := st.lastRefresh
 			if since.IsZero() {
 				since = m.started
@@ -333,22 +361,34 @@ func (m *Manager) pass(ctx context.Context) {
 	}
 }
 
-// stateFor returns the state of name, a new one when there is none or
-// the store holds a refresh token this state neither sends nor rotated
-// away from (the owner loaded another login). m.mu must be held.
+// stateFor returns the state of name. It is a new one when there is none,
+// or when no renewal is in flight and the store holds a refresh token
+// this state neither sends nor rotated away from (the owner loaded
+// another login). Once the store shows the token this state sends, the
+// token it rotated away from stops counting as its own. m.mu must be
+// held.
 func (m *Manager) stateFor(name string, e Entry) *secretState {
 	st := m.states[name]
-	if st == nil || (e.RefreshToken != st.refresh && e.RefreshToken != st.rotatedFrom) {
-		st = &secretState{refresh: e.RefreshToken}
-		m.states[name] = st
+	switch {
+	case st == nil:
+	case st.flight != nil:
+		return st
+	case e.RefreshToken == st.refresh:
+		st.rotatedFrom = ""
+		return st
+	case st.rotatedFrom != "" && e.RefreshToken == st.rotatedFrom:
+		return st
 	}
+	st = &secretState{refresh: e.RefreshToken}
+	m.states[name] = st
 	return st
 }
 
 // fresh reports whether the access token is usable without a renewal:
 // present, not marked stale, and further than margin from its expiry. A
-// margin as long as the token's whole lifetime is cut to half of it, so a
-// short-lived token is not renewed on every call.
+// margin as long as the token's whole lifetime, counted from its
+// Exchange, is cut to half of it, so a short-lived token is not renewed
+// on every call.
 func (st *secretState) fresh(now time.Time, margin time.Duration) bool {
 	if st.access == "" || st.stale {
 		return false
@@ -368,6 +408,13 @@ func (st *secretState) current(now time.Time) (string, error) {
 	return "", ErrUnavailable
 }
 
+// spent reports whether the refresh token this state would send was
+// already sent in a renewal whose result had to be dropped: sending it
+// again could look like reuse to the endpoint and end the login.
+func (st *secretState) spent() bool {
+	return st.held == nil && st.burned != "" && st.burned == st.refresh
+}
+
 // start begins a renewal of name in its own goroutine. m.mu must be held.
 func (m *Manager) start(name string, st *secretState, e Entry, trigger string) *flight {
 	f := &flight{done: make(chan struct{})}
@@ -377,33 +424,39 @@ func (m *Manager) start(name string, st *secretState, e Entry, trigger string) *
 }
 
 // renew runs one renewal: Exchange (unless a result is held), then
-// Rotate when the refresh token rotated, then the outcome is applied.
+// Rotate when the refresh token rotated, then the outcome is applied. The
+// log line and the audit event are written outside the lock, before the
+// waiters are released.
 func (m *Manager) renew(st *secretState, f *flight, j job) {
-	res, err := j.held, error(nil)
-	if res == nil {
+	got, err := j.held, error(nil)
+	if got == nil {
+		at := m.cfg.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), exchangeTimeout)
-		r, xerr := m.cfg.Exchange(ctx, j.profile, j.refresh, m.cfg.Now())
+		r, xerr := m.cfg.Exchange(ctx, j.profile, j.refresh, at)
 		cancel()
 		if xerr != nil {
 			err = xerr
 		} else {
-			res = &r
+			got = &renewal{res: r, at: at}
 		}
 	}
 	rotateFailed := false
-	if err == nil && res.RefreshToken != "" {
+	if err == nil && got.res.RefreshToken != "" {
 		if m.cfg.Rotate == nil {
 			err = errors.New("no rotate function")
 		} else {
-			err = m.cfg.Rotate(j.name, j.refresh, res.RefreshToken)
+			err = m.cfg.Rotate(j.name, j.refresh, got.res.RefreshToken)
 		}
 		rotateFailed = err != nil
 	}
 
 	m.mu.Lock()
-	ev := m.apply(st, j, res, err, rotateFailed)
+	ev, msg := m.apply(st, j, got, err, rotateFailed)
 	st.flight = nil
 	m.mu.Unlock()
+	if msg != "" {
+		m.cfg.ErrorLog.Print(msg)
+	}
 	if ev != nil && m.cfg.Audit != nil {
 		m.cfg.Audit(*ev)
 	}
@@ -411,9 +464,9 @@ func (m *Manager) renew(st *secretState, f *flight, j job) {
 }
 
 // apply records the outcome of a renewal in st, sets what waiters get in
-// st.flight and returns the audit event to write, if any. m.mu must be
-// held.
-func (m *Manager) apply(st *secretState, j job, res *Result, err error, rotateFailed bool) *audit.Event {
+// st.flight and returns the audit event and the ErrorLog line to write,
+// if any. m.mu must be held.
+func (m *Manager) apply(st *secretState, j job, got *renewal, err error, rotateFailed bool) (*audit.Event, string) {
 	f := st.flight
 	now := m.cfg.Now()
 	ev := &audit.Event{Event: "refresh", Secret: j.name}
@@ -421,23 +474,27 @@ func (m *Manager) apply(st *secretState, j job, res *Result, err error, rotateFa
 	switch {
 	case err == nil:
 		rotated := "no"
-		if res.RefreshToken != "" {
+		if got.res.RefreshToken != "" {
 			rotated = "yes"
-			st.rotatedFrom, st.refresh = j.refresh, res.RefreshToken
+			st.rotatedFrom, st.refresh = j.refresh, got.res.RefreshToken
 		}
-		st.access, st.expires, st.lastRefresh = res.AccessToken, res.Expires, now
-		st.stale, st.held, st.failing, st.wait, st.retryAt = false, nil, false, 0, time.Time{}
+		st.access, st.expires, st.lastRefresh = got.res.AccessToken, got.res.Expires, got.at
+		st.stale, st.held, st.burned = false, nil, ""
+		st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
 		f.tok, f.err = st.current(now)
 		ev.Decision = "allow"
-		ev.Reason = fmt.Sprintf("trigger=%s rotated=%s expires=%s", j.trigger, rotated, res.Expires.UTC().Format(time.RFC3339))
-		return ev
+		ev.Reason = fmt.Sprintf("trigger=%s rotated=%s expires=%s", j.trigger, rotated, got.res.Expires.UTC().Format(time.RFC3339))
+		return ev, ""
 
 	case rotateFailed && errors.Is(err, state.ErrRotateStale):
-		// The stored secret changed while renewing: drop the result.
+		// The stored secret changed while renewing: drop the result. The
+		// endpoint has seen the refresh token that was sent; it is not
+		// sent again, whatever the view still shows.
+		st.burned, st.rotatedFrom = j.refresh, ""
 		st.access, st.expires, st.stale, st.held = "", time.Time{}, false, nil
-		st.failing, st.wait, st.retryAt = false, 0, time.Time{}
+		st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
 		f.err = ErrUnavailable
-		return nil
+		return nil, fmt.Sprintf("credenza: refresh: secret %s changed during a renewal; result dropped, waiting for the stored refresh token", j.name)
 
 	case errors.As(err, &perm):
 		code := perm.Code
@@ -446,11 +503,10 @@ func (m *Manager) apply(st *secretState, j job, res *Result, err error, rotateFa
 		}
 		st.needsLogin, st.lastError = true, code
 		st.access, st.expires, st.stale, st.held = "", time.Time{}, false, nil
-		st.failing, st.wait, st.retryAt = false, 0, time.Time{}
+		st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
 		f.err = ErrNeedsLogin
-		m.cfg.ErrorLog.Printf("credenza: refresh: secret %s needs a new login: %v", j.name, err)
 		ev.Decision, ev.Reason = "deny", "needs-login "+code
-		return ev
+		return ev, fmt.Sprintf("credenza: refresh: secret %s needs a new login: %v", j.name, err)
 	}
 
 	// A transient failure of the exchange, or of the rotation write with
@@ -458,7 +514,7 @@ func (m *Manager) apply(st *secretState, j job, res *Result, err error, rotateFa
 	reason := "transient"
 	if rotateFailed {
 		reason = "rotate-write"
-		st.held = res
+		st.held = got
 	}
 	st.lastError = reason
 	if st.wait == 0 {
@@ -468,11 +524,11 @@ func (m *Manager) apply(st *secretState, j job, res *Result, err error, rotateFa
 	}
 	st.retryAt = now.Add(st.wait)
 	f.tok, f.err = st.current(now)
-	m.cfg.ErrorLog.Printf("credenza: refresh: secret %s: %s failure, retry in %v: %v", j.name, reason, st.wait, err)
-	if st.failing {
-		return nil
+	msg := fmt.Sprintf("credenza: refresh: secret %s: %s failure, retry in %v: %v", j.name, reason, st.wait, err)
+	if st.failing && st.failReason == reason {
+		return nil, msg
 	}
-	st.failing = true
+	st.failing, st.failReason = true, reason
 	ev.Decision, ev.Reason = "deny", reason
-	return ev
+	return ev, msg
 }

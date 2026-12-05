@@ -4,10 +4,10 @@
 package refresh
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"strings"
 	"sync"
@@ -43,9 +43,28 @@ type env struct {
 	rotateErr []error // returned by the next Rotate calls, then nil
 	live      bool
 	events    []audit.Event
+	logs      lockedBuffer
 	// exchange answers an Exchange call; the default gives
 	// EXAMPLE-ACCESS-<n>, valid one hour.
 	exchange func(n int, refreshToken string, now time.Time) (Result, error)
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent use.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newEnv() *env {
@@ -135,7 +154,7 @@ func (e *env) config() Config {
 			return fn(n, refreshToken, now)
 		},
 		Now:      e.Now,
-		ErrorLog: log.New(io.Discard, "", 0),
+		ErrorLog: log.New(&e.logs, "", 0),
 	}
 }
 
@@ -240,8 +259,15 @@ func TestTokenSingleFlight(t *testing.T) {
 		}()
 	}
 	<-entered
-	// Let every caller reach the wait before the renewal ends.
-	time.Sleep(50 * time.Millisecond)
+	// Release only once every caller, the leader included, waits on the
+	// one renewal.
+	deadline := time.Now().Add(10 * time.Second)
+	for m.waits.Load() < callers {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d callers wait on the renewal", m.waits.Load(), callers)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	close(release)
 	wg.Wait()
 	close(got)
@@ -373,8 +399,11 @@ func TestReplaceDuringRefreshDiscardsResult(t *testing.T) {
 		return rotate(name, old, new)
 	}
 	m := New(cfg)
-	if tok, err := m.Token(context.Background(), secretName); err == nil {
-		t.Fatalf("Token with a discarded result = %q, want an error", tok)
+	if tok, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token with a discarded result = %q, %v, want ErrUnavailable", tok, err)
+	}
+	if logs := e.logs.String(); !strings.Contains(logs, secretName) || strings.Contains(logs, "EXAMPLE-") {
+		t.Fatalf("ErrorLog after a discard = %q, want a line naming the secret and no value", logs)
 	}
 	if st := status(t, m); st.State != "idle" {
 		t.Fatalf("State = %q, want idle", st.State)
@@ -719,5 +748,155 @@ func TestAuditRefreshNoValues(t *testing.T) {
 		if ev.Event != "refresh" || ev.Secret != secretName {
 			t.Fatalf("audit event = %+v, want refresh for %s", ev, secretName)
 		}
+	}
+	if logs := e.logs.String(); logs == "" || strings.Contains(logs, "EXAMPLE-") {
+		t.Fatalf("ErrorLog = %q, want failure lines without values", logs)
+	}
+}
+
+// A rotation write that reached the disk but failed, then a repeat that
+// finds the store changed, while the view still shows the old refresh
+// token: the old token was spent by the first Exchange and is never sent
+// again until the store shows another one.
+func TestRotateStaleBurnsSentToken(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: fmt.Sprintf("EXAMPLE-REFRESH-%d", n+1), Expires: now.Add(time.Hour)}, nil
+	}
+	cfg := e.config()
+	rotates := 0
+	cfg.Rotate = func(name, old, new string) error {
+		rotates++
+		if rotates == 1 {
+			return errors.New("store saved, but syncing its directory failed")
+		}
+		return fmt.Errorf("secret %q: %w", name, state.ErrRotateStale)
+	}
+	e.live = true
+	m := New(cfg)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a failed write = %v, want ErrUnavailable", err)
+	}
+	e.advance(5 * time.Second)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a stale repeat = %v, want ErrUnavailable", err)
+	}
+	for range 3 {
+		e.advance(Maintenance)
+		if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("Token with a spent refresh token = %v, want ErrUnavailable", err)
+		}
+		m.pass(context.Background())
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d (sent %q), want 1", n, e.sent)
+	}
+	// The store now shows another refresh token: renewals resume with it.
+	e.setRefresh("EXAMPLE-REFRESH-2")
+	m.Token(context.Background(), secretName)
+	if n := e.calls(); n != 2 || e.sent[1] != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("after the store changed: sent %q, want a second Exchange with EXAMPLE-REFRESH-2", e.sent)
+	}
+}
+
+// Once the view shows the rotated token, the token it replaced is no
+// longer this state's: a store that shows it again (restored behind serve
+// without Forget) starts a new state that sends it.
+func TestRotatedFromClearedOnceStored(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	m := New(e.config())
+	token(t, m)
+	token(t, m) // the view now shows EXAMPLE-REFRESH-2
+	e.setRefresh("EXAMPLE-REFRESH-1")
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token after the store went back = %q, want EXAMPLE-ACCESS-2", tok)
+	}
+	if e.sent[1] != "EXAMPLE-REFRESH-1" {
+		t.Fatalf("renewal sent %q, want the stored EXAMPLE-REFRESH-1", e.sent[1])
+	}
+}
+
+func TestAuditOnReasonChange(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if n == 1 {
+			return Result{}, errors.New("refresh endpoint unreachable")
+		}
+		return Result{AccessToken: "EXAMPLE-ACCESS-2", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full"), errors.New("disk full")}
+	m := New(e.config())
+	for range 3 {
+		m.Token(context.Background(), secretName)
+		e.advance(5 * time.Minute)
+	}
+	m.Token(context.Background(), secretName)
+	got := reasons(e.audits())
+	want := []string{"deny transient", "deny rotate-write", "allow trigger=request rotated=yes"}
+	if len(got) != len(want) {
+		t.Fatalf("audit = %q, want %q", got, want)
+	}
+	for i := range want {
+		if !strings.HasPrefix(got[i], want[i]) {
+			t.Fatalf("audit = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestPassRetriesHeldWrite(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full")}
+	m := New(e.config()) // no live lease
+	m.Token(context.Background(), secretName)
+	e.advance(5*time.Second - time.Nanosecond)
+	m.pass(context.Background())
+	if len(e.rotations) != 1 {
+		t.Fatalf("rotations before retryAt = %d, want 1", len(e.rotations))
+	}
+	e.advance(time.Nanosecond)
+	m.pass(context.Background())
+	if len(e.rotations) != 2 || e.secrets[secretName].RefreshToken != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("rotations = %v, want the held write repeated by pass", e.rotations)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	if st := status(t, m); st.State != "ok" {
+		t.Fatalf("State after pass stored the write = %q, want ok", st.State)
+	}
+}
+
+// The margin cap counts the lifetime from the Exchange, not from when a
+// held result was finally published.
+func TestMarginCapFromExchangeTime(t *testing.T) {
+	e := newEnv()
+	e.secrets[secretName] = Entry{RefreshToken: "EXAMPLE-REFRESH-1", Profile: func() policy.Profile {
+		p := testProfile()
+		p.MarginText = "10m"
+		return p
+	}()}
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: fmt.Sprintf("EXAMPLE-REFRESH-%d", n+1), Expires: now.Add(DefaultLifetime), Source: "default"}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full")}
+	m := New(e.config())
+	m.Token(context.Background(), secretName)
+	e.advance(5 * time.Second)
+	token(t, m) // the held result is published now
+	if st := status(t, m); !st.LastRefresh.Equal(testNow) {
+		t.Fatalf("LastRefresh = %v, want the Exchange time %v", st.LastRefresh, testNow)
+	}
+	e.advance(5*time.Minute - 4*time.Second) // 1 s past half the lifetime after the Exchange
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token past half the lifetime = %q, want EXAMPLE-ACCESS-2", tok)
 	}
 }
