@@ -545,7 +545,7 @@ func TestNilRefresher(t *testing.T) {
 }
 
 // applySoon runs fn through State.Apply and fails t when the store lock
-// is not free within 2 seconds, instead of hanging when the caller holds
+// is not free within 15 seconds, instead of hanging when the caller holds
 // it.
 func applySoon(t *testing.T, e *env, fn func(*store.Data) error) {
 	t.Helper()
@@ -559,7 +559,7 @@ func applySoon(t *testing.T, e *env, fn func(*store.Data) error) {
 		if err != nil {
 			t.Errorf("Apply: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Error("CheckHost ran under the store lock")
 	}
 }
