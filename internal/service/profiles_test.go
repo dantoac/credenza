@@ -153,13 +153,12 @@ func TestProfileReplaceRevokesAndForgets(t *testing.T) {
 
 func TestProfilePutUncoveredTokenHost(t *testing.T) {
 	e := newEnv(t)
-	e.cover("example.com")
+	e.cover("api.example.com")
 	pr := exampleProfile()
-	pr.TokenURL = "https://auth.example.net/oauth/token"
 	pr.AgentRefresh, pr.AgentRefreshPath = "stub", "/oauth/token"
 	err := e.svc.ProfilePut(OwnerPrincipal, "example-profile", pr, false)
 	var unc *UncoveredError
-	if !errors.As(err, &unc) || unc.Host != "auth.example.net" || !errors.Is(err, ErrUsage) {
+	if !errors.As(err, &unc) || unc.Host != "auth.example.com" || !errors.Is(err, ErrUsage) {
 		t.Fatalf("agent refresh on an uncovered host: %v, want *UncoveredError", err)
 	}
 	if _, ok := e.svc.State.View().Profiles["example-profile"]; ok {

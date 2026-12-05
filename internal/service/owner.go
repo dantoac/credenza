@@ -44,7 +44,8 @@ type SecretInput struct {
 // its Meta must hold every key the profile requires. Every binding host,
 // and the token URL host of a profile with agent refresh, must be
 // covered by the CA, else the error is an *UncoveredError; the CA is
-// never changed here. Without replace an existing name is ErrConflict,
+// never changed here, and it is asked outside the store lock, so a
+// profile that changed meanwhile is ErrConflict. Without replace an existing name is ErrConflict,
 // and so is a binding that a scope using the secret no longer fits. A
 // replace revokes every lease holding a token for the secret, since
 // tokens keep the binding they were minted with, and drops the renewer
@@ -61,25 +62,25 @@ func (s *Service) SecretSet(p Principal, name string, in SecretInput, replace bo
 	if err != nil {
 		return err
 	}
+	// The profile and the CA are checked on the current view, outside the
+	// store lock; inside the change only the profile is compared again.
+	pr, err := secretProfile(s.State.View(), sec)
+	if err != nil {
+		return err
+	}
+	hosts := sec.Hosts
+	if pr.AgentRefresh != "" {
+		hosts = append(slices.Clone(hosts), pr.TokenHost())
+	}
+	if err := s.checkCovered(hosts...); err != nil {
+		return err
+	}
 	ev := audit.Event{Event: "secret", Actor: p.Name, Secret: name}
 	_, err = s.change(&ev, func(d *store.Data) error {
-		hosts := sec.Hosts
 		if sec.Renewable() {
-			pr, ok := d.ProfileOf(sec.Profile)
-			if !ok {
-				return usage("profile %q does not exist", sec.Profile)
+			if now, ok := d.ProfileOf(sec.Profile); !ok || !reflect.DeepEqual(now, pr) {
+				return conflict("profile %q changed while checking the CA; retry", sec.Profile)
 			}
-			for _, k := range pr.Meta {
-				if _, ok := sec.Meta[k]; !ok {
-					return usage("meta %q is required by profile %q", k, sec.Profile)
-				}
-			}
-			if pr.AgentRefresh != "" {
-				hosts = append(slices.Clone(hosts), pr.TokenHost())
-			}
-		}
-		if err := s.checkCovered(hosts...); err != nil {
-			return err
 		}
 		ev.Reason = "add"
 		if _, ok := d.Secrets[name]; ok {
@@ -97,6 +98,25 @@ func (s *Service) SecretSet(p Principal, name string, in SecretInput, replace bo
 		}
 	})
 	return err
+}
+
+// secretProfile returns the profile of the renewable secret sec in d, after
+// checking that sec has every meta key it requires; the zero profile for a
+// static secret. Errors are ErrUsage.
+func secretProfile(d *store.Data, sec store.Secret) (policy.Profile, error) {
+	if !sec.Renewable() {
+		return policy.Profile{}, nil
+	}
+	pr, ok := d.ProfileOf(sec.Profile)
+	if !ok {
+		return policy.Profile{}, usage("profile %q does not exist", sec.Profile)
+	}
+	for _, k := range pr.Meta {
+		if _, ok := sec.Meta[k]; !ok {
+			return policy.Profile{}, usage("meta %q is required by profile %q", k, sec.Profile)
+		}
+	}
+	return pr, nil
 }
 
 // checkSecretInput checks what in says without the store and returns the

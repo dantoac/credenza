@@ -1283,8 +1283,11 @@ func TestAdminProfileRoutes(t *testing.T) {
 	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/other-profile", bad); code != http.StatusBadRequest {
 		t.Fatalf("profile with an unknown member: %d %s, want 400", code, out)
 	}
-	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/other-profile", map[string]any{"replace": true}); code != http.StatusBadRequest {
-		t.Fatalf("put without a profile: %d %s, want 400", code, out)
+	for _, body := range []string{`{"replace":true}`, `{"profile":null,"replace":true}`} {
+		code, out := e.admin(t, "PUT", "/v1/admin/profiles/other-profile", body)
+		if code != http.StatusBadRequest || !strings.Contains(string(out), `needs a \"profile\" object`) {
+			t.Fatalf("put %s: %d %s, want 400 asking for a profile object", body, code, out)
+		}
 	}
 	code, out := e.admin(t, "GET", "/v1/admin/profiles", nil)
 	var list []struct {
@@ -1316,5 +1319,8 @@ func TestProfileRoutesNotOnNetwork(t *testing.T) {
 	}
 	if code, out := e.do(t, key, "GET", "/v1/admin/profiles", nil); code != http.StatusNotFound {
 		t.Fatalf("profile list over TLS: %d %s, want 404", code, out)
+	}
+	if code, out := e.do(t, key, "DELETE", "/v1/admin/profiles/x", nil); code != http.StatusNotFound {
+		t.Fatalf("profile rm over TLS: %d %s, want 404", code, out)
 	}
 }

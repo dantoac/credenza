@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -58,6 +59,9 @@ type fakeCA struct {
 	// equal to one or under one passes CheckHost, any other fails. Nil
 	// serves every host.
 	covered []string
+	// fail, when not nil, is returned by every CheckHost: a CA failure
+	// that is not about coverage.
+	fail error
 	// onCheck, when set, runs once in the next CheckHost: inside Mint,
 	// after the view was read and before the registry insert.
 	onCheck func()
@@ -67,10 +71,13 @@ func (f *fakeCA) CheckHost(host string) error {
 	f.mu.Lock()
 	fn := f.onCheck
 	f.onCheck = nil
-	covered := f.covered
+	covered, fail := f.covered, f.fail
 	f.mu.Unlock()
 	if fn != nil {
 		fn()
+	}
+	if fail != nil {
+		return fail
 	}
 	if covered == nil {
 		return nil
@@ -80,7 +87,10 @@ func (f *fakeCA) CheckHost(host string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("CA cannot serve %s", host)
+	// The error ca.CheckHost returns for a name outside the constraints.
+	return fmt.Errorf("CA cannot serve %s: %w", host, x509.CertificateInvalidError{
+		Reason: x509.CANotAuthorizedForThisName, Detail: fmt.Sprintf("DNS name %q is not permitted by any constraint", host),
+	})
 }
 
 // cover makes the CA of e serve only domains.

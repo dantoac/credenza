@@ -14,6 +14,7 @@
 package service
 
 import (
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"maps"
@@ -177,13 +178,21 @@ func (e *UncoveredError) Error() string {
 
 func (e *UncoveredError) Unwrap() error { return ErrUsage }
 
-// checkCovered returns an *UncoveredError for the first of hosts the CA
-// cannot serve.
+// checkCovered returns an *UncoveredError for the first of hosts outside
+// the CA's name constraints. Any other CheckHost failure (issuing the
+// leaf, for example) is returned with its cause and no add-domain hint.
+// Call it without the store lock: the CA has its own lock.
 func (s *Service) checkCovered(hosts ...string) error {
 	for _, h := range hosts {
-		if err := s.CA.CheckHost(h); err != nil {
+		err := s.CA.CheckHost(h)
+		if err == nil {
+			continue
+		}
+		var inv x509.CertificateInvalidError
+		if errors.As(err, &inv) && inv.Reason == x509.CANotAuthorizedForThisName {
 			return &UncoveredError{Host: h}
 		}
+		return fmt.Errorf("check CA coverage of %s: %w", h, err)
 	}
 	return nil
 }

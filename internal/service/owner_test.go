@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
@@ -540,5 +541,75 @@ func TestNilRefresher(t *testing.T) {
 	}
 	if got := e.svc.SecretStatus(OwnerPrincipal); len(got) != 1 || got[0].State != "idle" {
 		t.Fatalf("SecretStatus with no Refresher = %+v, want codex idle", got)
+	}
+}
+
+// applySoon runs fn through State.Apply and fails t when the store lock
+// is not free within 2 seconds, instead of hanging when the caller holds
+// it.
+func applySoon(t *testing.T, e *env, fn func(*store.Data) error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.svc.State.Apply(fn)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Apply: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("CheckHost ran under the store lock")
+	}
+}
+
+// The CA is asked before the store lock is taken: a change inside
+// CheckHost goes through at once instead of waiting for SecretSet.
+func TestSecretSetChecksCANotUnderStoreLock(t *testing.T) {
+	e := newEnv(t)
+	e.svc.CA.(*fakeCA).onCheck = func() {
+		applySoon(t, e, func(*store.Data) error { return nil })
+	}
+	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-3", bind), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A profile changed between the coverage check and the save is
+// ErrConflict, and nothing is stored.
+func TestSecretSetProfileChangedDuringCheck(t *testing.T) {
+	e := newEnvWith(t, withExampleProfile)
+	e.svc.CA.(*fakeCA).onCheck = func() {
+		applySoon(t, e, func(d *store.Data) error {
+			pr := d.Profiles["example-profile"]
+			pr.MarginText = "2m"
+			d.Profiles["example-profile"] = pr
+			return nil
+		})
+	}
+	in := codexInput()
+	in.Profile, in.Binding = "example-profile", bind
+	if err := e.svc.SecretSet(OwnerPrincipal, "new-secret", in, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("profile changed during the check: %v, want ErrConflict", err)
+	}
+	if _, ok := e.svc.State.View().Secrets["new-secret"]; ok {
+		t.Fatal("secret stored against a changed profile")
+	}
+}
+
+// A CA failure that is not about coverage keeps its cause and gives no
+// add-domain hint.
+func TestSecretSetCAFailureNotUncovered(t *testing.T) {
+	e := newEnv(t)
+	e.svc.CA.(*fakeCA).fail = errors.New("generate leaf key: entropy source failed")
+	err := e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-3", bind), false)
+	var unc *UncoveredError
+	if err == nil || errors.As(err, &unc) || errors.Is(err, ErrUsage) || strings.Contains(err.Error(), "add-domain") ||
+		!strings.Contains(err.Error(), "entropy source failed") {
+		t.Fatalf("CA failure: %v, want an internal error with its cause and no add-domain hint", err)
+	}
+	if _, ok := e.svc.State.View().Secrets["new-token"]; ok {
+		t.Fatal("secret stored although the CA check failed")
 	}
 }

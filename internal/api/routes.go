@@ -4,6 +4,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -414,7 +415,7 @@ func (s *Server) profilePut(w http.ResponseWriter, r *http.Request, body []byte)
 	if err := decodeRequired(body, &req); err != nil {
 		return err
 	}
-	if len(req.Profile) == 0 {
+	if len(req.Profile) == 0 || bytes.Equal(req.Profile, []byte("null")) {
 		return fmt.Errorf(`%w: request body needs a "profile" object`, service.ErrUsage)
 	}
 	pr, err := policy.ParseProfile(req.Profile)
