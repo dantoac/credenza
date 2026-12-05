@@ -505,7 +505,7 @@ func TestEnrollAndWaitApproved(t *testing.T) {
 	// Still pending: the wait ends with its context.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- c.WaitApproved(ctx, time.Millisecond) }()
+	go func() { done <- c.WaitApproved(ctx, time.Millisecond, nil) }()
 	waitFor(t, "three polls while pending", func() bool {
 		select {
 		case err := <-done:
@@ -526,7 +526,7 @@ func TestEnrollAndWaitApproved(t *testing.T) {
 	e.approved = true
 	e.busy = 2
 	e.mu.Unlock()
-	if err := c.WaitApproved(context.Background(), time.Millisecond); err != nil {
+	if err := c.WaitApproved(context.Background(), time.Millisecond, nil); err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Name != "laptop" || cfg.ProxySecret != proxySecret || cfg.ProxyPort != 8888 || cfg.UnlockHint != exampleHint {
@@ -565,7 +565,7 @@ func TestWaitApprovedSurvivesDroppedConnection(t *testing.T) {
 	e.approved = true
 	e.drops = 3
 	e.mu.Unlock()
-	if err := c.WaitApproved(context.Background(), time.Millisecond); err != nil {
+	if err := c.WaitApproved(context.Background(), time.Millisecond, nil); err != nil {
 		t.Fatalf("WaitApproved = %v after dropped connections", err)
 	}
 	if cfg.Name != "laptop" {
@@ -578,7 +578,7 @@ func TestWaitApprovedSurvivesDroppedConnection(t *testing.T) {
 	e.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- c.WaitApproved(ctx, time.Millisecond) }()
+	go func() { done <- c.WaitApproved(ctx, time.Millisecond, nil) }()
 	waitFor(t, "three dropped polls", func() bool {
 		select {
 		case err := <-done:
@@ -615,7 +615,7 @@ func TestWaitApprovedReturnsOnRefusal(t *testing.T) {
 		e.mu.Lock()
 		e.refuse = status
 		e.mu.Unlock()
-		err = c.WaitApproved(context.Background(), time.Millisecond)
+		err = c.WaitApproved(context.Background(), time.Millisecond, nil)
 		var apiErr *APIError
 		if !errors.As(err, &apiErr) || apiErr.Status != status || apiErr.Pending {
 			t.Fatalf("WaitApproved = %v, want the %d refusal", err, status)
@@ -648,7 +648,7 @@ func TestWaitApprovedValidatesApproval(t *testing.T) {
 		e.mu.Lock()
 		e.approved, e.self = true, bad
 		e.mu.Unlock()
-		if err := c.WaitApproved(context.Background(), time.Millisecond); err == nil {
+		if err := c.WaitApproved(context.Background(), time.Millisecond, nil); err == nil {
 			t.Fatalf("approval %v accepted", bad)
 		}
 		if cfg.Name != "" || cfg.ProxySecret != "" {
@@ -669,7 +669,7 @@ func TestWaitApprovedValidatesApproval(t *testing.T) {
 	e.approved = true
 	e.self = map[string]any{"unlock_hint": "ssh credenza-host\x1b]0;x\x07 credenza serve‮" + strings.Repeat("x", 4096)}
 	e.mu.Unlock()
-	if err := c.WaitApproved(context.Background(), time.Millisecond); err != nil {
+	if err := c.WaitApproved(context.Background(), time.Millisecond, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(cfg.UnlockHint, "ssh credenza-host]0;x credenza serve") || len(cfg.UnlockHint) > maxHint {
@@ -970,5 +970,44 @@ func TestSaveDirSyncFailure(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("directory holds %v (%v), want only client.json", entries, err)
+	}
+}
+
+// TestWaitApprovedNotesFirstFailure: the first network failure of the
+// wait is reported once, with a short cause; later ones are not.
+func TestWaitApprovedNotesFirstFailure(t *testing.T) {
+	e := newEnrollServer(t)
+	cfg, _, _, err := Enroll(context.Background(), e.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.approved = true
+	e.drops = 3
+	e.mu.Unlock()
+	var causes []string
+	if err := c.WaitApproved(context.Background(), time.Millisecond, func(cause string) { causes = append(causes, cause) }); err != nil {
+		t.Fatalf("WaitApproved = %v", err)
+	}
+	if len(causes) != 1 || causes[0] != "EOF" {
+		t.Fatalf("failure notes %q, want one \"EOF\"", causes)
+	}
+
+	cfg, _ = testConfig(t, closedURL(t), pubOf(newKey(t)))
+	if c, err = New(cfg); err != nil {
+		t.Fatal(err)
+	}
+	causes = nil
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := c.WaitApproved(ctx, time.Millisecond, func(cause string) { causes = append(causes, cause) }); !errors.As(err, new(*UnreachableError)) {
+		t.Fatalf("WaitApproved = %v, want the unreachable last attempt", err)
+	}
+	if len(causes) != 1 || causes[0] != "no answer" {
+		t.Fatalf("failure notes %q, want one \"no answer\"", causes)
 	}
 }

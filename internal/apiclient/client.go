@@ -148,16 +148,19 @@ func (c *Client) hint() string {
 // client's configuration. It keeps asking through the pending and the
 // busy answer and through network failures (a dropped connection, a
 // timeout, a credenza restarting), and returns at once any other error
-// answer, a changed server key and an approval that is not valid. When
-// ctx ends first it returns a *WaitEndedError, which matches ctx's error
-// and carries the network failure of the last attempt if that one failed.
-func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
+// answer, a changed server key and an approval that is not valid. A
+// non-nil failing is called once, at the first network failure, with a
+// short cause that holds no secret. When ctx ends first it returns a
+// *WaitEndedError, which matches ctx's error and carries the network
+// failure of the last attempt if that one failed.
+func (c *Client) WaitApproved(ctx context.Context, every time.Duration, failing func(cause string)) error {
 	if every <= 0 {
 		return errors.New("WaitApproved needs a positive interval")
 	}
 	t := time.NewTimer(every)
 	defer t.Stop()
 	var last error
+	noted := false
 	for {
 		var self struct {
 			Name        string `json:"name"`
@@ -187,6 +190,10 @@ func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 		case ctx.Err() != nil:
 			return waitEnded(ctx, last)
 		default:
+			if failing != nil && !noted {
+				noted = true
+				failing(shortCause(err))
+			}
 			last = err
 		}
 		t.Reset(every)
@@ -222,6 +229,19 @@ func (e *WaitEndedError) Unwrap() []error {
 // waitEnded is WaitApproved's error when ctx ends.
 func waitEnded(ctx context.Context, last error) error {
 	return &WaitEndedError{Err: ctx.Err(), Last: last}
+}
+
+// shortCause is a network failure of WaitApproved in a few words: "no
+// answer" for a credenza that refuses connections, else the error without
+// the URL the caller already names.
+func shortCause(err error) string {
+	if errors.As(err, new(*UnreachableError)) {
+		return "no answer"
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		err = inner
+	}
+	return printable(err.Error(), 120)
 }
 
 // checkApproval checks what GET /v1/self sends to an approved client.

@@ -339,3 +339,34 @@ func TestEnrollDirSyncWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestEnrollNotesUnreachable: when the credenza stops during the wait,
+// enroll says so once on stderr and keeps waiting.
+func TestEnrollNotesUnreachable(t *testing.T) {
+	fastEnroll(t)
+	s := startServe(t, setupDir(t))
+	s.ownerSetup(t)
+	path := filepath.Join(privateDir(t), "client.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r := startEnroll(t, ctx, "-config", path, "https://"+s.apiAddr)
+	waitFor(t, "the wait", func() bool { return strings.Contains(r.io.out.String(), "waiting up to") })
+	s.stop()
+	note := regexp.MustCompile(`^credenza: cannot reach https://` + regexp.QuoteMeta(s.apiAddr) +
+		` \([^()\n]+\); still waiting until \d\d:\d\d:\d\d\n$`)
+	waitFor(t, "the note", func() bool { return r.io.errb.String() != "" })
+	time.Sleep(20 * enrollEvery)
+	select {
+	case code := <-r.done:
+		t.Fatalf("enroll ended with %d; stderr %q", code, r.io.errb)
+	default:
+	}
+	if got := r.io.errb.String(); !note.MatchString(got) {
+		t.Fatalf("stderr %q, want one note", got)
+	}
+	cancel()
+	if code := r.wait(t); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+}

@@ -71,7 +71,12 @@ func (c *cli) enroll(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, enrollTimeout)
 	defer cancel()
-	if err := client.WaitApproved(ctx, enrollEvery); err != nil {
+	until, _ := ctx.Deadline()
+	failing := func(cause string) {
+		fmt.Fprintf(c.e.stderr, "credenza: cannot reach %s (%s); still waiting until %s\n",
+			cfg.URL, cause, until.Format("15:04:05"))
+	}
+	if err := client.WaitApproved(ctx, enrollEvery, failing); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && c.ctx.Err() == nil {
 			return c.fail(notApproved(err))
 		}
