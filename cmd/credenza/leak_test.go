@@ -46,12 +46,12 @@ func TestSecretNeverLeaks(t *testing.T) {
 	}{
 		{[]string{passCanary, passCanary}, []string{"init", "-dir", dir}},
 		{[]string{passCanary}, []string{"ca", "init", "-dir", dir, "-domains", "example.com"}},
-		{[]string{passCanary}, []string{"secret", "list", "-dir", dir}},
+		{[]string{passCanary}, []string{"ca-cert", "-dir", dir}},
 	} {
 		f := credenza(t, 0, s.answers, s.args...)
 		logs = append(logs, f.out.String(), f.errb.String())
 	}
-	f := credenza(t, 1, []string{"wrong " + passCanary}, "secret", "list", "-dir", dir)
+	f := credenza(t, 1, []string{"wrong " + passCanary}, "ca-cert", "-dir", dir)
 	logs = append(logs, f.out.String(), f.errb.String())
 
 	up := newUpstream(t)
@@ -66,8 +66,21 @@ func TestSecretNeverLeaks(t *testing.T) {
 			t.Fatalf("%s %s: status %d, want %d; body %s", method, path, code, want, out)
 		}
 	}
-	static := map[string]any{"value": valCanary, "hosts": []string{"api.example.com"}, "header": "Authorization"}
-	admin(http.StatusNoContent, "PUT", "/v1/admin/secrets/example-token", static)
+	// The owner verbs: the value goes in by a pipe, a failed replace
+	// carries a bad value, and nothing of either reaches their output.
+	for _, c := range []struct {
+		want  int
+		stdin string
+		args  []string
+	}{
+		{0, valCanary + "\n", []string{"secret", "add", "-dir", dir, "-host", "api.example.com", "example-token"}},
+		{1, valCanary + "\n", []string{"secret", "add", "-dir", dir, "-host", "api.example.org", "other-token"}},
+		{1, badCanary + "\x00\n", []string{"secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token"}},
+		{0, "", []string{"secret", "list", "-dir", dir}},
+	} {
+		f := credenzaIn(t, c.want, c.stdin, c.args...)
+		logs = append(logs, f.out.String(), f.errb.String())
+	}
 	admin(http.StatusNoContent, "PUT", "/v1/admin/scopes/laptop-dev", exampleScope)
 	s.renewableSetup(t)
 	admin(http.StatusNoContent, "PUT", "/v1/admin/scopes/both", map[string]any{"grants": []map[string]any{
@@ -75,6 +88,14 @@ func TestSecretNeverLeaks(t *testing.T) {
 	}})
 	laptop := s.enroll(t, "laptop", map[string]any{"perms": []string{"mint", "proxy"}, "mint": []string{"both"}})
 	secrets = append(secrets, laptop.proxySecret)
+	for _, args := range [][]string{
+		{"client", "list", "-dir", dir},
+		{"scope", "show", "-dir", dir, "both"},
+		{"ca-cert", "-dir", dir},
+	} {
+		f := credenzaIn(t, 0, "", args...)
+		logs = append(logs, f.out.String(), f.errb.String())
+	}
 
 	toks := laptop.lease(t, "both")
 	for _, v := range toks {

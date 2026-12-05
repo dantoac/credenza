@@ -582,6 +582,11 @@ func TestServeRefusesSecondServe(t *testing.T) {
 	if !strings.Contains(sio.errb.String(), "another credenza serve is running") {
 		t.Fatalf("stderr %q", sio.errb)
 	}
+	// Refused before the prompt: a second serve waiting for a passphrase
+	// would hold the store lock and stop the first one's saves.
+	if n := sio.prompts.Load(); n != 0 {
+		t.Fatalf("second serve prompted %d times", n)
+	}
 	s.adminOK(t, "GET", "/v1/admin/secrets", nil)
 }
 

@@ -134,6 +134,24 @@ func (c *cli) serve(args []string) int {
 		}
 		return c.fail(err)
 	}
+	// The store lock is held from before the store is loaded until the
+	// listeners are up: an offline writer (passwd, ca init) either runs
+	// before this load, or finds the lock held, or finds the admin socket
+	// under the lock and refuses. No offline change can land between the
+	// load and the live view. The unlock is idempotent; it runs again on
+	// the early returns.
+	unlockStore, err := store.Lock(storeFile)
+	if err != nil {
+		return c.fail(err)
+	}
+	defer unlockStore()
+	// A serve already running is refused before the prompt: one waiting
+	// for a passphrase holds the lock, which the running serve needs for
+	// every save.
+	adminSocket := filepath.Join(f.dir, "run", "admin.sock")
+	if serving(adminSocket) {
+		return c.fail(fmt.Errorf("another credenza serve is running on %s", adminSocket))
+	}
 	// store.Load validates the data, which also fills each grant's TTL.
 	// A credenza 2 store fails here with store.ErrLegacy, whose text
 	// says to run credenza migrate.
@@ -167,12 +185,13 @@ func (c *cli) serve(args []string) int {
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(stdlibSink{errLog})
 	warnNotAppendOnly(errLog, auditPath)
-	adminSocket := filepath.Join(f.dir, "run", "admin.sock")
-	adminLn, proxyLn, apiLn, err := c.listen(storeFile, adminSocket, f.proxyListen, f.apiListen)
+	adminLn, proxyLn, apiLn, err := c.listen(adminSocket, f.proxyListen, f.apiListen)
 	if err != nil {
 		auditLog.Close()
 		return c.fail(err)
 	}
+	// From here the live state takes the lock for each save.
+	unlockStore()
 	proxyAddr, apiAddr := proxyLn.Addr().String(), apiLn.Addr().String()
 	_, portText, _ := net.SplitHostPort(proxyAddr)
 	proxyPort, _ := strconv.Atoi(portText)
@@ -374,18 +393,14 @@ func (c *cli) unlockServe(path string) (*store.Data, []byte, error) {
 }
 
 // listen opens the admin socket and the proxy and API listeners. The
-// store lock covers the socket's stale check, so two serves cannot both
-// decide the socket is stale; a running serve is refused by that check.
-func (c *cli) listen(storeFile, adminSocket, proxyAddr, apiAddr string) (adminLn, proxyLn, apiLn net.Listener, err error) {
+// caller holds the store lock, which covers the socket's stale check, so
+// two serves cannot both decide the socket is stale; a running serve is
+// refused by that check.
+func (c *cli) listen(adminSocket, proxyAddr, apiAddr string) (adminLn, proxyLn, apiLn net.Listener, err error) {
 	// A Ctrl-C after the last prompt still stops before listening.
 	if c.ctx.Err() != nil {
 		return nil, nil, nil, errInterrupted
 	}
-	unlock, err := store.Lock(storeFile)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer unlock()
 	adminLn, err = listenUnix(adminSocket)
 	if err != nil {
 		return nil, nil, nil, err

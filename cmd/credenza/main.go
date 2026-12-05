@@ -24,6 +24,7 @@ var version = "dev" // set with -ldflags "-X main.version=..."
 // env is everything run needs from the process, so tests can replace it.
 type env struct {
 	stdin          io.Reader
+	stdinTerminal  bool // stdin is a terminal: a secret value is read without echo
 	stdout, stderr io.Writer
 	readSecret     func(ctx context.Context, prompt string) (string, error) // tty.New(os.Stdin, os.Stderr).Read in main
 	getenv         func(string) string
@@ -43,7 +44,7 @@ const (
 
 const defaultDir = "/srv/credenza"
 
-const usageLine = "credenza init | secret add|rm|list | ca init | ca-cert | passwd | serve | migrate | client | scope | enroll | run | version [-dir <dir>]"
+const usageLine = "credenza init | secret add|rm|list | scope set|rm|list|show | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | serve | migrate | enroll | run | version [-dir <dir>]"
 
 func main() {
 	// Installed before any prompt, so Ctrl-C at a prompt restores echo
@@ -53,9 +54,10 @@ func main() {
 	// Ctrl-C kills a process busy in the key derivation.
 	context.AfterFunc(ctx, stop)
 	e := env{
-		stdin:  os.Stdin,
-		stdout: os.Stdout,
-		stderr: os.Stderr,
+		stdin:         os.Stdin,
+		stdinTerminal: isTerminal(os.Stdin),
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
 		// One Hidden per process: a new one per prompt would lose input
 		// buffered by the previous one.
 		readSecret: tty.New(os.Stdin, os.Stderr).Read,
@@ -94,7 +96,11 @@ func run(ctx context.Context, args []string, e env) int {
 		return c.passwd(rest)
 	case "serve":
 		return c.serve(rest)
-	case "migrate", "client", "scope", "enroll", "run":
+	case "scope":
+		return c.scope(rest)
+	case "client":
+		return c.client(rest)
+	case "migrate", "enroll", "run":
 		return c.fail(fmt.Errorf("%s is not available in this build", cmd))
 	case "version":
 		return c.version(rest)
@@ -105,6 +111,12 @@ func run(ctx context.Context, args []string, e env) int {
 		// Not quoted: it may be a value pasted in the wrong place.
 		return usage(e, "unknown command", usageLine)
 	}
+}
+
+// isTerminal reports whether f is a character device, as a terminal is.
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // usage prints one line with the reason and the command syntax, and
