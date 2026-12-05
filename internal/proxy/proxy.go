@@ -57,7 +57,12 @@ type Config struct {
 	// Client returns the current record of a client; nil denies every
 	// client. It is called on every CONNECT and on every request in a
 	// tunnel, so a change to a record applies from the next request.
-	Client             func(name string) (client.Client, bool)
+	Client func(name string) (client.Client, bool)
+	// Profile returns the profile of a renewable secret in the current
+	// view, false for a static or unknown secret. nil means no profiles:
+	// no host is intercepted for agent refresh.
+	Profile func(secret string) (policy.Profile, bool)
+
 	Upstream           http.RoundTripper // nil means NewUpstream()
 	ErrorLog           *log.Logger       // operational log; never receives header values
 	Now                func() time.Time  // nil means time.Now; drives the unaudited-deny rate limit
@@ -212,7 +217,8 @@ func New(cfg Config) *Handler {
 // ServeHTTP serves the CONNECT requests of the outer server, in order:
 // Proxy-Authorization (a 407 challenge on failure, counted, connection
 // kept open for the repeated CONNECT), the client's connection quota, the
-// port and the host. A host allowed by a token the client may present is
+// port and the host. A host allowed by a token the client may present, or
+// the refresh host of one of its renewable secrets (refreshHost), is
 // intercepted. Other hosts need the client's direct access permission.
 //
 // net/http closes a connection after any answer to a CONNECT, so every
@@ -311,7 +317,9 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 		writeDeny(conn, http.StatusForbidden, reason)
 		return
 	}
-	tokenHost := h.cfg.Tokens.HostAllowedFor(name, host)
+	// A refresh host is intercepted before direct access is considered,
+	// so an agent's own refresh never reaches the real server.
+	tokenHost := h.cfg.Tokens.HostAllowedFor(name, host) || h.refreshHost(name, host)
 	if !tokenHost {
 		if current.Direct {
 			h.serveDirect(ctx, lc, br, ev)
@@ -475,6 +483,9 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only a WebSocket opening may upgrade; it goes through every check
 	// below like any other request, credential rewrite included.
 	kind, upgrade := upgradeKind(r.Header)
+	if t.agentRefresh(w, r, ev, rec, upgrade) {
+		return
+	}
 	websocket := upgrade && kind == "websocket" && r.Method == http.MethodGet
 	if upgrade && !websocket {
 		t.deny(w, ev, reasonUpgrade)

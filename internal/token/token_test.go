@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -978,5 +979,27 @@ func TestSecretLive(t *testing.T) {
 	c.Set(t0.Add(ghGrant().TTL))
 	if r.SecretLive("gh-app") {
 		t.Fatal("SecretLive with an expired lease = true")
+	}
+}
+
+func TestSecretsFor(t *testing.T) {
+	c := &clock{now: t0}
+	r := NewRegistry(c.Now)
+	lease, _ := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	if got := r.SecretsFor("worker-1"); !slices.Equal(got, []string{"api-key", "gh-app"}) {
+		t.Fatalf("SecretsFor(worker-1) = %q, want [api-key gh-app]", got)
+	}
+	if got := r.SecretsFor("laptop"); len(got) != 0 {
+		t.Fatalf("SecretsFor(laptop) = %q, want none: the owner is not a presenter", got)
+	}
+	c.Set(t0.Add(ghGrant().TTL))
+	if got := r.SecretsFor("worker-1"); !slices.Equal(got, []string{"api-key"}) {
+		t.Fatalf("SecretsFor(worker-1) after gh-app expired = %q, want [api-key]", got)
+	}
+	if _, err := r.Revoke(lease, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.SecretsFor("worker-1"); len(got) != 0 {
+		t.Fatalf("SecretsFor(worker-1) after Revoke = %q, want none", got)
 	}
 }

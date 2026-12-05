@@ -497,6 +497,24 @@ func (r *Registry) SecretLive(secret string) bool {
 	return false
 }
 
+// SecretsFor returns the names of the secrets of the live tokens that
+// presenter may present, sorted, each once. It reads the presenter list
+// alone, not the presenter's Accept list; the proxy's agent refresh
+// interception keys on it that way on purpose, so it fails closed.
+func (r *Registry) SecretsFor(presenter string) []string {
+	now := r.now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var names []string
+	for _, e := range r.byToken {
+		if now.Before(e.expires) && slices.Contains(e.lease.presenters, presenter) && !slices.Contains(names, e.secret) {
+			names = append(names, e.secret)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // HostAllowed reports whether some live token has a rule for host.
 func (r *Registry) HostAllowed(host string) bool {
 	return r.hostAllowed(func(*lease) bool { return true }, host)
