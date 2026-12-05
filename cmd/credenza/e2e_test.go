@@ -117,9 +117,10 @@ func TestE2EBackendFlow(t *testing.T) {
 	if code, out := backend.do(t, "PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/app": exampleScope}}); code != http.StatusOK {
 		t.Fatalf("PUT /v1/scopes: status %d, body %s", code, out)
 	}
-	// A client may mint only scopes that exist: the owner names it once
-	// the backend created it.
-	credenzaIn(t, 0, "", "client", "set", "-dir", dir, "-mint", "pool/app", "worker-1")
+	// The scopes a client sets join its own mint list.
+	if mint, _ := s.clients(t)["worker-1"]["mint"].([]any); len(mint) != 1 || mint[0] != "pool/app" {
+		t.Fatalf("worker-1 mints %v after PUT /v1/scopes, want [pool/app]", mint)
+	}
 	code, out := backend.do(t, "PUT", "/v1/hosts", map[string]any{"hosts": []any{map[string]any{"name": "pool-1"}}})
 	var hosts struct {
 		Created map[string]string `json:"created"`
