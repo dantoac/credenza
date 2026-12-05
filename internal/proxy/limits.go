@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"sync"
@@ -11,11 +12,15 @@ import (
 )
 
 const (
-	defaultMaxConns      = 256
-	defaultMaxConnsPerIP = 32
-	// Audited denies per client IP: a sustained rate and a burst. At
-	// 1/s a looping client adds at most about 60 MB a day of deny lines
-	// (up to about 700 bytes each), not gigabytes.
+	defaultMaxConns       = 256
+	defaultMaxUnauth      = 64
+	defaultMaxUnauthPerIP = 8
+	defaultClientConns    = 32
+	defaultUnauthLifetime = 30 * time.Second
+	// Audited denies per client (by name once authenticated, by IP
+	// before): a sustained rate and a burst. At 1/s a looping client adds
+	// at most about 60 MB a day of deny lines (up to about 700 bytes
+	// each), not gigabytes.
 	denyRate         = 1 // per second
 	defaultDenyBurst = 200
 	// maxDenyBuckets bounds the limiter's memory; full buckets are dropped
@@ -26,21 +31,19 @@ const (
 )
 
 // Listener wraps the proxy's TCP listener. Accept closes a connection at
-// once, before reading a byte, when its address is outside Clients
-// (counted as a client deny) or when it would pass MaxConns in total or
-// MaxConnsPerIP from one address (counted as conn-limit). A hijacked
-// tunnel holds its slot until it closes.
+// once, before reading a byte, when it would pass MaxConns in total,
+// MaxUnauth unauthenticated or MaxUnauthPerIP unauthenticated from one
+// address, or one IPv6 /64 (counted as conn-limit). A new connection is unauthenticated
+// until a CONNECT on it passes Proxy-Authorization; then it moves to its
+// client's quota. One still unauthenticated after the unauthenticated
+// lifetime is closed. A hijacked tunnel holds its slot until it closes.
 func (h *Handler) Listener(ln net.Listener) net.Listener {
-	return &limitListener{Listener: ln, h: h, perIP: map[netip.Addr]int{}}
+	return &limitListener{Listener: ln, h: h}
 }
 
 type limitListener struct {
 	net.Listener
 	h *Handler
-
-	mu    sync.Mutex
-	total int
-	perIP map[netip.Addr]int
 }
 
 func (l *limitListener) Accept() (net.Conn, error) {
@@ -49,52 +52,206 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		addr, ok := clientAddr(c.RemoteAddr().String(), l.h.cfg.Clients)
-		if !ok {
-			l.h.count(reasonClient)
-			c.Close()
-			continue
-		}
-		if !l.acquire(addr) {
+		addr, ok := remoteAddr(c.RemoteAddr().String())
+		if !ok || !l.h.conns.acquire(addr, l.h.cfg) {
 			l.h.count(reasonConnLimit)
 			c.Close()
 			continue
 		}
-		return &limitConn{Conn: c, release: func() { l.release(addr) }}, nil
+		return l.h.conns.track(c, addr), nil
 	}
 }
 
-func (l *limitListener) acquire(addr netip.Addr) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.total >= l.h.cfg.MaxConns || l.perIP[addr] >= l.h.cfg.MaxConnsPerIP {
+// connTable counts the open connections of every listener of a Handler.
+// Its mutex also guards the client, closed, expired and timer fields of
+// every limitConn.
+type connTable struct {
+	mu          sync.Mutex
+	lifetime    time.Duration // unauthenticated lifetime
+	total       int
+	unauth      int
+	unauthPerIP map[netip.Prefix]int
+	byClient    map[string]map[*limitConn]struct{}
+}
+
+func newConnTable() *connTable {
+	return &connTable{
+		lifetime:    defaultUnauthLifetime,
+		unauthPerIP: map[netip.Prefix]int{}, byClient: map[string]map[*limitConn]struct{}{},
+	}
+}
+
+// setLifetime changes the unauthenticated lifetime of connections
+// accepted from now on.
+func (t *connTable) setLifetime(d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lifetime = d
+}
+
+// track wraps a connection that acquire admitted and arms its
+// unauthenticated lifetime. The timer is assigned under t.mu, which its
+// callback takes first, so the callback never sees the field unset.
+func (t *connTable) track(c net.Conn, addr netip.Addr) *limitConn {
+	lc := &limitConn{Conn: c, table: t, addr: addr}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lc.timer = time.AfterFunc(t.lifetime, lc.expireUnauth)
+	return lc
+}
+
+// promoteResult is the outcome of promote.
+type promoteResult int
+
+const (
+	promoted  promoteResult = iota
+	quotaFull               // the client's quota is full
+	connGone                // closed, expired or already promoted
+)
+
+func (r promoteResult) String() string {
+	switch r {
+	case promoted:
+		return "promoted"
+	case quotaFull:
+		return "quotaFull"
+	}
+	return "connGone"
+}
+
+// expire marks c expired when it is still unauthenticated, so promote
+// refuses it, and reports whether the caller must close it.
+func (t *connTable) expire(c *limitConn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.client != "" || c.closed {
 		return false
 	}
-	l.total++
-	l.perIP[addr]++
+	c.expired = true
 	return true
 }
 
-func (l *limitListener) release(addr netip.Addr) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.total--
-	if l.perIP[addr]--; l.perIP[addr] <= 0 {
-		delete(l.perIP, addr)
+// acquire takes a total and an unauthenticated slot for a new connection
+// from addr; the per-address count is per unauthKey.
+func (t *connTable) acquire(addr netip.Addr, cfg Config) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := unauthKey(addr)
+	if t.total >= cfg.MaxConns || t.unauth >= cfg.MaxUnauth || t.unauthPerIP[key] >= cfg.MaxUnauthPerIP {
+		return false
+	}
+	t.total++
+	t.unauth++
+	t.unauthPerIP[key]++
+	return true
+}
+
+// promote moves c from the unauthenticated quota to the quota of client
+// name, which holds at most limit connections. It fails, leaving c where
+// it was, when c is closed, expired or already promoted (connGone) or
+// that quota is full (quotaFull).
+func (t *connTable) promote(c *limitConn, name string, limit int) promoteResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.closed || c.expired || c.client != "" {
+		return connGone
+	}
+	if len(t.byClient[name]) >= limit {
+		return quotaFull
+	}
+	t.dropUnauth(c.addr)
+	c.client = name
+	if t.byClient[name] == nil {
+		t.byClient[name] = map[*limitConn]struct{}{}
+	}
+	t.byClient[name][c] = struct{}{}
+	c.timer.Stop()
+	return promoted
+}
+
+// release frees the slots of a closed connection.
+func (t *connTable) release(c *limitConn) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c.closed = true
+	c.timer.Stop()
+	t.total--
+	if c.client == "" {
+		t.dropUnauth(c.addr)
+		return
+	}
+	delete(t.byClient[c.client], c)
+	if len(t.byClient[c.client]) == 0 {
+		delete(t.byClient, c.client)
 	}
 }
 
-// limitConn frees its listener slot on the first Close.
+// dropUnauth frees one unauthenticated slot of addr. t.mu must be held.
+func (t *connTable) dropUnauth(addr netip.Addr) {
+	key := unauthKey(addr)
+	t.unauth--
+	if t.unauthPerIP[key]--; t.unauthPerIP[key] <= 0 {
+		delete(t.unauthPerIP, key)
+	}
+}
+
+// unauthKey is what MaxUnauthPerIP counts: the address for IPv4, its /64
+// for IPv6, since one host commonly holds a whole /64.
+func unauthKey(a netip.Addr) netip.Prefix {
+	if a.Is4() {
+		return netip.PrefixFrom(a, 32)
+	}
+	p, _ := a.Prefix(64)
+	return p
+}
+
+// closeClient closes every open connection of client name.
+func (t *connTable) closeClient(name string) {
+	t.mu.Lock()
+	conns := make([]*limitConn, 0, len(t.byClient[name]))
+	for c := range t.byClient[name] {
+		conns = append(conns, c)
+	}
+	t.mu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
+}
+
+// CloseClient closes every open connection of client name at once, its
+// tunnels and the requests streaming through them included. It satisfies
+// service.ConnCloser.
+func (h *Handler) CloseClient(name string) {
+	h.conns.closeClient(name)
+}
+
+// limitConn frees its slots on the first Close. client is set when a
+// CONNECT on it authenticates, expired when its unauthenticated lifetime
+// ends first, closed when it is released. Those and timer are guarded by
+// table.mu.
 type limitConn struct {
 	net.Conn
+	table   *connTable
+	addr    netip.Addr
 	once    sync.Once
-	release func()
+	timer   *time.Timer
+	client  string
+	expired bool
+	closed  bool
 }
 
 func (c *limitConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	c.once.Do(func() { c.table.release(c) })
 	return err
+}
+
+// expireUnauth closes c when it is still unauthenticated. It is marked
+// expired first, so a promote racing with the close fails.
+func (c *limitConn) expireUnauth() {
+	if c.table.expire(c) {
+		c.Close()
+	}
 }
 
 // CloseWrite keeps the half-close net/http uses before closing a
@@ -104,6 +261,22 @@ func (c *limitConn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return nil
+}
+
+type connKey struct{}
+
+// connContext stores the *limitConn of a connection in its context, so
+// the handler can move it to its client's quota.
+func connContext(ctx context.Context, c net.Conn) context.Context {
+	if lc, ok := c.(*limitConn); ok {
+		return context.WithValue(ctx, connKey{}, lc)
+	}
+	return ctx
+}
+
+func connOf(ctx context.Context) *limitConn {
+	lc, _ := ctx.Value(connKey{}).(*limitConn)
+	return lc
 }
 
 // denyLimiter is a token bucket per client for audited denies.

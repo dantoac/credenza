@@ -31,6 +31,7 @@ import (
 
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/ca"
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/token"
 )
@@ -105,8 +106,12 @@ type harness struct {
 	caPool    *x509.CertPool
 	broker    *httptest.Server
 	client    *http.Client
+	handler   *Handler
 	ghTok     string
 	clTok     string
+
+	clientsMu sync.Mutex
+	clients   map[string]client.Client
 
 	mu      sync.Mutex
 	last    upstreamRequest
@@ -164,7 +169,17 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	}
 	h.grants, _ = pol.Grants("example/app")
 	h.tokens = token.NewRegistry(h.clock.Now)
-	h.ghTok, h.clTok = h.mint("T1")
+	h.ghTok, h.clTok = h.mint("laptop")
+
+	// laptop presents the tokens of worker-1 and worker-1 those of laptop.
+	h.clients = map[string]client.Client{}
+	for name, accept := range map[string]string{"laptop": "worker-1", "worker-1": "laptop"} {
+		secret, err := client.NewProxySecret()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.clients[name] = client.Client{ProxySecret: secret, Perms: []client.Perm{client.Proxy}, Accept: []string{accept}}
+	}
 
 	h.auditPath = filepath.Join(t.TempDir(), "audit.log")
 	h.audit, err = audit.Open(h.auditPath)
@@ -184,7 +199,7 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 			return v, ok
 		},
 		Audit:    h.audit,
-		Clients:  []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")},
+		Client:   h.lookupClient,
 		Upstream: upstreamTransport,
 		ErrorLog: errLog,
 		Now:      h.clock.Now,
@@ -192,33 +207,72 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	handler := New(cfg)
-	h.broker = httptest.NewUnstartedServer(handler)
-	h.broker.Listener = handler.Listener(h.broker.Listener)
-	ref := NewServer("", handler, errLog)
+	h.handler = New(cfg)
+	h.broker = httptest.NewUnstartedServer(h.handler)
+	h.broker.Listener = h.handler.Listener(h.broker.Listener)
+	ref := NewServer("", h.handler, errLog)
 	h.broker.Config.ReadHeaderTimeout = ref.ReadHeaderTimeout
 	h.broker.Config.MaxHeaderBytes = ref.MaxHeaderBytes
 	h.broker.Config.ErrorLog = ref.ErrorLog
 	h.broker.Config.IdleTimeout = ref.IdleTimeout
+	h.broker.Config.ConnContext = ref.ConnContext
 	h.broker.Start()
 	t.Cleanup(h.broker.Close)
 
-	brokerURL, err := url.Parse(h.broker.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientTransport := &http.Transport{
-		Proxy:           http.ProxyURL(brokerURL),
-		TLSClientConfig: &tls.Config{RootCAs: caPool},
-	}
-	h.client = &http.Client{Transport: clientTransport}
-	t.Cleanup(clientTransport.CloseIdleConnections)
+	h.client = h.clientAs("laptop")
 	return h
 }
 
-// mintSpec is a lease of owner, presented by owner, for scope example/app
-// with grants; each secret is bound to the hosts of its grant's rules.
-func mintSpec(owner string, grants []policy.Grant) token.MintSpec {
+// clientAs returns an HTTP client that goes through the broker as the
+// named proxy client.
+func (h *harness) clientAs(name string) *http.Client {
+	h.t.Helper()
+	brokerURL, err := url.Parse(h.broker.URL)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	brokerURL.User = url.UserPassword(name, h.proxySecret(name))
+	tr := &http.Transport{
+		Proxy:           http.ProxyURL(brokerURL),
+		TLSClientConfig: &tls.Config{RootCAs: h.caPool},
+	}
+	h.t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr}
+}
+
+func (h *harness) lookupClient(name string) (client.Client, bool) {
+	h.clientsMu.Lock()
+	defer h.clientsMu.Unlock()
+	c, ok := h.clients[name]
+	return c, ok
+}
+
+// setClient changes the stored record of name.
+func (h *harness) setClient(name string, change func(*client.Client)) {
+	h.clientsMu.Lock()
+	defer h.clientsMu.Unlock()
+	c := h.clients[name]
+	change(&c)
+	h.clients[name] = c
+}
+
+func (h *harness) proxySecret(name string) string {
+	c, _ := h.lookupClient(name)
+	return c.ProxySecret
+}
+
+// proxyAuthLine is the Proxy-Authorization header line of name.
+func (h *harness) proxyAuthLine(name string) string {
+	return "Proxy-Authorization: " + basic(name, h.proxySecret(name)) + "\r\n"
+}
+
+// mintSpec is a lease of owner for scope example/app with grants,
+// presented by presenters (owner when none); each secret is bound to the
+// hosts of its grant's rules.
+func mintSpec(owner string, grants []policy.Grant, presenters ...string) token.MintSpec {
+	if len(presenters) == 0 {
+		presenters = []string{owner}
+	}
 	bindings := map[string]policy.Binding{}
 	for _, g := range grants {
 		b := bindings[g.Secret]
@@ -231,16 +285,22 @@ func mintSpec(owner string, grants []policy.Grant) token.MintSpec {
 		bindings[g.Secret] = b
 	}
 	return token.MintSpec{
-		Owner: owner, Scope: "example/app", Presenters: []string{owner},
+		Owner: owner, Scope: "example/app", Presenters: presenters,
 		Grants: grants, Bindings: bindings,
 	}
 }
 
 // mint returns the GH_TOKEN and CLAUDE_CODE_OAUTH_TOKEN tokens of a new
-// lease owned by owner.
+// lease owned and presented by owner.
 func (h *harness) mint(owner string) (gh, cl string) {
 	h.t.Helper()
-	_, _, issued, err := h.tokens.Mint(mintSpec(owner, h.grants))
+	return h.mintFor(owner, owner)
+}
+
+// mintFor is mint for a lease of owner presented by presenter.
+func (h *harness) mintFor(owner, presenter string) (gh, cl string) {
+	h.t.Helper()
+	_, _, issued, err := h.tokens.Mint(mintSpec(owner, h.grants, presenter))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -362,15 +422,25 @@ func (h *harness) lastAudit() audit.Event {
 	return events[len(events)-1]
 }
 
-// rawConnect writes a CONNECT for target with extra header lines and
-// returns the conn, its reader and the broker's response.
+// rawConnect writes a CONNECT for target as laptop with extra header lines
+// and returns the conn, its reader and the broker's response.
 func (h *harness) rawConnect(target, extra string) (net.Conn, *bufio.Reader, *http.Response) {
+	h.t.Helper()
+	return h.rawConnectAs("laptop", target, extra)
+}
+
+// rawConnectAs is rawConnect as the named client; an empty name sends no
+// Proxy-Authorization.
+func (h *harness) rawConnectAs(name, target, extra string) (net.Conn, *bufio.Reader, *http.Response) {
 	h.t.Helper()
 	conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	h.t.Cleanup(func() { conn.Close() })
+	if name != "" {
+		extra = h.proxyAuthLine(name) + extra
+	}
 	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, extra)
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
@@ -386,9 +456,20 @@ func (h *harness) tunnel(host, sni string) (*tls.Conn, error) {
 	return h.tunnelConfig(host, &tls.Config{ServerName: sni, RootCAs: h.caPool})
 }
 
+// tunnelAs is tunnel as the named client, with SNI host.
+func (h *harness) tunnelAs(name, host string) (*tls.Conn, error) {
+	h.t.Helper()
+	return h.tunnelConfigAs(name, host, &tls.Config{ServerName: host, RootCAs: h.caPool})
+}
+
 func (h *harness) tunnelConfig(host string, cfg *tls.Config) (*tls.Conn, error) {
 	h.t.Helper()
-	conn, br, resp := h.rawConnect(host+":443", "")
+	return h.tunnelConfigAs("laptop", host, cfg)
+}
+
+func (h *harness) tunnelConfigAs(name, host string, cfg *tls.Config) (*tls.Conn, error) {
+	h.t.Helper()
+	conn, br, resp := h.rawConnectAs(name, host+":443", "")
 	if resp.StatusCode != http.StatusOK {
 		h.t.Fatalf("CONNECT %s: status %d", host, resp.StatusCode)
 	}
@@ -508,18 +589,18 @@ func TestProxyDenies(t *testing.T) {
 		{"claude token on github", "GET", "https://api.github.com/repos/example/app/pulls", "",
 			func(h *harness) string { return "Bearer " + h.clTok }, nil, "scope"},
 		{"unknown token", "GET", "https://api.github.com/repos/example/app/pulls", "",
-			func(h *harness) string { return "token fbt_nope" }, nil, "token"},
+			func(h *harness) string { return "token crz_nope" }, nil, "token"},
 		{"revoked token", "GET", "https://api.github.com/repos/example/app/pulls", "",
 			func(h *harness) string {
-				tok, _ := h.mint("T9")
-				h.tokens.RevokeOwner("T9")
+				tok, _ := h.mint("worker-1")
+				h.tokens.RevokeOwner("worker-1")
 				return "token " + tok
 			}, nil, "token"},
 		{"expired token", "GET", "https://api.github.com/repos/example/app/pulls", "",
 			func(h *harness) string {
 				old := h.ghTok
 				h.clock.Advance(9 * time.Hour)
-				h.mint("T2")
+				h.mint("laptop") // keeps a live token for the host
 				return "token " + old
 			}, nil, "token"},
 		{"two Authorization headers", "GET", "https://api.github.com/repos/example/app/pulls", "", nil,
@@ -575,32 +656,27 @@ func TestProxyNoAuthorizationGets401(t *testing.T) {
 
 func TestProxyConnectRules(t *testing.T) {
 	cases := []struct {
-		name    string
-		clients []netip.Prefix // nil keeps the harness default
-		raw     string
-		reason  string // audit reason; empty means no new audit line
-		errLog  string // expected in ErrorLog when reason is empty
+		name   string
+		raw    string
+		reason string // audit reason; empty means no new audit line
+		errLog string // expected in ErrorLog when reason is empty
 	}{
-		{"port 80", nil, "CONNECT api.github.com:80 HTTP/1.1\r\nHost: api.github.com:80\r\n\r\n", "port", ""},
-		{"no token for host", nil, "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n", "host", ""},
-		{"IP literal", nil, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n", "port", ""},
-		{"absolute URI", nil,
+		{"port 80", "CONNECT api.github.com:80 HTTP/1.1\r\nHost: api.github.com:80\r\n\r\n", "port", ""},
+		{"no token for host", "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n", "host", ""},
+		{"IP literal", "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n", "port", ""},
+		{"absolute URI",
 			"POST https://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 0\r\n\r\n",
 			"", "not-connect 1"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			h := newHarness(t, func(cfg *Config) {
-				if c.clients != nil {
-					cfg.Clients = c.clients
-				}
-			})
+			h := newHarness(t)
 			conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			io.WriteString(conn, c.raw)
+			io.WriteString(conn, withProxyAuth(h, c.raw))
 			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 			if err != nil {
 				t.Fatal(err)
@@ -630,27 +706,22 @@ func TestProxyConnectRules(t *testing.T) {
 // connection, so a peer cannot keep idle keep-alive connections open.
 func TestProxyOuterDenyClosesConn(t *testing.T) {
 	cases := []struct {
-		name    string
-		clients []netip.Prefix
-		raw     string
+		name string
+		raw  string
 	}{
-		{"not-connect", nil, "GET http://api.anthropic.com/ HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n"},
-		{"port", nil, "CONNECT api.github.com:80 HTTP/1.1\r\nHost: api.github.com:80\r\n\r\n"},
-		{"host", nil, "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n"},
+		{"not-connect", "GET http://api.anthropic.com/ HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n"},
+		{"port", "CONNECT api.github.com:80 HTTP/1.1\r\nHost: api.github.com:80\r\n\r\n"},
+		{"host", "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			h := newHarness(t, func(cfg *Config) {
-				if c.clients != nil {
-					cfg.Clients = c.clients
-				}
-			})
+			h := newHarness(t)
 			conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			io.WriteString(conn, c.raw)
+			io.WriteString(conn, withProxyAuth(h, c.raw))
 			br := bufio.NewReader(conn)
 			resp, err := http.ReadResponse(br, nil)
 			if err != nil {
@@ -677,25 +748,33 @@ func TestNewServerTimeouts(t *testing.T) {
 	}
 }
 
-func TestClientAllowed(t *testing.T) {
-	v4 := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
-	v6 := []netip.Prefix{netip.MustParsePrefix("::1/128")}
+// withProxyAuth adds laptop's Proxy-Authorization to a raw request head.
+func withProxyAuth(h *harness, raw string) string {
+	head, body, _ := strings.Cut(raw, "\r\n\r\n")
+	return head + "\r\n" + h.proxyAuthLine("laptop") + "\r\n" + body
+}
+
+func TestRemoteAddr(t *testing.T) {
 	cases := []struct {
-		addr    string
-		clients []netip.Prefix
-		want    bool
+		in   string
+		want string // empty: not parsed
 	}{
-		{"[::ffff:127.0.0.1]:5000", v4, true},
-		{"127.0.0.1:5000", v4, true},
-		{"[::1]:5000", v6, true},
-		{"10.1.2.3:1", v4, false},
-		{"garbage", v4, false},
-		{"127.0.0.1:5000", nil, false},
-		{"[fe80::1%en0]:5000", []netip.Prefix{netip.MustParsePrefix("fe80::/10")}, true},
+		{"[::ffff:127.0.0.1]:5000", "127.0.0.1"},
+		{"127.0.0.1:5000", "127.0.0.1"},
+		{"[::1]:5000", "::1"},
+		{"[fe80::1%en0]:5000", "fe80::1"},
+		{"garbage", ""},
 	}
 	for _, c := range cases {
-		if got := clientAllowed(c.addr, c.clients); got != c.want {
-			t.Errorf("clientAllowed(%q, %v) = %v, want %v", c.addr, c.clients, got, c.want)
+		got, ok := remoteAddr(c.in)
+		if c.want == "" {
+			if ok {
+				t.Errorf("remoteAddr(%q) = %v, want no address", c.in, got)
+			}
+			continue
+		}
+		if !ok || got != netip.MustParseAddr(c.want) {
+			t.Errorf("remoteAddr(%q) = %v, %v; want %s", c.in, got, ok, c.want)
 		}
 	}
 }
@@ -799,7 +878,7 @@ func TestProxyClientHelloWithConnect(t *testing.T) {
 	defer conn.Close()
 	tc := tls.Client(&connectThenTLS{
 		Conn:    conn,
-		connect: []byte("CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n"),
+		connect: []byte(withProxyAuth(h, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")),
 		br:      bufio.NewReader(conn),
 	},
 		&tls.Config{ServerName: "api.github.com", RootCAs: h.caPool})
