@@ -26,7 +26,7 @@ func TestProxyListenerTLSOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	io.WriteString(conn, withProxyAuth(h, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n"))
+	io.WriteString(conn, withProxyAuth(h, "CONNECT repo.example.com:443 HTTP/1.1\r\nHost: repo.example.com:443\r\n\r\n"))
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	got, err := io.ReadAll(conn)
 	if err != nil {
@@ -39,7 +39,7 @@ func TestProxyListenerTLSOnly(t *testing.T) {
 		t.Errorf("audit events %+v after a clear-text CONNECT, want none", ev)
 	}
 
-	_, _, resp := h.rawConnect("api.github.com:443", "")
+	_, _, resp := h.rawConnect("repo.example.com:443", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT over TLS: status %d, want 200", resp.StatusCode)
 	}
@@ -50,7 +50,7 @@ func TestProxyListenerTLSOnly(t *testing.T) {
 // authenticates, as git does.
 func TestProxyListener407OverTLS(t *testing.T) {
 	h := newHarness(t)
-	conn, br, resp := h.rawConnectAs("", "api.github.com:443", "")
+	conn, br, resp := h.rawConnectAs("", "repo.example.com:443", "")
 	if _, ok := conn.(*tls.Conn); !ok {
 		t.Fatalf("connection is %T, want *tls.Conn", conn)
 	}
@@ -60,7 +60,7 @@ func TestProxyListener407OverTLS(t *testing.T) {
 		t.Fatalf("status %d Proxy-Authenticate %q close %v, want 407, a Basic challenge, connection kept",
 			resp.StatusCode, resp.Header.Get("Proxy-Authenticate"), resp.Close)
 	}
-	fmt.Fprintf(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n%s\r\n", h.proxyAuthLine("laptop"))
+	fmt.Fprintf(conn, "CONNECT repo.example.com:443 HTTP/1.1\r\nHost: repo.example.com:443\r\n%s\r\n", h.proxyAuthLine("laptop"))
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +112,7 @@ func TestProxyTLSHandshakeErrorCounted(t *testing.T) {
 // TLS listener.
 func TestProxyCloseClientTLS(t *testing.T) {
 	h := newHarness(t)
-	conn, br, resp := h.rawConnect("api.github.com:443", "")
+	conn, br, resp := h.rawConnect("repo.example.com:443", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT: status %d", resp.StatusCode)
 	}

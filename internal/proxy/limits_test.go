@@ -252,12 +252,12 @@ func TestUnauthLimitPerIP(t *testing.T) {
 	conns[0].SetReadDeadline(time.Time{})
 	// An authenticated connection leaves the quota: a new one gets in.
 	first := tls.Client(conns[0], &tls.Config{ServerName: proxyHost, RootCAs: h.proxyPool})
-	io.WriteString(first, withProxyAuth(h, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n"))
+	io.WriteString(first, withProxyAuth(h, "CONNECT repo.example.com:443 HTTP/1.1\r\nHost: repo.example.com:443\r\n\r\n"))
 	resp, err := http.ReadResponse(bufio.NewReader(first), &http.Request{Method: http.MethodConnect})
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT on the first connection: %v %v", resp, err)
 	}
-	if _, _, resp := h.rawConnect("api.github.com:443", ""); resp.StatusCode != http.StatusOK {
+	if _, _, resp := h.rawConnect("repo.example.com:443", ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT after a slot freed: status %d", resp.StatusCode)
 	}
 }
@@ -269,11 +269,11 @@ func TestPerClientConnLimit(t *testing.T) {
 	h.setClient("laptop", func(c *client.Client) { c.MaxConns = 2 })
 	h.mintFor("laptop", "worker-1")
 	for i := range 2 {
-		if _, _, resp := h.rawConnect("api.github.com:443", ""); resp.StatusCode != http.StatusOK {
+		if _, _, resp := h.rawConnect("repo.example.com:443", ""); resp.StatusCode != http.StatusOK {
 			t.Fatalf("CONNECT %d: status %d", i+1, resp.StatusCode)
 		}
 	}
-	_, br, resp := h.rawConnect("api.github.com:443", "")
+	_, br, resp := h.rawConnect("repo.example.com:443", "")
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusTooManyRequests || string(body) != "credenza: denied (conn-limit)\n" || !resp.Close {
 		t.Fatalf("third CONNECT: status %d body %q close %v, want 429 conn-limit and close", resp.StatusCode, body, resp.Close)
@@ -284,7 +284,7 @@ func TestPerClientConnLimit(t *testing.T) {
 	if e := h.lastAudit(); e.Reason != "conn-limit" || e.Decision != "deny" || e.Client != "laptop" {
 		t.Errorf("audit %+v", e)
 	}
-	if _, _, resp := h.rawConnectAs("worker-1", "api.github.com:443", ""); resp.StatusCode != http.StatusOK {
+	if _, _, resp := h.rawConnectAs("worker-1", "repo.example.com:443", ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("worker-1 CONNECT: status %d", resp.StatusCode)
 	}
 }
@@ -295,13 +295,13 @@ func TestHostAllowedForPresenter(t *testing.T) {
 	h := newHarness(t)
 	h.tokens.RevokeOwner("laptop")
 	h.mint("worker-1") // worker-1 alone presents it
-	if _, _, resp := h.rawConnect("api.github.com:443", ""); resp.StatusCode != http.StatusForbidden {
+	if _, _, resp := h.rawConnect("repo.example.com:443", ""); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("laptop CONNECT: status %d, want 403", resp.StatusCode)
 	}
 	if e := h.lastAudit(); e.Reason != "host" || e.Client != "laptop" {
 		t.Errorf("audit %+v", e)
 	}
-	if _, _, resp := h.rawConnectAs("worker-1", "api.github.com:443", ""); resp.StatusCode != http.StatusOK {
+	if _, _, resp := h.rawConnectAs("worker-1", "repo.example.com:443", ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("worker-1 CONNECT: status %d, want 200", resp.StatusCode)
 	}
 }
@@ -368,7 +368,7 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 	h := newHarness(t, func(cfg *Config) { cfg.DenyBurst = 3 })
 	noToken := func() {
 		t.Helper()
-		resp, _ := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", ""))
+		resp, _ := h.do(newRequest(t, "GET", "https://repo.example.com/repos/example/app/pulls", ""))
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("status %d, want 401", resp.StatusCode)
 		}
@@ -381,7 +381,7 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 	if len(events) != 4 {
 		t.Fatalf("audit has %d events, want 4 (the burst and one rate-limited)", len(events))
 	}
-	if e := events[3]; e.Reason != "rate-limited" || e.Decision != "deny" || e.Addr == "" || e.Host != "api.github.com" {
+	if e := events[3]; e.Reason != "rate-limited" || e.Decision != "deny" || e.Addr == "" || e.Host != "repo.example.com" {
 		t.Fatalf("episode event %+v", e)
 	}
 	h.clock.Advance(time.Second)
@@ -390,7 +390,7 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 		t.Fatalf("audit has %d events after a refill, want 5", n)
 	}
 	h.clock.Advance(61 * time.Second)
-	_, _, resp := h.rawConnect("api.github.com:80", "")
+	_, _, resp := h.rawConnect("repo.example.com:80", "")
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("status %d, want 403", resp.StatusCode)
 	}
@@ -402,7 +402,7 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	io.WriteString(conn, "GET http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+	io.WriteString(conn, "GET http://repo.example.com/ HTTP/1.1\r\nHost: repo.example.com\r\n\r\n")
 	if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("not-connect: %v", err)
 	}
@@ -426,14 +426,14 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 // tunnel is answered with Connection: close and the tunnel ends.
 func TestProxyClosesTunnelAfterDenies(t *testing.T) {
 	h := newHarness(t)
-	tc, err := h.tunnel("api.github.com", "api.github.com")
+	tc, err := h.tunnel("repo.example.com", "repo.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tc.Close()
 	br := bufio.NewReader(tc)
 	for i := 1; i <= maxTunnelDenies; i++ {
-		io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+		io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: repo.example.com\r\n\r\n")
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
 			t.Fatalf("request %d: %v", i, err)
@@ -492,7 +492,7 @@ func streamUntilCut(t *testing.T, h *harness, owner string, ttl time.Duration) (
 		case <-r.Context().Done():
 		}
 	})
-	resp, err := h.client.Do(newRequest(t, "POST", "https://api.anthropic.com/v1/messages", "Bearer "+tok))
+	resp, err := h.client.Do(newRequest(t, "POST", "https://llm.example.com/v1/messages", "Bearer "+tok))
 	if err != nil {
 		t.Fatal(err)
 	}

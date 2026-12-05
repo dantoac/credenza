@@ -48,15 +48,15 @@ const (
 const testScope = `{"grants": [
   {"env": "GH_TOKEN", "secret": "github-app", "ttl": "8h",
    "allow": [
-     {"host": "api.github.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
-     {"host": "api.github.com", "methods": ["POST"], "paths": ["/graphql"]},
+     {"host": "repo.example.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
+     {"host": "repo.example.com", "methods": ["POST"], "paths": ["/graphql"]},
      {"host": "code.example.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
-     {"host": "github.com", "methods": ["GET", "POST"],
+     {"host": "git.example.com", "methods": ["GET", "POST"],
       "paths": ["/example/app.git/info/refs", "/example/app.git/git-upload-pack", "/example/app.git/git-receive-pack",
                 "/example/app/info/refs", "/example/app/git-upload-pack", "/example/app/git-receive-pack"]}]},
   {"env": "CLAUDE_CODE_OAUTH_TOKEN", "secret": "claude-oauth", "ttl": "8h", "token_prefix": "ex_",
    "allow": [
-     {"host": "api.anthropic.com", "methods": ["GET", "HEAD", "POST"],
+     {"host": "llm.example.com", "methods": ["GET", "HEAD", "POST"],
       "paths": ["/v1/messages", "/v1/messages/count_tokens", "/api/hello", "/api/oauth/", "/api/event_logging/"]}]}
 ]}`
 
@@ -588,18 +588,18 @@ func TestProxySubstitutesToken(t *testing.T) {
 		wantAuth           string
 		secret, host, path string
 	}{
-		{"gh", "GET", "https://api.github.com/repos/example/app/pulls",
+		{"gh", "GET", "https://repo.example.com/repos/example/app/pulls",
 			func(h *harness) string { return "token " + h.ghTok }, "",
-			"token " + ghSecret, "github-app", "api.github.com", "/repos/example/app/pulls"},
-		{"graphql", "POST", "https://api.github.com/graphql",
+			"token " + ghSecret, "github-app", "repo.example.com", "/repos/example/app/pulls"},
+		{"graphql", "POST", "https://repo.example.com/graphql",
 			func(h *harness) string { return "token " + h.ghTok }, "",
-			"token " + ghSecret, "github-app", "api.github.com", "/graphql"},
-		{"claude", "POST", "https://api.anthropic.com/v1/messages?beta=true",
+			"token " + ghSecret, "github-app", "repo.example.com", "/graphql"},
+		{"claude", "POST", "https://llm.example.com/v1/messages?beta=true",
 			func(h *harness) string { return "Bearer " + h.clTok }, "oauth-2025-04-20",
-			"Bearer " + clSecret, "claude-oauth", "api.anthropic.com", "/v1/messages"},
-		{"git", "GET", "https://github.com/example/app.git/info/refs?service=git-upload-pack",
+			"Bearer " + clSecret, "claude-oauth", "llm.example.com", "/v1/messages"},
+		{"git", "GET", "https://git.example.com/example/app.git/info/refs?service=git-upload-pack",
 			func(h *harness) string { return basic("x-access-token", h.ghTok) }, "",
-			basic("x-access-token", ghSecret), "github-app", "github.com", "/example/app.git/info/refs"},
+			basic("x-access-token", ghSecret), "github-app", "git.example.com", "/example/app.git/info/refs"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -642,37 +642,37 @@ func TestProxyDenies(t *testing.T) {
 		header            http.Header
 		reason            string
 	}{
-		{"merge PR", "PUT", "https://api.github.com/repos/example/app/pulls/1/merge", "", gh, nil, "scope"},
-		{"delete repo", "DELETE", "https://api.github.com/repos/example/app", "", gh, nil, "scope"},
-		{"merge async", "PUT", "https://api.github.com/repos/example/app/pulls/1/merge-async", "", gh, nil, "scope"},
-		{"REST POST", "POST", "https://api.github.com/repos/example/app/merges", "", gh, nil, "scope"},
-		{"sibling repo", "GET", "https://api.github.com/repos/example/app-evil/pulls", "", gh, nil, "scope"},
-		{"dot dot", "GET", "https://api.github.com/", "/repos/example/app/../app-evil/pulls", gh, nil, "path"},
-		{"encoded slash", "GET", "https://api.github.com/repos/example%2Fapp/pulls", "", gh, nil, "path"},
-		{"git settings", "GET", "https://github.com/example/app/settings", "",
+		{"merge PR", "PUT", "https://repo.example.com/repos/example/app/pulls/1/merge", "", gh, nil, "scope"},
+		{"delete repo", "DELETE", "https://repo.example.com/repos/example/app", "", gh, nil, "scope"},
+		{"merge async", "PUT", "https://repo.example.com/repos/example/app/pulls/1/merge-async", "", gh, nil, "scope"},
+		{"REST POST", "POST", "https://repo.example.com/repos/example/app/merges", "", gh, nil, "scope"},
+		{"sibling repo", "GET", "https://repo.example.com/repos/example/app-evil/pulls", "", gh, nil, "scope"},
+		{"dot dot", "GET", "https://repo.example.com/", "/repos/example/app/../app-evil/pulls", gh, nil, "path"},
+		{"encoded slash", "GET", "https://repo.example.com/repos/example%2Fapp/pulls", "", gh, nil, "path"},
+		{"git settings", "GET", "https://git.example.com/example/app/settings", "",
 			func(h *harness) string { return basic("x-access-token", h.ghTok) }, nil, "scope"},
-		{"claude bridge", "POST", "https://api.anthropic.com/v1/environments/bridge", "",
+		{"claude bridge", "POST", "https://llm.example.com/v1/environments/bridge", "",
 			func(h *harness) string { return "Bearer " + h.clTok }, nil, "scope"},
-		{"claude token on github", "GET", "https://api.github.com/repos/example/app/pulls", "",
+		{"claude token on github", "GET", "https://repo.example.com/repos/example/app/pulls", "",
 			func(h *harness) string { return "Bearer " + h.clTok }, nil, "scope"},
-		{"unknown token", "GET", "https://api.github.com/repos/example/app/pulls", "",
+		{"unknown token", "GET", "https://repo.example.com/repos/example/app/pulls", "",
 			func(h *harness) string { return "token crz_nope" }, nil, "token"},
-		{"revoked token", "GET", "https://api.github.com/repos/example/app/pulls", "",
+		{"revoked token", "GET", "https://repo.example.com/repos/example/app/pulls", "",
 			func(h *harness) string {
 				tok, _ := h.mint("worker-1")
 				h.tokens.RevokeOwner("worker-1")
 				return "token " + tok
 			}, nil, "token"},
-		{"expired token", "GET", "https://api.github.com/repos/example/app/pulls", "",
+		{"expired token", "GET", "https://repo.example.com/repos/example/app/pulls", "",
 			func(h *harness) string {
 				old := h.ghTok
 				h.clock.Advance(9 * time.Hour)
 				h.mint("laptop") // keeps a live token for the host
 				return "token " + old
 			}, nil, "token"},
-		{"two Authorization headers", "GET", "https://api.github.com/repos/example/app/pulls", "", nil,
+		{"two Authorization headers", "GET", "https://repo.example.com/repos/example/app/pulls", "", nil,
 			nil, "token"},
-		{"unparsable", "GET", "https://api.github.com/repos/example/app/pulls", "",
+		{"unparsable", "GET", "https://repo.example.com/repos/example/app/pulls", "",
 			func(h *harness) string { return "Digest " + h.ghTok }, nil, "token"},
 	}
 	for _, c := range cases {
@@ -706,7 +706,7 @@ func TestProxyDenies(t *testing.T) {
 
 func TestProxyNoAuthorizationGets401(t *testing.T) {
 	h := newHarness(t)
-	resp, _ := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", ""))
+	resp, _ := h.do(newRequest(t, "GET", "https://repo.example.com/repos/example/app/pulls", ""))
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status %d, want 401", resp.StatusCode)
 	}
@@ -728,11 +728,11 @@ func TestProxyConnectRules(t *testing.T) {
 		reason string // audit reason; empty means no new audit line
 		errLog string // expected in ErrorLog when reason is empty
 	}{
-		{"port 80", "CONNECT api.github.com:80 HTTP/1.1\r\nHost: api.github.com:80\r\n\r\n", "port", ""},
+		{"port 80", "CONNECT repo.example.com:80 HTTP/1.1\r\nHost: repo.example.com:80\r\n\r\n", "port", ""},
 		{"no token for host", "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n", "host", ""},
 		{"IP literal", "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n", "port", ""},
 		{"absolute URI",
-			"POST https://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 0\r\n\r\n",
+			"POST https://llm.example.com/v1/messages HTTP/1.1\r\nHost: llm.example.com\r\nContent-Length: 0\r\n\r\n",
 			"", "not-connect 1"},
 	}
 	for _, c := range cases {
@@ -776,8 +776,8 @@ func TestProxyOuterDenyClosesConn(t *testing.T) {
 		name string
 		raw  string
 	}{
-		{"not-connect", "GET http://api.anthropic.com/ HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n"},
-		{"port", "CONNECT api.github.com:80 HTTP/1.1\r\nHost: api.github.com:80\r\n\r\n"},
+		{"not-connect", "GET http://llm.example.com/ HTTP/1.1\r\nHost: llm.example.com\r\n\r\n"},
+		{"port", "CONNECT repo.example.com:80 HTTP/1.1\r\nHost: repo.example.com:80\r\n\r\n"},
 		{"host", "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n"},
 	}
 	for _, c := range cases {
@@ -853,7 +853,7 @@ func TestProxyUnauditedDeniesRateLimited(t *testing.T) {
 	defer client.CloseIdleConnections()
 	send := func() {
 		t.Helper()
-		resp, err := client.Post("http://api.anthropic.com/v1/messages", "text/plain", strings.NewReader("x"))
+		resp, err := client.Post("http://llm.example.com/v1/messages", "text/plain", strings.NewReader("x"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -878,7 +878,7 @@ func TestProxyUnauditedDeniesRateLimited(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "100 unaudited denials (client 0, not-connect 100, conn-limit 0, rate-limited 0, tls-handshake 0) since ") {
 		t.Fatalf("ErrorLog lines %q", lines)
 	}
-	if !strings.HasPrefix(lines[1], "credenza: proxy: ") || strings.Contains(lines[1], "anthropic") {
+	if !strings.HasPrefix(lines[1], "credenza: proxy: ") || strings.Contains(lines[1], "llm.example") {
 		t.Errorf("ErrorLog line %q", lines[1])
 	}
 }
@@ -886,17 +886,17 @@ func TestProxyUnauditedDeniesRateLimited(t *testing.T) {
 func TestProxySNIMismatch(t *testing.T) {
 	h := newHarness(t)
 	// The client skips verification, so only the broker can fail this handshake.
-	_, err := h.tunnelConfig("api.github.com", &tls.Config{ServerName: "github.com", InsecureSkipVerify: true})
+	_, err := h.tunnelConfig("repo.example.com", &tls.Config{ServerName: "git.example.com", InsecureSkipVerify: true})
 	if err == nil {
-		t.Fatal("handshake with SNI github.com in a tunnel to api.github.com succeeded")
+		t.Fatal("handshake with SNI git.example.com in a tunnel to repo.example.com succeeded")
 	}
 	events := h.waitAudit(1)
-	if e := events[0]; e.Reason != "tls" || e.Decision != "deny" || e.Host != "api.github.com" {
+	if e := events[0]; e.Reason != "tls" || e.Decision != "deny" || e.Host != "repo.example.com" {
 		t.Errorf("audit %+v", e)
 	}
-	tc, err := h.tunnel("api.github.com", "API.GitHub.com")
+	tc, err := h.tunnel("repo.example.com", "REPO.Example.com")
 	if err != nil {
-		t.Fatalf("handshake with SNI API.GitHub.com: %v", err)
+		t.Fatalf("handshake with SNI REPO.Example.com: %v", err)
 	}
 	tc.Close()
 }
@@ -944,10 +944,10 @@ func TestProxyClientHelloWithConnect(t *testing.T) {
 	defer conn.Close()
 	tc := tls.Client(&connectThenTLS{
 		Conn:    conn,
-		connect: []byte(withProxyAuth(h, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")),
+		connect: []byte(withProxyAuth(h, "CONNECT repo.example.com:443 HTTP/1.1\r\nHost: repo.example.com:443\r\n\r\n")),
 		br:      bufio.NewReader(conn),
 	},
-		&tls.Config{ServerName: "api.github.com", RootCAs: h.caPool})
+		&tls.Config{ServerName: "repo.example.com", RootCAs: h.caPool})
 	if err := tc.Handshake(); err != nil {
 		t.Fatalf("handshake with the ClientHello sent behind the CONNECT: %v", err)
 	}
@@ -955,7 +955,7 @@ func TestProxyClientHelloWithConnect(t *testing.T) {
 
 func TestProxyHandshakeTimeout(t *testing.T) {
 	h := newHarness(t, func(cfg *Config) { cfg.HandshakeTimeout = 200 * time.Millisecond })
-	conn, br, resp := h.rawConnect("api.github.com:443", "")
+	conn, br, resp := h.rawConnect("repo.example.com:443", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -972,8 +972,8 @@ func TestProxyHandshakeTimeout(t *testing.T) {
 
 func TestProxyHostMismatch(t *testing.T) {
 	h := newHarness(t)
-	req := newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+h.ghTok)
-	req.Host = "github.com"
+	req := newRequest(t, "GET", "https://repo.example.com/repos/example/app/pulls", "token "+h.ghTok)
+	req.Host = "git.example.com"
 	resp, body := h.do(req)
 	if resp.StatusCode != http.StatusForbidden || body != "credenza: denied (host-mismatch)\n" {
 		t.Fatalf("status %d body %q, want 403 host-mismatch", resp.StatusCode, body)
@@ -985,13 +985,13 @@ func TestProxyHostMismatch(t *testing.T) {
 		t.Errorf("audit %+v", e)
 	}
 
-	req = newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+h.ghTok)
-	req.Host = "API.GITHUB.COM"
+	req = newRequest(t, "GET", "https://repo.example.com/repos/example/app/pulls", "token "+h.ghTok)
+	req.Host = "REPO.EXAMPLE.COM"
 	resp, _ = h.do(req)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status %d with Host API.GITHUB.COM, want 200", resp.StatusCode)
+		t.Fatalf("status %d with Host REPO.EXAMPLE.COM, want 200", resp.StatusCode)
 	}
-	if got, _ := h.upstream(); got.Host != "api.github.com" {
+	if got, _ := h.upstream(); got.Host != "repo.example.com" {
 		t.Errorf("upstream Host %q", got.Host)
 	}
 }
@@ -1002,9 +1002,9 @@ func TestProxyScrubsEchoedCredential(t *testing.T) {
 		auth      func(h *harness) string
 		rewritten string
 	}{
-		{"gh token", "https://api.github.com/repos/example/app/pulls",
+		{"gh token", "https://repo.example.com/repos/example/app/pulls",
 			func(h *harness) string { return "token " + h.ghTok }, "token " + ghSecret},
-		{"git basic", "https://github.com/example/app.git/info/refs?service=git-upload-pack",
+		{"git basic", "https://git.example.com/example/app.git/info/refs?service=git-upload-pack",
 			func(h *harness) string { return basic("x-access-token", h.ghTok) }, basic("x-access-token", ghSecret)},
 	}
 	for _, c := range cases {
@@ -1056,7 +1056,7 @@ func TestProxyScrubsEchoedCredential(t *testing.T) {
 func TestProxyHeaderLimit(t *testing.T) {
 	h := newHarness(t)
 	big := strings.Repeat("a", 40<<10)
-	req := newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+h.ghTok)
+	req := newRequest(t, "GET", "https://repo.example.com/repos/example/app/pulls", "token "+h.ghTok)
 	req.Header.Set("X-Big", big)
 	resp, _ := h.do(req)
 	if resp.StatusCode < 400 {
@@ -1065,7 +1065,7 @@ func TestProxyHeaderLimit(t *testing.T) {
 	if n := h.hitCount(); n != 0 {
 		t.Errorf("upstream hit %d times", n)
 	}
-	_, _, resp = h.rawConnect("api.github.com:443", "X-Big: "+big+"\r\n")
+	_, _, resp = h.rawConnect("repo.example.com:443", "X-Big: "+big+"\r\n")
 	if resp.StatusCode < 400 {
 		t.Errorf("CONNECT with a 40 KiB header: status %d", resp.StatusCode)
 	}
@@ -1086,7 +1086,7 @@ func TestProxyStreamsSSE(t *testing.T) {
 	defer close(release)
 	got := make(chan string, 1)
 	go func() {
-		req := newRequest(t, "POST", "https://api.anthropic.com/v1/messages", "Bearer "+h.clTok)
+		req := newRequest(t, "POST", "https://llm.example.com/v1/messages", "Bearer "+h.clTok)
 		resp, err := h.client.Do(req)
 		if err != nil {
 			got <- "error: " + err.Error()
@@ -1119,7 +1119,7 @@ func TestProxyChunkedPost(t *testing.T) {
 		pw.Write(payload)
 		pw.Close()
 	}()
-	req, err := http.NewRequest("POST", "https://github.com/example/app.git/git-receive-pack", pr)
+	req, err := http.NewRequest("POST", "https://git.example.com/example/app.git/git-receive-pack", pr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1137,7 +1137,7 @@ func TestProxyChunkedPost(t *testing.T) {
 func TestProxyAuditFailureFailsClosed(t *testing.T) {
 	h := newHarness(t)
 	h.audit.Close()
-	resp, body := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+h.ghTok))
+	resp, body := h.do(newRequest(t, "GET", "https://repo.example.com/repos/example/app/pulls", "token "+h.ghTok))
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
