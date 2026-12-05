@@ -183,18 +183,18 @@ func TestMigrateV2ToV3(t *testing.T) {
 func TestMigrateUnusedSecretListed(t *testing.T) {
 	dir := v2Dir(t, v2Policy)
 	f := credenza(t, 0, []string{pass}, "migrate", "-dir", dir)
-	lines := strings.Split(f.out.String(), "\n")
+	const want = "unused: unused (no hosts); to bind it: credenza secret add -replace -host <host> unused (asks for the value again)"
 	found := false
-	for _, l := range lines {
-		if strings.Contains(l, "unused") && strings.Contains(l, "no destination host") {
+	for _, l := range strings.Split(f.out.String(), "\n") {
+		if l == want {
 			found = true
 		}
-		if strings.Contains(l, "example-app") && strings.Contains(l, "no destination host") {
+		if strings.HasPrefix(l, "unused: example-app") {
 			t.Fatalf("used secret listed as unused: %q", l)
 		}
 	}
 	if !found {
-		t.Fatalf("stdout %q does not list the unused secret", f.out)
+		t.Fatalf("stdout %q lacks the line %q", f.out, want)
 	}
 	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
 	if err != nil {
@@ -396,6 +396,11 @@ func TestMigrateLinkFallsBackToCopy(t *testing.T) {
 	}
 	assertMode(t, filepath.Join(dir, "store.enc.v2"))
 	assertMode(t, filepath.Join(dir, "policy.json.v2"))
+	for _, name := range []string{"store.enc.v2.tmp", "policy.json.v2.tmp"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left after the copy: %v", name, err)
+		}
+	}
 }
 
 func assertMode(t *testing.T, path string) {
@@ -448,7 +453,7 @@ func TestMigrateAfterCrash(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "store.enc"), migratedStore(t), 0o600); err != nil {
 				t.Fatal(err)
 			}
-		}, 1, "already credenza 3"},
+		}, 1, "remove it"},
 		{"store.enc missing, copy and temporary left (earlier build)", func(t *testing.T, dir string) {
 			link(t, dir, "store.enc")
 			link(t, dir, v2PolicyFn)
@@ -458,12 +463,22 @@ func TestMigrateAfterCrash(t *testing.T) {
 			if err := os.Remove(filepath.Join(dir, v2PolicyFn)); err != nil {
 				t.Fatal(err)
 			}
-		}, 1, "interrupted migration"},
+		}, 1, "rename it to DIR/store.enc (the migration is then done"},
 		{"policy moved, store not (earlier build)", func(t *testing.T, dir string) {
 			if err := os.Rename(filepath.Join(dir, v2PolicyFn), filepath.Join(dir, "policy.json.v2")); err != nil {
 				t.Fatal(err)
 			}
-		}, 1, "interrupted migration"},
+		}, 1, "rename DIR/policy.json.v2 back"},
+		{"store copy cut short (byte copy)", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "store.enc.v2.tmp"), []byte("half"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, "store.enc.v2.tmp is left from an interrupted copy"},
+		{"policy copy cut short (byte copy)", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "policy.json.v2.tmp"), []byte("half"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, "policy.json.v2.tmp is left from an interrupted copy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -473,8 +488,8 @@ func TestMigrateAfterCrash(t *testing.T) {
 			f := credenza(t, tc.code, []string{pass}, "migrate", "-dir", dir)
 			if tc.code == 1 {
 				assertOneLine(t, f.errb.String())
-				if !strings.Contains(f.errb.String(), tc.want) {
-					t.Fatalf("stderr %q lacks %q", f.errb, tc.want)
+				if want := strings.ReplaceAll(tc.want, "DIR", dir); !strings.Contains(f.errb.String(), want) {
+					t.Fatalf("stderr %q lacks %q", f.errb, want)
 				}
 				for _, bad := range []string{"credenza init", "move it away"} {
 					if strings.Contains(f.errb.String(), bad) {
@@ -502,6 +517,39 @@ func TestMigrateAfterCrash(t *testing.T) {
 
 // TestMigrateUnrelatedPolicyCopyRefused: a .v2 file that is not a copy of the
 // current files is never replaced.
+// TestMigratePolicyInOtherDir: with -policy in another directory the entry of
+// the policy copy and the removal of the policy file are on that directory,
+// so it is synced too, and before the rename that makes the store credenza 3.
+func TestMigratePolicyInOtherDir(t *testing.T) {
+	dir := v2Dir(t, v2Policy)
+	other := t.TempDir()
+	custom := filepath.Join(other, "policy.json")
+	if err := os.Rename(filepath.Join(dir, v2PolicyFn), custom); err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	oldSync := migrateSync
+	t.Cleanup(func() { migrateSync = oldSync })
+	migrateSync = func(d string) error {
+		events = append(events, "sync "+d)
+		return oldSync(d)
+	}
+	swapHooks(t, func(from, to string) error {
+		events = append(events, "rename")
+		return os.Rename(from, to)
+	}, nil)
+	credenza(t, 0, []string{pass}, "migrate", "-dir", dir, "-policy", custom)
+	got := strings.Join(events, ",")
+	for _, want := range []string{"sync " + dir + ",sync " + other + ",rename", "rename,sync " + dir} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("events %q lack %q", got, want)
+		}
+	}
+	if !strings.HasSuffix(got, "sync "+other) {
+		t.Fatalf("events %q: the removal of the policy is not synced last", got)
+	}
+}
+
 func TestMigrateUnrelatedPolicyCopyRefused(t *testing.T) {
 	dir := v2Dir(t, v2Policy)
 	if err := os.WriteFile(filepath.Join(dir, "policy.json.v2"), []byte("older"), 0o600); err != nil {

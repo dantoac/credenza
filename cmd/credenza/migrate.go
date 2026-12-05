@@ -24,11 +24,12 @@ import (
 	"github.com/dantoac/credenza/internal/store"
 )
 
-// migrateRename and migrateLink are os.Rename and os.Link; the tests
-// replace them to fail a step.
+// migrateRename, migrateLink and migrateSync are os.Rename, os.Link and
+// syncDir; the tests replace them to fail a step or to watch the order.
 var (
 	migrateRename = os.Rename
 	migrateLink   = os.Link
+	migrateSync   = syncDir
 )
 
 var errAlreadyV3 = errors.New("already credenza 3")
@@ -68,7 +69,7 @@ func (c *cli) migrate(args []string) int {
 		fmt.Fprintf(c.e.stdout, "scope %s: %d grant(s)\n", name, res.grants[name])
 	}
 	for _, name := range res.unbound {
-		fmt.Fprintf(c.e.stdout, "secret %s: no destination host; unusable until it is bound (see credenza secret add -replace)\n", name)
+		fmt.Fprintf(c.e.stdout, "unused: %s (no hosts); to bind it: credenza secret add -replace -host <host> %s (asks for the value again)\n", name, name)
 	}
 	if res.noPrefix > 0 {
 		fmt.Fprintf(c.e.stdout, "note: %d grant(s) have no token_prefix; credenza 2 minted their tokens with the default fbt_, credenza 3 uses %s; set token_prefix on them if a consumer recognizes tokens by prefix\n", res.noPrefix, policy.DefaultTokenPrefix)
@@ -214,24 +215,37 @@ func (c *cli) swapStores(dir, path, tmp, polPath, storeCopy, policyCopy string) 
 			fmt.Fprintf(c.e.stderr, "credenza: note: cannot hard link %s; copied it instead\n", pair[0])
 		}
 	}
-	if err := syncDir(dir); err != nil {
-		return fail(fmt.Errorf("sync %s: %w", dir, err))
+	// The policy may be in another directory; each directory is synced.
+	dirs := []string{dir}
+	if pd := filepath.Dir(polPath); pd != dir {
+		dirs = append(dirs, pd)
+	}
+	for _, d := range dirs {
+		if err := migrateSync(d); err != nil {
+			return fail(fmt.Errorf("sync %s: %w", d, err))
+		}
 	}
 	if err := migrateRename(tmp, path); err != nil {
 		return fail(fmt.Errorf("install the credenza 3 store: %w", err))
 	}
 	// store.enc is credenza 3 from here on.
-	if err := syncDir(dir); err != nil {
+	if err := migrateSync(dir); err != nil {
 		fmt.Fprintf(c.e.stderr, "credenza: warning: cannot sync %s: %v\n", dir, err)
 	}
 	if err := os.Remove(polPath); err != nil {
 		fmt.Fprintf(c.e.stderr, "credenza: warning: cannot remove %s; delete it by hand (kept as %s)\n", polPath, policyCopy)
+	} else if len(dirs) > 1 {
+		if err := migrateSync(dirs[1]); err != nil {
+			fmt.Fprintf(c.e.stderr, "credenza: warning: cannot sync %s: %v\n", dirs[1], err)
+		}
 	}
 	return nil
 }
 
 // keepCopy makes dst a copy of src with the same bytes and mode: a hard
-// link when it can, else a byte copy that is synced. It reports which.
+// link when it can, else a byte copy that is synced. The byte copy is
+// written to dst+".tmp" and renamed, so dst is never a partial file. It
+// reports which.
 func keepCopy(src, dst string) (linked bool, err error) {
 	if err := migrateLink(src, dst); err == nil {
 		return true, nil
@@ -245,7 +259,8 @@ func keepCopy(src, dst string) (linked bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return false, err
 	}
@@ -259,17 +274,24 @@ func keepCopy(src, dst string) (linked bool, err error) {
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = os.Rename(tmp, dst)
+	}
 	if err != nil {
-		os.Remove(dst)
+		os.Remove(tmp)
 		return false, err
 	}
 	return false, nil
 }
 
 // checkCopy accepts a missing copy, and one whose bytes equal those of
-// orig (left by an interrupted migration, which replaces it). Any other
-// copy is somebody's older file and is refused.
+// orig (left by an interrupted migration, which replaces it). A .tmp next
+// to the copy is a byte copy cut short and gets a recovery message; any
+// other copy is somebody's older file and is refused.
 func checkCopy(copyPath, orig string) error {
+	if _, err := os.Lstat(copyPath + ".tmp"); err == nil {
+		return fmt.Errorf("%s.tmp is left from an interrupted copy of %s; delete it and run migrate again (%s is untouched)", copyPath, orig, orig)
+	}
 	b, err := os.ReadFile(copyPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -301,7 +323,7 @@ func checkInterrupted(dir, polPath string) error {
 	if len(left) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%s is missing and %s remain from an interrupted migration; copy the credenza 3 file %s.v3.tmp to %s if it exists, else the credenza 2 file %s.v2, then run migrate again", path, strings.Join(left, " and "), path, path, path)
+	return fmt.Errorf("%s is missing and %s remain from an interrupted migration; if %s.v3.tmp exists, rename it to %s (the migration is then done, do not run migrate again), else rename %s.v2 to %s and run migrate again", path, strings.Join(left, " and "), path, path, path, path)
 }
 
 // v3Leftovers extends the already-credenza-3 error when an interrupted
@@ -373,7 +395,7 @@ func readV1Policy(path string) (map[string]policy.Scope, error) {
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if _, serr := os.Lstat(path + ".v2"); serr == nil {
-				return nil, fmt.Errorf("no policy at %s, but %s.v2 exists (an interrupted migration); pass it with -policy", path, path)
+				return nil, fmt.Errorf("no policy at %s, but %s.v2 exists (an interrupted migration); rename %s.v2 back to %s and run migrate again", path, path, path, path)
 			}
 			return nil, fmt.Errorf("no policy at %s; pass the credenza 2 policy file with -policy", path)
 		}
