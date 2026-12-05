@@ -5,17 +5,23 @@ package apiclient
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +29,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/dantoac/credenza/internal/api"
 	"github.com/dantoac/credenza/internal/sign"
@@ -252,16 +259,53 @@ func TestConfigPermissions(t *testing.T) {
 }
 
 func TestConfigErrorsHideSecrets(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "client.json")
+	dir := filepath.Join(t.TempDir(), "credenza")
+	path := filepath.Join(dir, "client.json")
 	cfg, _ := testConfig(t, "https://credenza-host:8443", pubOf(newKey(t)))
-	cfg.ProxySecret = proxySecret
+	cfg.Name, cfg.ProxySecret, cfg.ProxyPort = "laptop", proxySecret, 8888
+	good := *cfg
 	cfg.ServerKey = "EXAMPLE-NOT-A-SECRET-not-base64!"
-	if err := cfg.Save(path); err == nil {
+	err := cfg.Save(path)
+	if err == nil {
 		t.Fatal("Save of a bad server key must fail")
+	}
+	for _, secret := range []string{cfg.Key, proxySecret, cfg.ServerKey} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("Save error %q shows a secret", err)
+		}
+	}
+
+	// Decode errors of a file that holds both secrets.
+	if err := good.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		strings.Replace(string(raw), `"proxy_port": 8888`, `"proxy_port": "x"`, 1),
+		strings.Replace(string(raw), `"key": "`, `"key": 7, "k": "`, 1),
+		strings.Replace(string(raw), `"proxy_secret": "`, `"proxy_secret": ["`, 1),
+		string(raw[:len(raw)/2]),
+	} {
+		if bad == string(raw) {
+			t.Fatal("test input unchanged")
+		}
+		if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadConfig(path)
+		if err == nil {
+			t.Fatalf("LoadConfig accepted %q", bad)
+		}
+		if strings.Contains(err.Error(), good.Key) || strings.Contains(err.Error(), proxySecret) {
+			t.Fatalf("LoadConfig error %q shows a secret", err)
+		}
 	}
 	cfg.ServerKey = base64.StdEncoding.EncodeToString(pubOf(newKey(t)))
 	cfg.Key = cfg.Key[:20] + "!!!!"
-	_, err := New(cfg)
+	_, err = New(cfg)
 	if err == nil {
 		t.Fatal("New with a bad key must fail")
 	}
@@ -351,8 +395,12 @@ type enrollServer struct {
 	key      ed25519.PublicKey
 	v        *verifier
 	approved bool
-	busy     int // answers 503 to the next busy polls
+	busy     int            // answers 503 to the next busy polls
+	drops    int            // closes the connection of the next drops polls
+	refuse   int            // answers every poll with this status, not pending
+	self     map[string]any // members that replace those of the approval
 	polls    int
+	dropped  int
 }
 
 func newEnrollServer(t *testing.T) *enrollServer {
@@ -376,6 +424,15 @@ func newEnrollServer(t *testing.T) *enrollServer {
 			e.v.client = raw
 			writeJSON(w, http.StatusAccepted, map[string]string{"server": e.v.serverFP})
 		case "GET /v1/self":
+			if e.drops > 0 {
+				e.drops--
+				e.dropped++
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+				return
+			}
 			if err := e.v.check(r, body); err != nil {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credenza: invalid signature"})
 				return
@@ -386,14 +443,22 @@ func newEnrollServer(t *testing.T) *enrollServer {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "credenza: server busy, retry"})
 				return
 			}
+			if e.refuse != 0 {
+				writeJSON(w, e.refuse, map[string]string{"error": "credenza: request refused"})
+				return
+			}
 			if !e.approved {
 				writeJSON(w, http.StatusForbidden, map[string]any{"pending": true, "error": "credenza: enrollment pending the owner's approval"})
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
+			self := map[string]any{
 				"name": "laptop", "perms": []string{"mint", "proxy"}, "default_scope": "laptop-dev",
 				"proxy_port": 8888, "proxy_secret": proxySecret, "unlock_hint": exampleHint,
-			})
+			}
+			for k, v := range e.self {
+				self[k] = v
+			}
+			writeJSON(w, http.StatusOK, self)
 		default:
 			http.NotFound(w, r)
 		}
@@ -405,6 +470,12 @@ func (e *enrollServer) pollCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.polls
+}
+
+func (e *enrollServer) dropCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.dropped
 }
 
 func TestEnrollAndWaitApproved(t *testing.T) {
@@ -473,5 +544,362 @@ func TestEnrollRefusesPlainHTTP(t *testing.T) {
 		if _, _, _, err := Enroll(context.Background(), url); err == nil {
 			t.Fatalf("Enroll(%q) succeeded", url)
 		}
+	}
+}
+
+// TestWaitApprovedSurvivesDroppedConnection: a connection the server
+// drops mid-wait does not end the wait; when ctx ends, the last such
+// error is kept in the returned one.
+func TestWaitApprovedSurvivesDroppedConnection(t *testing.T) {
+	e := newEnrollServer(t)
+	cfg, _, _, err := Enroll(context.Background(), e.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.approved = true
+	e.drops = 3
+	e.mu.Unlock()
+	if err := c.WaitApproved(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("WaitApproved = %v after dropped connections", err)
+	}
+	if cfg.Name != "laptop" {
+		t.Fatalf("config after approval: %+v", cfg)
+	}
+
+	e.mu.Lock()
+	e.drops = 1 << 30
+	base := e.dropped
+	e.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.WaitApproved(ctx, time.Millisecond) }()
+	waitFor(t, "three dropped polls", func() bool {
+		select {
+		case err := <-done:
+			t.Fatalf("WaitApproved returned %v on a dropped connection", err)
+		default:
+		}
+		return e.dropCount() >= base+3
+	})
+	cancel()
+	err = <-done
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "last attempt: ") {
+		t.Fatalf("WaitApproved = %v, want context.Canceled with the last attempt", err)
+	}
+}
+
+// TestWaitApprovedReturnsOnRefusal: a refusal that is not the pending
+// answer ends the wait at once.
+func TestWaitApprovedReturnsOnRefusal(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusUnauthorized} {
+		e := newEnrollServer(t)
+		cfg, _, _, err := Enroll(context.Background(), e.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Lock()
+		e.refuse = status
+		e.mu.Unlock()
+		err = c.WaitApproved(context.Background(), time.Millisecond)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != status || apiErr.Pending {
+			t.Fatalf("WaitApproved = %v, want the %d refusal", err, status)
+		}
+		if n := e.pollCount(); n != 1 {
+			t.Fatalf("%d: %d polls, want 1", status, n)
+		}
+	}
+}
+
+// TestWaitApprovedValidatesApproval: an approval with a bad name, no
+// proxy secret or a bad port is refused; the unlock hint is cleaned.
+func TestWaitApprovedValidatesApproval(t *testing.T) {
+	for _, bad := range []map[string]any{
+		{"name": "lap\x1b[31mtop"},
+		{"name": strings.Repeat("a", 65)},
+		{"proxy_secret": ""},
+		{"proxy_port": 0},
+		{"proxy_port": 65536},
+	} {
+		e := newEnrollServer(t)
+		cfg, _, _, err := Enroll(context.Background(), e.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Lock()
+		e.approved, e.self = true, bad
+		e.mu.Unlock()
+		if err := c.WaitApproved(context.Background(), time.Millisecond); err == nil {
+			t.Fatalf("approval %v accepted", bad)
+		}
+		if cfg.Name != "" || cfg.ProxySecret != "" {
+			t.Fatalf("approval %v filled the config: %+v", bad, cfg)
+		}
+	}
+
+	e := newEnrollServer(t)
+	cfg, _, _, err := Enroll(context.Background(), e.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.approved = true
+	e.self = map[string]any{"unlock_hint": "ssh credenza-host\x1b]0;x\x07 credenza serve‮" + strings.Repeat("x", 4096)}
+	e.mu.Unlock()
+	if err := c.WaitApproved(context.Background(), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(cfg.UnlockHint, "ssh credenza-host]0;x credenza serve") || len(cfg.UnlockHint) > maxHint {
+		t.Fatalf("unlock hint %q (%d bytes) not cleaned and bounded", cfg.UnlockHint, len(cfg.UnlockHint))
+	}
+	assertPrintable(t, cfg.UnlockHint)
+}
+
+func assertPrintable(t *testing.T, s string) {
+	t.Helper()
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			t.Fatalf("%q holds the non-printable %U", s, r)
+		}
+	}
+}
+
+// TestAPIErrorCleaned: the server's error text loses control characters
+// and is bounded.
+func TestAPIErrorCleaned(t *testing.T) {
+	identity := newKey(t)
+	msg := "credenza: bad\x1b[2J\r\nthing‮ " + strings.Repeat("y", 100000)
+	srv := newFakeServer(t, identity, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+	})
+	cfg, _ := testConfig(t, srv.url, pubOf(identity))
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Do(context.Background(), "GET", "/v1/self", nil, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("Do = %v, want *APIError", err)
+	}
+	if !strings.HasPrefix(apiErr.Message, "bad[2J thing y") || len(apiErr.Message) > maxMessage {
+		t.Fatalf("message %q (%d bytes) not cleaned and bounded", apiErr.Message[:min(len(apiErr.Message), 40)], len(apiErr.Message))
+	}
+	assertPrintable(t, apiErr.Message)
+}
+
+// newOtherServer starts a TLS server that presents cert and counts its
+// requests.
+func newOtherServer(t *testing.T, cfg *tls.Config) (string, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		writeJSON(w, http.StatusAccepted, map[string]string{"server": "EXAMPLE"})
+	}))
+	srv.TLS = cfg
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv.URL, &hits
+}
+
+// ecdsaCertificate is a self-signed certificate with a P-256 key.
+func ecdsaCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "credenza-host"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// TestServerNotCredenza: a server with a non-Ed25519 key or without TLS
+// 1.3 is neither accepted nor reported as unreachable; with a pinned key
+// the non-Ed25519 one is ErrServerKeyChanged.
+func TestServerNotCredenza(t *testing.T) {
+	ed, err := api.Certificate(newKey(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		cfg     *tls.Config
+		changed bool
+	}{
+		{"ecdsa", &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{ecdsaCertificate(t)}}, true},
+		{"tls12", &tls.Config{MaxVersion: tls.VersionTLS12, Certificates: []tls.Certificate{ed}}, false},
+	} {
+		url, hits := newOtherServer(t, tc.cfg)
+		cfg, _ := testConfig(t, url, pubOf(newKey(t)))
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.Do(context.Background(), "GET", "/v1/self", nil, nil)
+		if err == nil || errors.As(err, new(*UnreachableError)) {
+			t.Fatalf("%s: Do = %v, want a refusal that is not unreachable", tc.name, err)
+		}
+		if tc.changed && !errors.Is(err, ErrServerKeyChanged) {
+			t.Fatalf("%s: Do = %v, want ErrServerKeyChanged", tc.name, err)
+		}
+		if _, _, _, err := Enroll(context.Background(), url); err == nil || errors.As(err, new(*UnreachableError)) {
+			t.Fatalf("%s: Enroll = %v, want a refusal that is not unreachable", tc.name, err)
+		}
+		if n := hits.Load(); n != 0 {
+			t.Fatalf("%s: server got %d requests", tc.name, n)
+		}
+	}
+}
+
+// TestRedirectNotFollowed: a redirect is an error answer; neither the
+// signed request nor the enrollment goes to its target.
+func TestRedirectNotFollowed(t *testing.T) {
+	identity := newKey(t)
+	var target atomic.Int32
+	srv := newFakeServer(t, identity, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if r.URL.Path == "/elsewhere" {
+			target.Add(1)
+			writeJSON(w, http.StatusAccepted, map[string]string{})
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	})
+	cfg, _ := testConfig(t, srv.url, pubOf(identity))
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Do(context.Background(), "POST", "/v1/leases", map[string]string{"scope": "laptop-dev"}, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTemporaryRedirect {
+		t.Fatalf("Do = %v, want the 307 as an *APIError", err)
+	}
+	if _, _, _, err := Enroll(context.Background(), srv.url); err == nil {
+		t.Fatal("Enroll followed a redirect")
+	}
+	if n := target.Load(); n != 0 {
+		t.Fatalf("redirect target got %d requests", n)
+	}
+}
+
+// TestPinInVerifyConnection: the pin is checked by VerifyConnection,
+// which runs on every handshake, resumed or not.
+func TestPinInVerifyConnection(t *testing.T) {
+	cfg, _ := testConfig(t, "https://credenza-host:8443", pubOf(newKey(t)))
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := c.hc.Transport.(*http.Transport).TLSClientConfig
+	if tc.VerifyConnection == nil || tc.VerifyPeerCertificate != nil {
+		t.Fatal("the pin is not in VerifyConnection")
+	}
+	other, err := api.Certificate(newKey(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(other.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tc.VerifyConnection(tls.ConnectionState{DidResume: true, PeerCertificates: []*x509.Certificate{leaf}}); !errors.Is(err, ErrServerKeyChanged) {
+		t.Fatalf("VerifyConnection on a resumed handshake = %v, want ErrServerKeyChanged", err)
+	}
+	if err := tc.VerifyConnection(tls.ConnectionState{}); !errors.Is(err, ErrServerKeyChanged) {
+		t.Fatalf("VerifyConnection without a certificate = %v, want ErrServerKeyChanged", err)
+	}
+}
+
+// TestDNSFailureNotUnreachable: a name that does not resolve is reported
+// as such, not as a locked or stopped credenza.
+func TestDNSFailureNotUnreachable(t *testing.T) {
+	dnsErr := &url.Error{Op: "Get", URL: "https://credenza-host:8443/v1/self", Err: &net.OpError{
+		Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "credenza-host", IsNotFound: true},
+	}}
+	err := transportError(context.Background(), dnsErr, "https://credenza-host:8443", DefaultUnlockHint)
+	if errors.As(err, new(*UnreachableError)) || !strings.Contains(err.Error(), "no such host") {
+		t.Fatalf("transportError = %v, want the DNS failure", err)
+	}
+}
+
+func TestConfigTrailingDataAndSymlink(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "credenza")
+	path := filepath.Join(dir, "client.json")
+	cfg, _ := testConfig(t, "https://credenza-host:8443", pubOf(newKey(t)))
+	cfg.Name, cfg.ProxySecret, cfg.ProxyPort = "laptop", proxySecret, 8888
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(raw, []byte("trailing")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("LoadConfig accepted trailing data")
+	}
+	if err := os.WriteFile(path, append(raw, raw...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("LoadConfig accepted a second object")
+	}
+
+	regular := filepath.Join(dir, "regular.json")
+	if err := os.WriteFile(regular, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(link); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("LoadConfig of a symlink = %v, want a refusal", err)
+	}
+}
+
+func TestSaveRequiresName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credenza", "client.json")
+	cfg, _ := testConfig(t, "https://credenza-host:8443", pubOf(newKey(t)))
+	if err := cfg.Save(path); err == nil {
+		t.Fatal("Save of an unapproved configuration succeeded")
+	}
+	assertNoFile(t, path)
+}
+
+func assertNoFile(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s exists (%v)", path, err)
 	}
 }

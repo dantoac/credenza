@@ -22,9 +22,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/sign"
 )
 
@@ -34,6 +36,13 @@ const DefaultUnlockHint = "credenza serve"
 
 // maxResponse is the largest response body read.
 const maxResponse = 1 << 20
+
+// maxMessage and maxHint bound, in bytes, the server texts kept: an
+// error message and the unlock hint.
+const (
+	maxMessage = 512
+	maxHint    = 256
+)
 
 const (
 	dialTimeout   = 10 * time.Second
@@ -123,7 +132,8 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 	if err := sign.Sign(req, body, c.key, c.serverFP, c.now()); err != nil {
 		return err
 	}
-	return send(c.hc, req, c.base, c.hint(), out)
+	_, err = send(c.hc, req, c.base, c.hint(), out)
+	return err
 }
 
 func (c *Client) hint() string {
@@ -135,14 +145,19 @@ func (c *Client) hint() string {
 
 // WaitApproved asks GET /v1/self every interval until the owner approves
 // the key, then fills Name, ProxySecret, ProxyPort and UnlockHint of the
-// client's configuration. It returns ctx's error when ctx ends first, and
-// at once any error other than the pending or the busy answer.
+// client's configuration. It keeps asking through the pending and the
+// busy answer and through network failures (a dropped connection, a
+// timeout, a credenza restarting), and returns at once any other error
+// answer, a changed server key and an approval that is not valid. When
+// ctx ends first it returns ctx's error, joined with the network failure
+// of the last attempt if that one failed.
 func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 	if every <= 0 {
 		return errors.New("WaitApproved needs a positive interval")
 	}
 	t := time.NewTimer(every)
 	defer t.Stop()
+	var last error
 	for {
 		var self struct {
 			Name        string `json:"name"`
@@ -151,26 +166,59 @@ func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 			UnlockHint  string `json:"unlock_hint"`
 		}
 		err := c.Do(ctx, "GET", "/v1/self", nil, &self)
-		if err == nil {
-			if self.Name == "" {
-				return errors.New("approved, but the server sent no client name")
-			}
-			c.cfg.Name, c.cfg.ProxyPort, c.cfg.ProxySecret, c.cfg.UnlockHint =
-				self.Name, self.ProxyPort, self.ProxySecret, self.UnlockHint
-			return nil
-		}
-		// A busy server (503) asks for a retry, like the pending answer.
 		var apiErr *APIError
-		if !errors.As(err, &apiErr) || !(apiErr.Pending || apiErr.Status == http.StatusServiceUnavailable) {
+		switch {
+		case err == nil:
+			if err := checkApproval(self.Name, self.ProxySecret, self.ProxyPort); err != nil {
+				return err
+			}
+			c.cfg.Name, c.cfg.ProxyPort, c.cfg.ProxySecret = self.Name, self.ProxyPort, self.ProxySecret
+			c.cfg.UnlockHint = printable(self.UnlockHint, maxHint)
+			return nil
+		case errors.As(err, &apiErr):
+			// A busy server (503) asks for a retry, like the pending
+			// answer; every refusal is another error answer.
+			if !apiErr.Pending && apiErr.Status != http.StatusServiceUnavailable {
+				return err
+			}
+			last = nil
+		case errors.Is(err, ErrServerKeyChanged):
 			return err
+		case ctx.Err() != nil:
+			return waitEnded(ctx, last)
+		default:
+			last = err
 		}
 		t.Reset(every)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return waitEnded(ctx, last)
 		case <-t.C:
 		}
 	}
+}
+
+// waitEnded is WaitApproved's error when ctx ends: ctx's error, joined
+// with last, the network failure of the last attempt, when there is one.
+func waitEnded(ctx context.Context, last error) error {
+	if last != nil {
+		return fmt.Errorf("%w; last attempt: %w", ctx.Err(), last)
+	}
+	return ctx.Err()
+}
+
+// checkApproval checks what GET /v1/self sends to an approved client.
+func checkApproval(name, proxySecret string, proxyPort int) error {
+	if !client.ValidName(name) {
+		return fmt.Errorf("approved, but the server sent the client name %q, which is not valid", printable(name, 80))
+	}
+	if proxySecret == "" {
+		return errors.New("approved, but the server sent no proxy secret")
+	}
+	if proxyPort < 1 || proxyPort > 65535 {
+		return fmt.Errorf("approved, but the server sent the proxy port %d, outside 1-65535", proxyPort)
+	}
+	return nil
 }
 
 // Enroll creates a new client key and sends its public key to the
@@ -187,17 +235,11 @@ func Enroll(ctx context.Context, rawURL string) (cfg *Config, serverFP, clientFP
 	if err != nil {
 		return nil, "", "", err
 	}
-	var mu sync.Mutex
-	var presented ed25519.PublicKey
-	hc := httpClient(func(raw [][]byte, _ [][]*x509.Certificate) error {
-		k, err := leafKey(raw)
-		if err != nil {
-			return err
-		}
-		mu.Lock()
-		presented = k
-		mu.Unlock()
-		return nil
+	// Any Ed25519 key is accepted here; the one pinned is read from the
+	// connection that answered.
+	hc := httpClient(func(cs tls.ConnectionState) error {
+		_, err := leafKey(cs.PeerCertificates)
+		return err
 	})
 	defer hc.CloseIdleConnections()
 	body, err := json.Marshal(map[string]string{"key": base64.StdEncoding.EncodeToString(pub)})
@@ -211,18 +253,20 @@ func Enroll(ctx context.Context, rawURL string) (cfg *Config, serverFP, clientFP
 	var res struct {
 		Server string `json:"server"`
 	}
-	if err := send(hc, req, base, DefaultUnlockHint, &res); err != nil {
+	cs, err := send(hc, req, base, DefaultUnlockHint, &res)
+	if err != nil {
 		return nil, "", "", err
 	}
-	mu.Lock()
-	serverKey := presented
-	mu.Unlock()
-	if serverKey == nil {
+	if cs == nil {
 		return nil, "", "", errors.New("the server presented no key")
+	}
+	serverKey, err := leafKey(cs.PeerCertificates)
+	if err != nil {
+		return nil, "", "", err
 	}
 	serverFP = sign.Fingerprint(serverKey)
 	if res.Server != serverFP {
-		return nil, "", "", fmt.Errorf("the server's TLS key %s is not the key %q it names", serverFP, res.Server)
+		return nil, "", "", fmt.Errorf("the server's TLS key %s is not the key %q it names", serverFP, printable(res.Server, 80))
 	}
 	cfg = &Config{
 		URL:       base,
@@ -232,31 +276,37 @@ func Enroll(ctx context.Context, rawURL string) (cfg *Config, serverFP, clientFP
 	return cfg, serverFP, sign.Fingerprint(pub), nil
 }
 
-type verifyFunc func(raw [][]byte, chains [][]*x509.Certificate) error
+type verifyFunc func(tls.ConnectionState) error
 
 // httpClient returns an HTTP client for the API: TLS 1.3, no name or
-// chain check (verify does the pinning), no session resumption, no proxy
-// from the environment.
+// chain check (verify does the pinning, in VerifyConnection, which runs
+// on every handshake, resumed or not), no session resumption, no proxy
+// from the environment, no redirects: a redirect is an error answer.
 func httpClient(verify verifyFunc) *http.Client {
-	return &http.Client{Transport: &http.Transport{
-		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
-		TLSHandshakeTimeout:   dialTimeout,
-		ResponseHeaderTimeout: headerTimeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:            tls.VersionTLS13,
-			InsecureSkipVerify:    true, // replaced by VerifyPeerCertificate
-			VerifyPeerCertificate: verify,
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
+			TLSHandshakeTimeout:   dialTimeout,
+			ResponseHeaderTimeout: headerTimeout,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				InsecureSkipVerify: true, // replaced by VerifyConnection
+				VerifyConnection:   verify,
+			},
 		},
-	}}
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
-// pinnedVerifier accepts only a certificate whose key is pinned.
+// pinnedVerifier accepts only a certificate whose key is pinned. Any
+// other certificate, an unusable one included, is ErrServerKeyChanged.
 func pinnedVerifier(base string, pinned ed25519.PublicKey) verifyFunc {
-	return func(raw [][]byte, _ [][]*x509.Certificate) error {
-		k, err := leafKey(raw)
+	return func(cs tls.ConnectionState) error {
+		k, err := leafKey(cs.PeerCertificates)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: credenza at %s: %v; pinned at enrollment %s",
+				ErrServerKeyChanged, base, err, sign.Fingerprint(pinned))
 		}
 		if !k.Equal(pinned) {
 			return fmt.Errorf("%w: credenza at %s presents key %s, pinned at enrollment %s",
@@ -267,15 +317,11 @@ func pinnedVerifier(base string, pinned ed25519.PublicKey) verifyFunc {
 }
 
 // leafKey is the Ed25519 key of the presented certificate.
-func leafKey(raw [][]byte) (ed25519.PublicKey, error) {
-	if len(raw) == 0 {
+func leafKey(certs []*x509.Certificate) (ed25519.PublicKey, error) {
+	if len(certs) == 0 {
 		return nil, errors.New("the server presented no certificate")
 	}
-	cert, err := x509.ParseCertificate(raw[0])
-	if err != nil {
-		return nil, fmt.Errorf("server certificate: %w", err)
-	}
-	k, ok := cert.PublicKey.(ed25519.PublicKey)
+	k, ok := certs[0].PublicKey.(ed25519.PublicKey)
 	if !ok {
 		return nil, errors.New("the server's key is not Ed25519; it is not a credenza")
 	}
@@ -297,34 +343,35 @@ func newRequest(ctx context.Context, method, target string, body []byte) (*http.
 	return req, nil
 }
 
-// send runs req and decodes the answer into out (see Client.Do).
-func send(hc *http.Client, req *http.Request, base, hint string, out any) error {
+// send runs req and decodes the answer into out (see Client.Do). It
+// returns the TLS state of the connection that answered.
+func send(hc *http.Client, req *http.Request, base, hint string, out any) (*tls.ConnectionState, error) {
 	resp, err := hc.Do(req)
 	if err != nil {
-		return transportError(req.Context(), err, base, hint)
+		return nil, transportError(req.Context(), err, base, hint)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
-		return fmt.Errorf("credenza at %s: reading the answer: %w", base, err)
+		return nil, fmt.Errorf("credenza at %s: reading the answer: %w", base, err)
 	}
 	if len(raw) > maxResponse {
-		return fmt.Errorf("credenza at %s: answer larger than %d bytes", base, maxResponse)
+		return nil, fmt.Errorf("credenza at %s: answer larger than %d bytes", base, maxResponse)
 	}
 	if resp.StatusCode/100 != 2 {
-		return apiError(resp.StatusCode, raw)
+		return nil, apiError(resp.StatusCode, raw)
 	}
 	switch o := out.(type) {
 	case nil:
-		return nil
+		return resp.TLS, nil
 	case *[]byte:
 		*o = raw
-		return nil
+		return resp.TLS, nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("credenza at %s: answer is not the expected JSON: %v", base, err)
+		return nil, fmt.Errorf("credenza at %s: answer is not the expected JSON: %v", base, err)
 	}
-	return nil
+	return resp.TLS, nil
 }
 
 func apiError(status int, raw []byte) error {
@@ -333,8 +380,30 @@ func apiError(status int, raw []byte) error {
 		Pending bool   `json:"pending"`
 	}
 	json.Unmarshal(raw, &body)
-	msg := strings.Join(strings.Fields(strings.TrimPrefix(body.Error, "credenza: ")), " ")
+	msg := printable(strings.TrimPrefix(body.Error, "credenza: "), maxMessage)
 	return &APIError{Status: status, Message: msg, Pending: body.Pending}
+}
+
+// printable makes a server text safe to print: white space becomes one
+// space, other characters that are not printable are dropped, and the
+// result is cut to at most max bytes, ending in "..." when cut.
+func printable(s string, max int) string {
+	s = strings.Join(strings.FieldsFunc(s, unicode.IsSpace), " ")
+	var b strings.Builder
+	for _, r := range s {
+		if r != utf8.RuneError && unicode.IsPrint(r) {
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if len(out) <= max {
+		return out
+	}
+	cut := max - len("...")
+	for cut > 0 && !utf8.RuneStart(out[cut]) {
+		cut--
+	}
+	return out[:cut] + "..."
 }
 
 // transportError classifies an error of http.Client.Do.
@@ -349,8 +418,11 @@ func transportError(ctx context.Context, err error, base, hint string) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
+	// A name that does not resolve is reported as such, not as a locked
+	// or stopped credenza.
+	var dnsErr *net.DNSError
 	var op *net.OpError
-	if errors.As(err, &op) && op.Op == "dial" {
+	if errors.As(err, &op) && op.Op == "dial" && !errors.As(err, &dnsErr) {
 		return &UnreachableError{URL: base, Hint: hint}
 	}
 	return fmt.Errorf("credenza at %s: %w", base, err)

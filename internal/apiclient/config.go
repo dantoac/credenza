@@ -4,12 +4,12 @@
 package apiclient
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -59,10 +59,16 @@ func CheckDir(dir string) error {
 	return nil
 }
 
+// maxConfig is the largest configuration file read.
+const maxConfig = 64 << 10
+
 // LoadConfig reads the configuration at path. It refuses a file that is
 // not a regular file with mode 0600, a directory whose mode is not 0700,
-// and unknown members.
+// unknown members and data after the JSON object.
 func LoadConfig(path string) (*Config, error) {
+	// Lstat refuses a symlink; the checks are then repeated on the
+	// descriptor, and SameFile ties the two, so the file read is the one
+	// checked.
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return nil, fmt.Errorf("client configuration: %w", err)
@@ -70,22 +76,33 @@ func LoadConfig(path string) (*Config, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("client configuration %s is not a regular file", path)
 	}
-	if fi.Mode().Perm() != 0o600 {
-		return nil, fmt.Errorf("client configuration %s has mode %04o, want 0600", path, fi.Mode().Perm())
-	}
 	if err := CheckDir(filepath.Dir(path)); err != nil {
 		return nil, fmt.Errorf("client configuration: %w", err)
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("client configuration: %w", err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("client configuration: %w", err)
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
+		return nil, fmt.Errorf("client configuration %s is not a regular file", path)
+	}
+	if ffi.Mode().Perm() != 0o600 {
+		return nil, fmt.Errorf("client configuration %s has mode %04o, want 0600", path, ffi.Mode().Perm())
+	}
+	dec := json.NewDecoder(io.LimitReader(f, maxConfig))
 	dec.DisallowUnknownFields()
 	var c Config
 	// A json error names the member and the offset, never a value.
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("client configuration %s: %v", path, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("client configuration %s: data after the JSON object", path)
 	}
 	if err := c.check(); err != nil {
 		return nil, fmt.Errorf("client configuration %s: %w", path, err)
@@ -93,12 +110,16 @@ func LoadConfig(path string) (*Config, error) {
 	return &c, nil
 }
 
-// Save writes c to path atomically, mode 0600. The directory is created
-// with mode 0700 when missing; an existing one with another mode is
-// refused, since LoadConfig would refuse it too.
+// Save writes c to path atomically, mode 0600, and syncs the directory.
+// It refuses a configuration without a name: one not approved yet. The
+// directory is created with mode 0700 when missing; an existing one with
+// another mode is refused, since LoadConfig would refuse it too.
 func (c *Config) Save(path string) error {
 	if err := c.check(); err != nil {
 		return err
+	}
+	if c.Name == "" {
+		return errors.New("the client configuration has no name; it is not approved yet")
 	}
 	raw, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
@@ -139,7 +160,17 @@ func (c *Config) Save(path string) error {
 		return err
 	}
 	ok = true
-	return nil
+	return syncDir(dir)
+}
+
+// syncDir makes a rename in dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // check validates the URL and both keys. Its errors never carry a key.
