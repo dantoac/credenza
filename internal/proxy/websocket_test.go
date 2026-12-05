@@ -131,7 +131,13 @@ func serveWSEchoHeader(w http.ResponseWriter, r *http.Request, extra string) {
 // tunnel, its reader and the response.
 func (h *harness) wsOpen(tok, extra string) (net.Conn, *bufio.Reader, *http.Response) {
 	h.t.Helper()
-	tc, err := h.tunnelAs("laptop", "api.example.com")
+	return h.wsOpenAt("api.example.com", "/v1/responses", tok, extra)
+}
+
+// wsOpenAt is wsOpen to host and path.
+func (h *harness) wsOpenAt(host, path, tok, extra string) (net.Conn, *bufio.Reader, *http.Response) {
+	h.t.Helper()
+	tc, err := h.tunnelAs("laptop", host)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -141,7 +147,7 @@ func (h *harness) wsOpen(tok, extra string) (net.Conn, *bufio.Reader, *http.Resp
 		h.t.Fatal(err)
 	}
 	key := base64.StdEncoding.EncodeToString(nonce[:])
-	raw := "GET /v1/responses HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer " + tok + "\r\n" +
+	raw := "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nAuthorization: Bearer " + tok + "\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n" + extra + "\r\n"
 	if _, err := io.WriteString(tc, raw); err != nil {
 		h.t.Fatal(err)
@@ -324,5 +330,36 @@ func waitNoTunnelGoroutines(t *testing.T) {
 			t.Fatalf("a goroutine in %s is still running after the cut", left)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestWebSocketRenewableCurrentValue(t *testing.T) {
+	h := newHarness(t, withSource(renewableSource()))
+	tok := h.mintRenewable()
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer EXAMPLE-ACCESS-1" {
+			http.Error(w, "bad credential", http.StatusUnauthorized)
+			return
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.WriteString(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+			"Sec-WebSocket-Accept: "+wsAccept(key)+"\r\n\r\n")
+		brw.Flush()
+	})
+	_, _, resp := h.wsOpenAt(renewableHost, "/backend-api/codex/responses", tok, wsUpgrade)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status %d, body %q, want 101", resp.StatusCode, body)
+	}
+	if got, _ := h.upstream(); got.Authorization != "Bearer EXAMPLE-ACCESS-1" {
+		t.Fatalf("upstream Authorization %q, want Bearer EXAMPLE-ACCESS-1", got.Authorization)
+	}
+	if e := h.lastAudit(); e.Decision != "allow" || e.Reason != reasonWebSocket || e.Secret != renewableName {
+		t.Fatalf("audit %+v, want allow websocket for codex", e)
 	}
 }

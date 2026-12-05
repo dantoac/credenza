@@ -52,7 +52,7 @@ const (
 type Config struct {
 	CA     *ca.Live
 	Tokens *token.Registry // the caller runs Tokens.Prune often: it ends the requests in flight of expired tokens
-	Secret func(name string) (string, bool)
+	Secret SecretSource    // asked on every allowed request, with its context
 	Audit  *audit.Log
 	// Client returns the current record of a client; nil denies every
 	// client. It is called on every CONNECT and on every request in a
@@ -525,9 +525,8 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonScope)
 		return
 	}
-	secret, ok := h.cfg.Secret(scope.Secret)
-	if !ok || secret == "" {
-		t.deny(w, ev, reasonSecret)
+	secret, scheme, renewable, ok := t.secretValue(r.Context(), w, ev, scope.Secret)
+	if !ok {
 		return
 	}
 	ev.Decision = "allow"
@@ -540,8 +539,13 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fw := &forward{
-		host: t.host, lease: scope.Lease, secret: secret, header: found.Header,
+		host: t.host, lease: scope.Lease, name: scope.Secret, renewable: renewable,
+		secret: secret, header: found.Header,
 		value: found.Cred.WithSecret(secret), cred: found.Cred.credential(secret),
+	}
+	if renewable {
+		// The scheme is the profile's, whatever the agent sent.
+		fw.value, fw.cred = scheme+" "+secret, secret
 	}
 	// The allow holds while the token stays in the registry: Done closes
 	// on revoke, when a renew drops the token and when Prune drops it
@@ -689,7 +693,9 @@ func allows(rules []policy.Rule, host, method, cleanPath string) bool {
 // forward is what the ReverseProxy hooks need about an allowed request.
 type forward struct {
 	host, lease string
-	secret      string // the real secret
+	name        string // the secret's name
+	renewable   bool   // a renewable secret: a 401 upstream marks secret stale
+	secret      string // the real secret, kept only for the scrub and for Stale
 	header      string // the credential header the token came in
 	value       string // the rewritten value of header
 	cred        string // value without its scheme: Basic holds the secret only in base64
@@ -715,11 +721,16 @@ func rewrite(pr *httputil.ProxyRequest) {
 
 // scrubResponse drops every response header and trailer whose value
 // carries the real secret or the rewritten credential. Bodies are
-// streamed, not scanned.
+// streamed, not scanned. A 401 to a request with a renewable secret marks
+// the value it used stale; the response reaches the agent as it is and
+// the request is not repeated.
 func (h *Handler) scrubResponse(resp *http.Response) error {
 	fw := forwardOf(resp.Request.Context())
 	if fw == nil {
 		return nil
+	}
+	if fw.renewable && resp.StatusCode == http.StatusUnauthorized {
+		h.cfg.Secret.Stale(fw.name, fw.secret)
 	}
 	h.scrubHeader(resp.Header, fw)
 	if resp.StatusCode == http.StatusSwitchingProtocols {
