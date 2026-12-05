@@ -6,17 +6,24 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
 )
 
 // codexLinked are the entries of the user's Codex home that the
-// temporary one links to when they exist: the configuration, the session
-// rollouts and the message history, so conversations can be resumed.
+// temporary one links to: the configuration, the session rollouts, the
+// archived ones and the message history, so conversations can be resumed.
 // Names as in openai/codex rust-v0.174.0. auth.json is never one of them.
-var codexLinked = []string{"config.toml", "sessions", "history.jsonl"}
+var codexLinked = []string{"config.toml", "sessions", "archived_sessions", "history.jsonl"}
+
+// codexMade says how a missing entry is made in an existing Codex home
+// before it is linked, so what Codex writes there outlives the run:
+// "dir", "file", or "" for one linked only when it exists.
+var codexMade = map[string]string{"sessions": "dir", "archived_sessions": "dir", "history.jsonl": "file"}
 
 // codexChatGPT logs Codex in with a ChatGPT login whose tokens are the
 // credenza token: a temporary CODEX_HOME holding an auth.json that only
@@ -25,7 +32,7 @@ type codexChatGPT struct{}
 
 func (codexChatGPT) name() string { return "codex-chatgpt" }
 
-func (codexChatGPT) prepare(dir string, tok issued, now time.Time, getenv func(string) string, home string) (map[string]string, []string, error) {
+func (codexChatGPT) prepare(dir string, tok issued, now time.Time, getenv func(string) string, home string, note func(string)) (map[string]string, []string, error) {
 	account := tok.Meta[codexAccountMeta]
 	if account == "" {
 		return nil, nil, fmt.Errorf("secret for %s has no account_id", tok.Env)
@@ -41,7 +48,6 @@ func (codexChatGPT) prepare(dir string, tok issued, now time.Time, getenv func(s
 		},
 		"last_refresh": now.UTC().Format(time.RFC3339),
 	})
-	defer clear(auth)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot encode the Codex login")
 	}
@@ -53,17 +59,55 @@ func (codexChatGPT) prepare(dir string, tok issued, now time.Time, getenv func(s
 		return nil, nil, fmt.Errorf("cannot write the Codex login")
 	}
 	if src := codexUserHome(getenv, home); src != "" {
-		for _, n := range codexLinked {
-			target := filepath.Join(src, n)
-			if _, err := os.Stat(target); err != nil {
-				continue
-			}
-			if err := os.Symlink(target, filepath.Join(ch, n)); err != nil {
-				return nil, nil, fmt.Errorf("cannot link %s into the Codex home", n)
-			}
+		if err := linkCodexHome(src, ch, note); err != nil {
+			return nil, nil, err
 		}
 	}
 	return map[string]string{"CODEX_HOME": ch}, []string{"OPENAI_API_KEY", "CODEX_API_KEY"}, nil
+}
+
+// linkCodexHome links the entries of codexLinked of the user's Codex home
+// src into ch. When src is not a directory nothing is made or linked. A
+// missing session directory or history is made first; an entry that
+// cannot be checked or made is skipped with a note naming it.
+func linkCodexHome(src, ch string, note func(string)) error {
+	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
+		return nil
+	}
+	for _, n := range codexLinked {
+		target := filepath.Join(src, n)
+		_, err := os.Stat(target)
+		switch {
+		case err == nil:
+		case !errors.Is(err, fs.ErrNotExist):
+			note(fmt.Sprintf("cannot check %s in the Codex home; not linked", n))
+			continue
+		case codexMade[n] == "":
+			continue
+		default:
+			if makeCodexEntry(target, codexMade[n]) != nil {
+				note(fmt.Sprintf("cannot create %s in the Codex home; not linked", n))
+				continue
+			}
+		}
+		if err := os.Symlink(target, filepath.Join(ch, n)); err != nil {
+			return fmt.Errorf("cannot link %s into the Codex home", n)
+		}
+	}
+	return nil
+}
+
+// makeCodexEntry makes a directory (0700) or an empty file (0600) at path,
+// which did not exist.
+func makeCodexEntry(path, kind string) error {
+	if kind == "dir" {
+		return os.Mkdir(path, 0o700)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // codexUserHome is the user's Codex home, made absolute: the inherited

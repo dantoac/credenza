@@ -1404,6 +1404,8 @@ func TestRunCodexAdapterEnv(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("OPENAI_API_KEY", "EXAMPLE-NOT-A-SECRET-2")
 	t.Setenv("CODEX_API_KEY", "EXAMPLE-NOT-A-SECRET-3")
+	// The token's own variable, inherited: dropped too.
+	t.Setenv("EXAMPLE_TOKEN", "EXAMPLE-NOT-A-SECRET-6")
 
 	code, io := f.runAs(t, "env", "codex")
 	if code != 0 {
@@ -1533,5 +1535,57 @@ func TestRunCodexNoSecretsOnOutput(t *testing.T) {
 		if secret == "" || strings.Contains(out, secret) {
 			t.Fatalf("output shows a secret, or the child lacks one")
 		}
+	}
+}
+
+// TestRunCodexTakenTokenExempt: a token the adapter takes is not exported,
+// so its env may be a name the adapter removes.
+func TestRunCodexTakenTokenExempt(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	orig := askLease
+	askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+		err := orig(ctx, api, req, l)
+		l.Tokens[0].Env = "OPENAI_API_KEY"
+		return err
+	}
+	t.Setenv("OPENAI_API_KEY", "EXAMPLE-NOT-A-SECRET-7")
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	rep := f.readReport(t)
+	if _, ok := rep.Env["OPENAI_API_KEY"]; ok {
+		t.Errorf("the child sees OPENAI_API_KEY")
+	}
+	if ch := rep.Env["CODEX_HOME"]; filepath.Base(ch) != "codex-home" || filepath.Dir(ch) != filepath.Dir(rep.Env["NODE_EXTRA_CA_CERTS"]) {
+		t.Errorf("CODEX_HOME %q is not the adapter's", ch)
+	}
+	if !strings.Contains(rep.CodexAuth, `"access_token":"crz_`) {
+		t.Errorf("auth.json holds no credenza token")
+	}
+}
+
+// TestRunCodexEntryNote: an entry of the Codex home that cannot be checked
+// gives one fixed note on stderr, and the command still runs.
+func TestRunCodexEntryNote(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	t.Setenv("CODEX_HOME", "")
+	loop := filepath.Join(f.home, ".codex", "history.jsonl")
+	if err := os.MkdirAll(filepath.Dir(loop), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	if want := "credenza: note: cannot check history.jsonl in the Codex home; not linked\n"; io.errb.String() != want {
+		t.Fatalf("stderr %q, want %q", io.errb, want)
 	}
 }

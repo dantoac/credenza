@@ -233,7 +233,8 @@ func (c *cli) runAgent(args []string) int {
 	}
 	// An unknown home only means no Codex configuration is linked.
 	home, _ := os.UserHomeDir()
-	ad, err := prepareAdapters(dir, l.Tokens, argv[0], time.Now(), os.Getenv, home)
+	note := func(msg string) { fmt.Fprintf(c.e.stderr, "credenza: note: %s\n", msg) }
+	ad, err := prepareAdapters(dir, l.Tokens, argv[0], time.Now(), os.Getenv, home, note)
 	if err != nil {
 		return c.fail(err)
 	}

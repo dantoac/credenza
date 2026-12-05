@@ -26,12 +26,23 @@ func codexToken(meta map[string]string) issued {
 }
 
 // prepareCodex runs the codex-chatgpt adapter in a fresh directory with
-// the environment env and the home given.
+// the environment env and the home given, and fails on any note.
 func prepareCodex(t *testing.T, tok issued, now time.Time, env map[string]string, home string) (dir string, set map[string]string, unset []string, err error) {
 	t.Helper()
-	dir = t.TempDir()
-	set, unset, err = codexChatGPT{}.prepare(dir, tok, now, func(k string) string { return env[k] }, home)
+	dir, set, unset, notes, err := prepareCodexNotes(t, tok, now, env, home)
+	if len(notes) != 0 {
+		t.Fatalf("notes %q", notes)
+	}
 	return dir, set, unset, err
+}
+
+// prepareCodexNotes is prepareCodex that returns the notes.
+func prepareCodexNotes(t *testing.T, tok issued, now time.Time, env map[string]string, home string) (dir string, set map[string]string, unset, notes []string, err error) {
+	t.Helper()
+	dir = t.TempDir()
+	note := func(s string) { notes = append(notes, s) }
+	set, unset, err = codexChatGPT{}.prepare(dir, tok, now, func(k string) string { return env[k] }, home, note)
+	return dir, set, unset, notes, err
 }
 
 func TestAdapterForProfileAndTool(t *testing.T) {
@@ -146,41 +157,82 @@ func TestCodexIDTokenShape(t *testing.T) {
 }
 
 func TestCodexConfigSymlink(t *testing.T) {
-	meta := map[string]string{"account_id": adapterAccount}
+	tok := codexToken(map[string]string{"account_id": adapterAccount})
+	const body = "model = \"example\"\n"
+	cases := []struct {
+		name string
+		// setup prepares home and returns the inherited CODEX_HOME and the
+		// config.toml that must be linked, "" for none.
+		setup func(t *testing.T, home string) (codexHome, config string)
+	}{
+		{"home", func(t *testing.T, home string) (string, string) {
+			return "", writeCodexFile(t, filepath.Join(home, ".codex"), "config.toml", body)
+		}},
+		{"home without config.toml", func(t *testing.T, home string) (string, string) {
+			if err := os.Mkdir(filepath.Join(home, ".codex"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return "", ""
+		}},
+		{"no Codex home", func(t *testing.T, home string) (string, string) {
+			return "", ""
+		}},
+		{"inherited CODEX_HOME", func(t *testing.T, home string) (string, string) {
+			writeCodexFile(t, filepath.Join(home, ".codex"), "config.toml", "model = \"home\"\n")
+			inherited := filepath.Join(t.TempDir(), "codex")
+			return inherited, writeCodexFile(t, inherited, "config.toml", body)
+		}},
+		{"relative CODEX_HOME", func(t *testing.T, home string) (string, string) {
+			work := t.TempDir()
+			t.Chdir(work)
+			orig := writeCodexFile(t, filepath.Join(work, "rel-codex"), "config.toml", body)
+			// The link names the absolute path: the child may change directory.
+			abs, err := filepath.Abs(orig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "rel-codex", abs
+		}},
+		{"CODEX_HOME that does not exist", func(t *testing.T, home string) (string, string) {
+			writeCodexFile(t, filepath.Join(home, ".codex"), "config.toml", "model = \"home\"\n")
+			return filepath.Join(t.TempDir(), "missing"), ""
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			home := t.TempDir()
+			codexHome, config := c.setup(t, home)
+			dir, _, _, err := prepareCodex(t, tok, time.Now(), map[string]string{"CODEX_HOME": codexHome}, home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch := filepath.Join(dir, "codex-home")
+			if config == "" {
+				assertNotExist(t, filepath.Join(ch, "config.toml"))
+				return
+			}
+			assertLink(t, filepath.Join(ch, "config.toml"), config)
+			if got := readFile(t, filepath.Join(ch, "config.toml")); got != body {
+				t.Fatalf("linked config reads %q", got)
+			}
+		})
+	}
 
-	t.Run("home", func(t *testing.T) {
+	// A Codex home that does not exist gets nothing: no link, nothing made.
+	t.Run("nothing made", func(t *testing.T) {
 		home := t.TempDir()
-		orig := writeCodexFile(t, filepath.Join(home, ".codex"), "config.toml", "model = \"example\"\n")
-		dir, _, _, err := prepareCodex(t, codexToken(meta), time.Now(), nil, home)
-		if err != nil {
-			t.Fatal(err)
+		missing := filepath.Join(t.TempDir(), "missing")
+		for _, env := range []map[string]string{nil, {"CODEX_HOME": missing}} {
+			dir, _, _, err := prepareCodex(t, tok, time.Now(), env, home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []string{"config.toml", "sessions", "archived_sessions", "history.jsonl"} {
+				assertNotExist(t, filepath.Join(dir, "codex-home", n))
+			}
+			assertNotExist(t, filepath.Join(home, ".codex"))
+			assertNotExist(t, missing)
 		}
-		assertLink(t, filepath.Join(dir, "codex-home", "config.toml"), orig)
-		if got := readFile(t, filepath.Join(dir, "codex-home", "config.toml")); got != "model = \"example\"\n" {
-			t.Fatalf("linked config reads %q", got)
-		}
-	})
-
-	t.Run("none", func(t *testing.T) {
-		dir, _, _, err := prepareCodex(t, codexToken(meta), time.Now(), nil, t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, n := range []string{"config.toml", "sessions", "history.jsonl"} {
-			assertNotExist(t, filepath.Join(dir, "codex-home", n))
-		}
-	})
-
-	t.Run("inherited CODEX_HOME", func(t *testing.T) {
-		home := t.TempDir()
-		writeCodexFile(t, filepath.Join(home, ".codex"), "config.toml", "model = \"home\"\n")
-		inherited := filepath.Join(t.TempDir(), "codex")
-		orig := writeCodexFile(t, inherited, "config.toml", "model = \"inherited\"\n")
-		dir, _, _, err := prepareCodex(t, codexToken(meta), time.Now(), map[string]string{"CODEX_HOME": inherited}, home)
-		if err != nil {
-			t.Fatal(err)
-		}
-		assertLink(t, filepath.Join(dir, "codex-home", "config.toml"), orig)
 	})
 }
 
@@ -189,8 +241,11 @@ func TestCodexSessionsSymlink(t *testing.T) {
 	src := filepath.Join(home, ".codex")
 	history := writeCodexFile(t, src, "history.jsonl", "{}\n")
 	sessions := filepath.Join(src, "sessions")
-	if err := os.Mkdir(sessions, 0o700); err != nil {
-		t.Fatal(err)
+	archived := filepath.Join(src, "archived_sessions")
+	for _, d := range []string{sessions, archived} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// A read of the home's auth.json would fail: it has no permissions.
 	origAuth := writeCodexFile(t, src, "auth.json", "EXAMPLE-NOT-A-SECRET-9")
@@ -205,12 +260,15 @@ func TestCodexSessionsSymlink(t *testing.T) {
 	}
 	ch := filepath.Join(dir, "codex-home")
 	assertLink(t, filepath.Join(ch, "sessions"), sessions)
+	assertLink(t, filepath.Join(ch, "archived_sessions"), archived)
 	assertLink(t, filepath.Join(ch, "history.jsonl"), history)
-	if err := os.WriteFile(filepath.Join(ch, "sessions", "rollout.jsonl"), []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := readFile(t, filepath.Join(sessions, "rollout.jsonl")); got != "{}\n" {
-		t.Fatalf("session file in the original reads %q", got)
+	for _, d := range []string{"sessions", "archived_sessions"} {
+		if err := os.WriteFile(filepath.Join(ch, d, "rollout.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(src, d, "rollout.jsonl")); got != "{}\n" {
+			t.Fatalf("%s file in the original reads %q", d, got)
+		}
 	}
 
 	// auth.json is the adapter's own file, never a link to the home's.
@@ -226,8 +284,10 @@ func TestCodexSessionsSymlink(t *testing.T) {
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
-	if got := readFile(t, filepath.Join(sessions, "rollout.jsonl")); got != "{}\n" {
-		t.Fatalf("session file after cleanup reads %q", got)
+	for _, d := range []string{sessions, archived} {
+		if got := readFile(t, filepath.Join(d, "rollout.jsonl")); got != "{}\n" {
+			t.Fatalf("%s file after cleanup reads %q", filepath.Base(d), got)
+		}
 	}
 	if got := readFile(t, history); got != "{}\n" {
 		t.Fatalf("history after cleanup reads %q", got)
@@ -235,6 +295,59 @@ func TestCodexSessionsSymlink(t *testing.T) {
 	if _, err := os.Lstat(origAuth); err != nil {
 		t.Fatalf("the home's auth.json is gone: %v", err)
 	}
+}
+
+// TestCodexCreatesMissingEntries: in a Codex home that exists, the
+// session directories and the history are made there when missing, so
+// what Codex writes in them outlives the run; config.toml is not.
+func TestCodexCreatesMissingEntries(t *testing.T) {
+	home := t.TempDir()
+	src := filepath.Join(home, ".codex")
+	if err := os.Mkdir(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir, _, _, err := prepareCodex(t, codexToken(map[string]string{"account_id": adapterAccount}), time.Now(), nil, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := filepath.Join(dir, "codex-home")
+	for _, d := range []string{"sessions", "archived_sessions"} {
+		assertFileMode(t, filepath.Join(src, d), 0o700|os.ModeDir)
+		assertLink(t, filepath.Join(ch, d), filepath.Join(src, d))
+	}
+	history := filepath.Join(src, "history.jsonl")
+	assertFileMode(t, history, 0o600)
+	if got := readFile(t, history); got != "" {
+		t.Fatalf("new history reads %q", got)
+	}
+	assertLink(t, filepath.Join(ch, "history.jsonl"), history)
+	assertNotExist(t, filepath.Join(src, "config.toml"))
+	assertNotExist(t, filepath.Join(ch, "config.toml"))
+}
+
+// TestCodexEntryStatError: an entry that cannot be checked (here a link
+// loop) is skipped with one fixed note naming it; the others are linked.
+func TestCodexEntryStatError(t *testing.T) {
+	home := t.TempDir()
+	src := filepath.Join(home, ".codex")
+	if err := os.Mkdir(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	loop := filepath.Join(src, "sessions")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	dir, _, _, notes, err := prepareCodexNotes(t, codexToken(map[string]string{"account_id": adapterAccount}), time.Now(), nil, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"cannot check sessions in the Codex home; not linked"}; !slices.Equal(notes, want) {
+		t.Fatalf("notes %q, want %q", notes, want)
+	}
+	ch := filepath.Join(dir, "codex-home")
+	assertNotExist(t, filepath.Join(ch, "sessions"))
+	assertLink(t, filepath.Join(ch, "archived_sessions"), filepath.Join(src, "archived_sessions"))
+	assertLink(t, filepath.Join(ch, "history.jsonl"), filepath.Join(src, "history.jsonl"))
 }
 
 func TestCodexMissingAccountID(t *testing.T) {
