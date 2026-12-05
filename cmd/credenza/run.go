@@ -163,6 +163,30 @@ func (c *cli) runAgent(args []string) int {
 	defer cancel()
 	w := watchSignals(sigs, cancel, signalGrace)
 	defer w.end()
+
+	// The CAs and the proxy are checked before the lease is asked, so a
+	// proxy that cannot prove its name costs no mint and no revoke.
+	caPEM, err := fetchCA(reqCtx, api)
+	if s := w.caught(); s != nil {
+		return c.signaled(s)
+	}
+	if err != nil {
+		return c.fail(err)
+	}
+	proxyRoots, err := proxyCAPool(caPEM)
+	if err != nil {
+		return c.fail(err)
+	}
+	// A proxy that cannot prove the name fails here, with a message that
+	// says what to do, not in the command with a client's own error.
+	err = checkProxy(reqCtx, proxyHost, cfg.ProxyPort, proxyRoots)
+	if s := w.caught(); s != nil {
+		return c.signaled(s)
+	}
+	if err != nil {
+		return c.fail(err)
+	}
+
 	var l mintedLease
 	req := map[string]any{"scope": *scope, "presenters": []string{}}
 	err = api.Do(reqCtx, "POST", "/v1/leases", req, &l)
@@ -185,26 +209,6 @@ func (c *cli) runAgent(args []string) int {
 	}
 	defer os.RemoveAll(dir)
 
-	caPEM, err := fetchCA(reqCtx, api)
-	if s := w.caught(); s != nil {
-		return c.signaled(s)
-	}
-	if err != nil {
-		return c.fail(err)
-	}
-	proxyRoots, err := proxyCAPool(caPEM)
-	if err != nil {
-		return c.fail(err)
-	}
-	// A proxy that cannot prove the name fails here, with a message that
-	// says what to do, not in the command with a client's own error.
-	err = checkProxy(reqCtx, proxyHost, cfg.ProxyPort, proxyRoots)
-	if s := w.caught(); s != nil {
-		return c.signaled(s)
-	}
-	if err != nil {
-		return c.fail(err)
-	}
 	caFile, bundleFile, roots, err := writeCA(dir, caPEM, os.Getenv("SSL_CERT_FILE"))
 	if err != nil {
 		return c.fail(err)
@@ -212,7 +216,7 @@ func (c *cli) runAgent(args []string) int {
 	if !roots {
 		fmt.Fprintf(c.e.stderr, "credenza: note: no system CA bundle found; bundle.pem holds only the credenza and proxy CAs\n")
 	}
-	childEnv, err := agentEnv(os.Environ(), cfg, l, caFile, bundleFile)
+	childEnv, err := agentEnv(os.Environ(), cfg, proxyHost, l, caFile, bundleFile)
 	if err != nil {
 		return c.fail(err)
 	}
@@ -405,13 +409,26 @@ func proxyCAPool(caPEM []byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// errNotCovered is checkProxy's error for a proxy certificate from the
+// proxy CA that does not name the host.
+var errNotCovered = errors.New("the proxy certificate does not cover the host")
+
 // checkProxy runs a TLS handshake with the proxy at host:port that
 // verifies its certificate for host against roots, as the command's
-// clients will. Its errors are fixed text and the host, never the
-// handshake error, which may quote what the peer sent.
+// clients will. The chain is verified first and the name after, so that
+// only a certificate from the proxy CA for other names gets the advice to
+// change -proxy-name: another TLS server on the port, or a validity error
+// (a clock far off), gets the second message. Its errors are fixed text
+// and the host, never the handshake error, which may quote what the peer
+// sent.
 func checkProxy(ctx context.Context, host string, port int, roots *x509.CertPool) error {
 	d := tls.Dialer{Config: &tls.Config{
-		RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
+		ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
+		// Verified in full by VerifyConnection, in two steps.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return verifyProxy(cs.PeerCertificates, host, roots)
+		},
 	}}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err == nil {
@@ -419,10 +436,30 @@ func checkProxy(ctx context.Context, host string, port int, roots *x509.CertPool
 		return nil
 	}
 	name := printableName(host)
-	if errors.As(err, new(*tls.CertificateVerificationError)) {
+	if errors.Is(err, errNotCovered) {
 		return fmt.Errorf("the proxy certificate does not cover %s; run serve with -proxy-name %s", name, name)
 	}
 	return fmt.Errorf("the proxy at %s did not complete a TLS handshake", net.JoinHostPort(name, strconv.Itoa(port)))
+}
+
+// verifyProxy verifies the proxy's chain against roots for server
+// authentication, then that the leaf names host (errNotCovered).
+func verifyProxy(certs []*x509.Certificate, host string, roots *x509.CertPool) error {
+	if len(certs) == 0 {
+		return errors.New("the proxy sent no certificate")
+	}
+	inter := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		inter.AddCert(c)
+	}
+	opts := x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if _, err := certs[0].Verify(opts); err != nil {
+		return err
+	}
+	if certs[0].VerifyHostname(host) != nil {
+		return errNotCovered
+	}
+	return nil
 }
 
 // writeCA writes ca.pem, the credenza CA and the proxy CA, and
@@ -467,17 +504,14 @@ func writeCA(dir string, caPEM []byte, inherited string) (caFile, bundleFile str
 
 // agentEnv is the command's environment: base without the proxy
 // variables, the lease's unset names and every name run sets, then the
-// proxy with the client's credentials, the CA files and one variable per
+// proxy at proxyHost (the host run checked) with the client's credentials,
+// the CA files and one variable per
 // token. Its errors never carry a value.
-func agentEnv(base []string, cfg *apiclient.Config, l mintedLease, caFile, bundleFile string) ([]string, error) {
-	u, err := url.Parse(cfg.URL)
-	if err != nil {
-		return nil, errors.New("client configuration has no valid URL")
-	}
+func agentEnv(base []string, cfg *apiclient.Config, proxyHost string, l mintedLease, caFile, bundleFile string) ([]string, error) {
 	proxy := (&url.URL{
 		Scheme: "https",
 		User:   url.UserPassword(cfg.Name, cfg.ProxySecret),
-		Host:   net.JoinHostPort(u.Hostname(), strconv.Itoa(cfg.ProxyPort)),
+		Host:   net.JoinHostPort(proxyHost, strconv.Itoa(cfg.ProxyPort)),
 	}).String()
 	set := [][2]string{
 		{"HTTPS_PROXY", proxy},
