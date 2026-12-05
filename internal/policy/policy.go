@@ -8,28 +8,17 @@
 package policy
 
 import (
-	"encoding/json/v2"
 	"fmt"
 	"net/netip"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
 
-// Policy is the content of the credenza 2 policy.json.
-//
-// Deprecated: kept only because internal/token and internal/proxy tests
-// still use it. It goes away with the rewrite of those packages.
-type Policy struct {
-	Version  int                `json:"version"` // must be 1
-	Projects map[string][]Grant `json:"projects"`
-}
-
-// Grant is one secret a project's tasks may use through a temporary token.
+// Grant is one secret a scope's holders may use through a temporary token.
 type Grant struct {
-	Env         string        `json:"env"`                   // ^[A-Z_][A-Z0-9_]{0,63}$, unique per project
+	Env         string        `json:"env"`                   // ^[A-Z_][A-Z0-9_]{0,63}$, unique per scope
 	Secret      string        `json:"secret"`                // store.ValidSecretName rules
 	TTLText     string        `json:"ttl"`                   // time.ParseDuration, 0 < ttl <= 24h
 	TokenPrefix string        `json:"token_prefix"`          // optional, ^[A-Za-z0-9_-]{0,32}$, empty means DefaultTokenPrefix
@@ -52,17 +41,9 @@ var (
 	envName     = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
 	secretName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`) // same as store.ValidSecretName
 	tokenPrefix = regexp.MustCompile(`^[A-Za-z0-9_-]{0,32}$`)
-	projectName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
 	hostName    = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	methods     = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
 )
-
-// ValidProject reports whether s is an "owner/repo" project name.
-//
-// Deprecated: internal/token still calls it; scopes use ValidScopeName.
-func ValidProject(s string) bool {
-	return projectName.MatchString(s)
-}
 
 // ValidEnv reports whether s is a grant env name, ^[A-Z_][A-Z0-9_]{0,63}$.
 func ValidEnv(s string) bool {
@@ -85,63 +66,11 @@ func ValidHost(s string) bool {
 	return err != nil
 }
 
-// Parse decodes a policy file and validates it. The decoding is strict:
-// unknown members, member names that differ only in case, duplicate
-// member names and trailing data are errors, so the policy enforced is
-// the policy a reader of the file sees.
-func Parse(b []byte) (*Policy, error) {
-	var p Policy
-	if err := json.Unmarshal(b, &p, json.RejectUnknownMembers(true)); err != nil {
-		return nil, fmt.Errorf("policy: %w", err)
-	}
-	if err := p.validate(); err != nil {
-		return nil, err
-	}
-	return &p, nil
-}
-
-// Grants returns the grants of project and whether the policy lists it.
-// A listed project may have no grants; mint denies it like a missing one.
-func (p *Policy) Grants(project string) ([]Grant, bool) {
-	g, ok := p.Projects[project]
-	return g, ok
-}
-
 // Allows reports whether a request to host with method and cleanPath (the
 // result of CleanRequestPath) matches r: a rule path ending in "/" is a
 // prefix, any other must equal cleanPath, case-sensitive (see allowsPath).
 func (r Rule) Allows(host, method, cleanPath string) bool {
 	return host == r.Host && slices.Contains(r.Methods, method) && allowsPath(r.Paths, cleanPath)
-}
-
-func (p *Policy) validate() error {
-	if p.Version != 1 {
-		return fmt.Errorf("policy: version: must be 1, got %d", p.Version)
-	}
-	names := make([]string, 0, len(p.Projects))
-	for name := range p.Projects {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if !ValidProject(name) {
-			return fmt.Errorf("policy: projects[%q]: must be owner/repo matching %s", name, projectName)
-		}
-		grants := p.Projects[name]
-		envs := map[string]bool{}
-		for i := range grants {
-			g := &grants[i]
-			at := fmt.Sprintf("projects[%q][%d]", name, i)
-			if err := g.validate(at); err != nil {
-				return err
-			}
-			if envs[g.Env] {
-				return fmt.Errorf("policy: %s.env: duplicate env %q in project", at, g.Env)
-			}
-			envs[g.Env] = true
-		}
-	}
-	return nil
 }
 
 // validate checks g and sets g.TTL. at names the grant in errors.
