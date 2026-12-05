@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -396,8 +397,20 @@ func TestChallengePartialHeadCutAtLifetime(t *testing.T) {
 	conn, br := h.challenged()
 	io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.exa")
 	wantClosed(t, conn, br, 2*time.Second, 0)
-	if u, _ := h.unauthCounts(); u != 0 {
-		t.Errorf("unauthenticated %d after the cut, want 0", u)
+	// limitConn.Close closes the socket before it frees the slot, so the
+	// peer can see EOF a few microseconds before the count drops (every
+	// run on Linux). Wait for the count, bounded, instead of reading it
+	// once.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		u, _ := h.unauthCounts()
+		if u == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unauthenticated %d two seconds after the cut, want 0", u)
+		}
+		runtime.Gosched()
 	}
 }
 
