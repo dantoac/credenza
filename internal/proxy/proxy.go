@@ -4,9 +4,11 @@
 // Package proxy is the broker's data plane: an HTTP proxy that accepts
 // CONNECT from enrolled clients that pass Proxy-Authorization, intercepts
 // the TLS tunnel with a leaf certificate from the credenza CA, and forwards
-// each request upstream with the temporary token in its Authorization
-// header replaced by the real secret, when the token's scope allows the
-// host, method and path and the client may present the token.
+// each request upstream with the temporary token in its credential header
+// (one of policy.CredentialHeaders) replaced by the real secret, when the
+// token's scope allows the host, method and path, the secret is bound to
+// that header and does not forbid the path, and the client may present
+// the token.
 package proxy
 
 import (
@@ -21,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -110,7 +113,11 @@ const (
 	reasonNoToken      = "no-token"
 	reasonToken        = "token"
 	reasonPresenter    = "presenter"
+	reasonHeader       = "header"          // the token came in a header other than its secret's
+	reasonElsewhere    = "token-elsewhere" // the token text also appears in another header, the path or the query
+	reasonBadQuery     = "bad-query"       // the query does not decode, so it cannot be searched for the token
 	reasonPath         = "path"
+	reasonForbidden    = "forbidden-path" // a deny path of the secret
 	reasonScope        = "scope"
 	reasonSecret       = "secret"
 )
@@ -400,7 +407,12 @@ type tunnel struct {
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Client: t.client, Addr: t.addr.String()}
+	found, err := FindCredential(r.Header, func(tok string) bool {
+		_, ok := h.cfg.Tokens.Lookup(tok)
+		return ok
+	})
+	path, liveInPath := h.auditPath(r, found, err == nil)
+	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: path, Client: t.client, Addr: t.addr.String()}
 	rec, ok := h.checkClient(t.client, t.secret, t.addr)
 	if !ok {
 		// The client's record no longer admits this tunnel: end it.
@@ -416,24 +428,18 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonUpgrade)
 		return
 	}
-	auths := r.Header.Values("Authorization")
-	if len(auths) == 0 {
+	if errors.Is(err, errNoCredential) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="credenza"`)
 		t.denyStatus(w, ev, reasonNoToken, http.StatusUnauthorized)
 		return
 	}
-	if len(auths) > 1 {
+	if err != nil {
 		t.deny(w, ev, reasonToken)
 		return
 	}
-	cred, ok := ParseAuthorization(auths[0])
+	scope, ok := h.cfg.Tokens.Lookup(found.Cred.Token)
 	if !ok {
-		t.deny(w, ev, reasonToken)
-		return
-	}
-	scope, ok := h.cfg.Tokens.Lookup(cred.Token)
-	if !ok {
-		t.deny(w, ev, reasonToken)
+		t.deny(w, ev, reasonToken) // revoked or expired since FindCredential
 		return
 	}
 	ev.Lease, ev.Scope, ev.Secret = scope.Lease, scope.ScopeName, scope.Secret
@@ -441,9 +447,30 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonPresenter)
 		return
 	}
+	if found.Header != scope.Header {
+		t.deny(w, ev, reasonHeader)
+		return
+	}
+	if liveInPath || tokenInPath(r.URL, found.Cred.Token) {
+		t.deny(w, ev, reasonElsewhere)
+		return
+	}
+	query, err := url.QueryUnescape(r.URL.RawQuery)
+	if err != nil {
+		t.deny(w, ev, reasonBadQuery)
+		return
+	}
+	if tokenElsewhere(r, found, query) {
+		t.deny(w, ev, reasonElsewhere)
+		return
+	}
 	cleanPath, ok := policy.CleanRequestPath(r.URL)
 	if !ok {
 		t.deny(w, ev, reasonPath)
+		return
+	}
+	if policy.DeniesPath(scope.DenyPaths, cleanPath) {
+		t.deny(w, ev, reasonForbidden)
 		return
 	}
 	if !allows(scope.Rules, t.host, r.Method, cleanPath) {
@@ -461,9 +488,10 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "credenza: audit log unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	auth := cred.WithSecret(secret)
-	_, authCred, _ := strings.Cut(auth, " ")
-	fw := &forward{host: t.host, lease: scope.Lease, secret: secret, auth: auth, cred: authCred}
+	fw := &forward{
+		host: t.host, lease: scope.Lease, secret: secret, header: found.Header,
+		value: found.Cred.WithSecret(secret), cred: found.Cred.credential(secret),
+	}
 	// The allow holds while the token stays in the registry: Done closes
 	// on revoke, when a renew drops the token and when Prune drops it
 	// expired, so a renewed lease keeps a long stream open and a lapsed
@@ -504,6 +532,94 @@ func (t *tunnel) denyStatus(w http.ResponseWriter, ev audit.Event, reason string
 	http.Error(w, "credenza: denied ("+reason+")", status)
 }
 
+// redactedPath replaces, in audit events, a path that may hold a token.
+const redactedPath = "<redacted>"
+
+// auditPath returns the path of r to audit, and true when it holds a live
+// token. Every audit event of a tunnel request uses it, whatever check
+// denies the request, and it is computed before any check runs.
+//
+// With an identified credential (FindCredential succeeded), only that
+// token counts, so another credential header value cannot hide the path:
+// the path is redactedPath when it holds that token or when one of its
+// segments is a live token, and the request is then denied
+// (token-elsewhere) before it can be forwarded. An allowed request thus
+// always audits its real path.
+//
+// Without one (no credential header, an unparsable value, no live token,
+// ambiguity), the token in play is unknown: the path is redactedPath
+// unless it provably holds no token (see hasTokenRun).
+func (h *Handler) auditPath(r *http.Request, found Found, identified bool) (string, bool) {
+	p := r.URL.Path
+	if !identified {
+		if hasTokenRun(p) {
+			return redactedPath, false
+		}
+		return p, false
+	}
+	if strings.Contains(p, found.Cred.Token) {
+		return redactedPath, true
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" {
+			continue
+		}
+		if _, ok := h.cfg.Tokens.Lookup(seg); ok {
+			return redactedPath, true
+		}
+	}
+	return p, false
+}
+
+// tokenRunLen is the shortest run of base64url characters a token holds:
+// every token is a prefix in that alphabet followed by 32 random bytes in
+// base64.RawURLEncoding (43 characters). TestTokenRunLen ties it to Mint.
+const tokenRunLen = 43
+
+// hasTokenRun reports whether s holds tokenRunLen or more consecutive
+// base64url characters, so it may contain a token. Without such a run, s
+// provably holds none.
+func hasTokenRun(s string) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			if run++; run >= tokenRunLen {
+				return true
+			}
+			continue
+		}
+		run = 0
+	}
+	return false
+}
+
+// tokenInPath reports whether tok appears in the path of u, decoded or as
+// sent.
+func tokenInPath(u *url.URL, tok string) bool {
+	return strings.Contains(u.Path, tok) || strings.Contains(u.EscapedPath(), tok)
+}
+
+// tokenElsewhere reports whether the token text of found appears in a
+// header other than found.Header or in the query, raw or decoded (query is
+// the decoded RawQuery): a copy there would reach upstream untouched.
+// Only these plain forms are detected: a double-encoded, base64 or
+// otherwise transformed copy is not.
+func tokenElsewhere(r *http.Request, found Found, query string) bool {
+	tok := found.Cred.Token
+	for name, vals := range r.Header {
+		if name == found.Header {
+			continue
+		}
+		for _, v := range vals {
+			if strings.Contains(v, tok) {
+				return true
+			}
+		}
+	}
+	return strings.Contains(r.URL.RawQuery, tok) || strings.Contains(query, tok)
+}
+
 func allows(rules []policy.Rule, host, method, cleanPath string) bool {
 	for _, rule := range rules {
 		if rule.Allows(host, method, cleanPath) {
@@ -517,8 +633,9 @@ func allows(rules []policy.Rule, host, method, cleanPath string) bool {
 type forward struct {
 	host, lease string
 	secret      string // the real secret
-	auth        string // the rewritten Authorization value
-	cred        string // auth without its scheme: Basic holds the secret only in base64
+	header      string // the credential header the token came in
+	value       string // the rewritten value of header
+	cred        string // value without its scheme: Basic holds the secret only in base64
 }
 
 type forwardKey struct{}
@@ -528,14 +645,15 @@ func forwardOf(ctx context.Context) *forward {
 	return fw
 }
 
-// rewrite sends the request to the tunnel host with the real credential.
-// The path is left as received, so the path checked is the path forwarded.
+// rewrite sends the request to the tunnel host with the real credential
+// in the header the token came in; no other header changes. The path is
+// left as received, so the path checked is the path forwarded.
 func rewrite(pr *httputil.ProxyRequest) {
 	fw := forwardOf(pr.In.Context())
 	pr.Out.URL.Scheme = "https"
 	pr.Out.URL.Host = fw.host
 	pr.Out.Host = fw.host
-	pr.Out.Header.Set("Authorization", fw.auth)
+	pr.Out.Header.Set(fw.header, fw.value)
 }
 
 // scrubResponse drops every response header and trailer whose value
@@ -556,8 +674,8 @@ func (h *Handler) scrubResponse(resp *http.Response) error {
 func (h *Handler) scrubHeader(hdr http.Header, fw *forward) {
 	for name, vals := range hdr {
 		for _, v := range vals {
-			// cred is a substring of the rewritten Authorization value,
-			// so this also catches an echo of the whole value.
+			// cred is a substring of the rewritten header value, so
+			// this also catches an echo of the whole value.
 			if strings.Contains(v, fw.secret) || strings.Contains(v, fw.cred) {
 				delete(hdr, name)
 				h.cfg.ErrorLog.Printf("credenza: proxy: dropped response header %s carrying a credential (lease %s)", name, fw.lease)

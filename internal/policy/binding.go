@@ -6,12 +6,14 @@ package policy
 import (
 	"fmt"
 	"slices"
-	"strings"
 )
 
 // CredentialHeaders are the request headers a secret may travel in. The
 // list is fixed in code so a scope cannot choose where a credential goes.
-var CredentialHeaders = []string{"Authorization", "X-Api-Key"}
+// Authorization carries a scheme; the others carry the raw value.
+// X-Auth-Key is the Cloudflare global API key, sent next to X-Auth-Email,
+// which is not a secret and is never rewritten.
+var CredentialHeaders = []string{"Authorization", "X-Api-Key", "X-Auth-Key"}
 
 // Binding ties a secret to where it may be sent: the destination hosts,
 // the header that carries it and the paths that never receive it. A scope
@@ -19,7 +21,7 @@ var CredentialHeaders = []string{"Authorization", "X-Api-Key"}
 type Binding struct {
 	Hosts     []string `json:"hosts"`                // see ValidHost; may be empty until the secret is bound
 	Header    string   `json:"header"`               // one of CredentialHeaders
-	DenyPaths []string `json:"deny_paths,omitempty"` // ending "/" = prefix, otherwise exact
+	DenyPaths []string `json:"deny_paths,omitempty"` // each covers itself and its subtree, case-folded; see DeniesPath
 }
 
 // Validate checks the binding. An empty host list is valid: a secret with
@@ -47,19 +49,7 @@ func (b Binding) Validate() error {
 }
 
 // Denies reports whether cleanPath (the result of CleanRequestPath) is a
-// path the secret must never reach: equal to a deny path, or inside one
-// that ends in "/".
+// path the secret must never reach: see DeniesPath.
 func (b Binding) Denies(cleanPath string) bool {
-	return denies(b.DenyPaths, cleanPath)
-}
-
-// denies reports whether p equals one of the deny paths or lies inside one
-// that ends in "/".
-func denies(deny []string, p string) bool {
-	for _, d := range deny {
-		if p == d || (strings.HasSuffix(d, "/") && strings.HasPrefix(p, d)) {
-			return true
-		}
-	}
-	return false
+	return DeniesPath(b.DenyPaths, cleanPath)
 }

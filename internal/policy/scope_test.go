@@ -44,14 +44,14 @@ func TestScopeRuleInsideDenyPath(t *testing.T) {
 	secrets := secretsOf(map[string]Binding{
 		"svc": {Hosts: []string{"api.example.com"}, Header: "Authorization", DenyPaths: []string{"/tokens/", "/admin"}},
 	})
-	for _, p := range []string{"/tokens/new", "/tokens/", "/admin"} {
+	for _, p := range []string{"/tokens/new", "/tokens/", "/tokens", "/admin", "/admin/x", "/Admin"} {
 		s := oneGrant("svc", getRule("api.example.com", p))
 		err := s.Validate(secrets)
 		if err == nil || !strings.Contains(err.Error(), "deny") {
 			t.Errorf("path %q: Validate error = %v, want a deny path error", p, err)
 		}
 	}
-	for _, p := range []string{"/tokens", "/admin/x", "/v1/"} {
+	for _, p := range []string{"/tokensx", "/administrator", "/v1/", "/"} {
 		s := oneGrant("svc", getRule("api.example.com", p))
 		if err := s.Validate(secrets); err != nil {
 			t.Errorf("path %q: %v", p, err)
@@ -165,7 +165,7 @@ func TestDefaultTokenPrefix(t *testing.T) {
 	if DefaultTokenPrefix != "crz_" {
 		t.Errorf("DefaultTokenPrefix = %q, want crz_", DefaultTokenPrefix)
 	}
-	if got := strings.Join(CredentialHeaders, ","); got != "Authorization,X-Api-Key" {
+	if got := strings.Join(CredentialHeaders, ","); got != "Authorization,X-Api-Key,X-Auth-Key" {
 		t.Errorf("CredentialHeaders = %s", got)
 	}
 }

@@ -5,6 +5,8 @@ package proxy
 
 import (
 	"encoding/base64"
+	"errors"
+	"net/http"
 	"testing"
 )
 
@@ -16,7 +18,7 @@ func TestParseAndRewrite(t *testing.T) {
 		ok              bool
 	}{
 		{"token crz_A", "crz_A", "token REAL", true},
-		{"Bearer sk-ant-oat01-B", "sk-ant-oat01-B", "Bearer REAL", true},
+		{"Bearer ex_oat01-B", "ex_oat01-B", "Bearer REAL", true},
 		{"bearer crz_C", "crz_C", "bearer REAL", true},
 		{"Basic " + b64("x-access-token:crz_D"), "crz_D", "Basic " + b64("x-access-token:REAL"), true},
 		{"Basic " + b64(":crz_E"), "", "", false}, // empty user: GitHub rejects it (R: git item 4)
@@ -88,5 +90,69 @@ func TestParseKeepsSchemeAndUser(t *testing.T) {
 				t.Fatalf("ParseAuthorization(%q) = %+v, %v, want %+v, true", tc.in, c, ok, tc.want)
 			}
 		})
+	}
+}
+
+func TestFindCredential(t *testing.T) {
+	live := map[string]bool{"crz_live1": true, "crz_live2": true}
+	lookup := func(tok string) bool { return live[tok] }
+	cases := []struct {
+		name   string
+		header http.Header
+		want   Found
+		none   bool // the error is errNoCredential
+		bad    bool // another error
+	}{
+		{"authorization", http.Header{"Authorization": {"token crz_live1"}},
+			Found{Header: "Authorization", Cred: Cred{Scheme: "token", Token: "crz_live1"}}, false, false},
+		{"basic", http.Header{"Authorization": {basic("x-access-token", "crz_live1")}},
+			Found{Header: "Authorization", Cred: Cred{Scheme: "Basic", User: "x-access-token", Token: "crz_live1"}}, false, false},
+		{"x-api-key raw", http.Header{"X-Api-Key": {"crz_live1"}},
+			Found{Header: "X-Api-Key", Cred: Cred{Token: "crz_live1"}}, false, false},
+		{"x-auth-key raw", http.Header{"X-Auth-Key": {"crz_live1"}, "X-Auth-Email": {"owner@example.com"}},
+			Found{Header: "X-Auth-Key", Cred: Cred{Token: "crz_live1"}}, false, false},
+		{"dead authorization, live x-api-key", http.Header{"Authorization": {"token crz_dead"}, "X-Api-Key": {"crz_live1"}},
+			Found{Header: "X-Api-Key", Cred: Cred{Token: "crz_live1"}}, false, false},
+		{"unrelated authorization, live x-api-key", http.Header{"Authorization": {"Digest x"}, "X-Api-Key": {"crz_live1"}},
+			Found{Header: "X-Api-Key", Cred: Cred{Token: "crz_live1"}}, false, false},
+		{"no credential header", http.Header{"X-Auth-Email": {"owner@example.com"}}, Found{}, true, false},
+		{"empty header", http.Header{}, Found{}, true, false},
+		{"two authorization values", http.Header{"Authorization": {"token crz_live1", "token crz_live1"}}, Found{}, false, true},
+		{"two x-api-key values", http.Header{"X-Api-Key": {"crz_live1", "crz_dead"}}, Found{}, false, true},
+		{"two live tokens", http.Header{"Authorization": {"token crz_live1"}, "X-Api-Key": {"crz_live2"}}, Found{}, false, true},
+		{"same live token twice", http.Header{"Authorization": {"token crz_live1"}, "X-Api-Key": {"crz_live1"}}, Found{}, false, true},
+		{"dead token", http.Header{"Authorization": {"token crz_dead"}}, Found{}, false, true},
+		{"unparsable authorization", http.Header{"Authorization": {"Digest crz_live1"}}, Found{}, false, true},
+		{"x-api-key with a space", http.Header{"X-Api-Key": {"crz_live1 x"}}, Found{}, false, true},
+		{"x-api-key with a control byte", http.Header{"X-Api-Key": {"crz_live1\x7f"}}, Found{}, false, true},
+		{"empty x-api-key", http.Header{"X-Api-Key": {""}}, Found{}, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := FindCredential(tc.header, lookup)
+			switch {
+			case tc.none:
+				if !errors.Is(err, errNoCredential) {
+					t.Fatalf("FindCredential = %+v, %v, want errNoCredential", got, err)
+				}
+			case tc.bad:
+				if err == nil || errors.Is(err, errNoCredential) {
+					t.Fatalf("FindCredential = %+v, %v, want an error other than errNoCredential", got, err)
+				}
+			default:
+				if err != nil || got != tc.want {
+					t.Fatalf("FindCredential = %+v, %v, want %+v", got, err, tc.want)
+				}
+			}
+			if err != nil && got != (Found{}) {
+				t.Fatalf("FindCredential = %+v on error, want zero Found", got)
+			}
+		})
+	}
+}
+
+func TestWithSecretRawValue(t *testing.T) {
+	if got := (Cred{Token: "crz_A"}).WithSecret("REAL"); got != "REAL" {
+		t.Errorf("WithSecret with no scheme = %q, want the secret alone", got)
 	}
 }
