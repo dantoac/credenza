@@ -1,0 +1,240 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bufio"
+	"io"
+	"net/http"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dantoac/credenza/internal/client"
+)
+
+func TestParseProxyAuth(t *testing.T) {
+	cases := []struct {
+		in, name, secret string
+		ok               bool
+	}{
+		{"Basic " + b64("laptop:canary-1"), "laptop", "canary-1", true},
+		{"basic " + b64("worker-1:canary:2"), "worker-1", "canary:2", true}, // the secret may hold a colon
+		{"Basic " + b64(":canary-1"), "", "", false},                        // no name
+		{"Basic " + b64("laptop:"), "", "", false},                          // no secret
+		{"Basic " + b64("laptop"), "", "", false},                           // no colon
+		{"Basic " + b64("Laptop:canary-1"), "", "", false},                  // not a client name
+		{"Basic " + b64("owner:canary-1"), "", "", false},                   // reserved name
+		{"Basic " + b64("laptop:canary\n1"), "", "", false},                 // control byte in the secret
+		{"Basic  " + b64("laptop:canary-1"), "", "", false},                 // two spaces
+		{"Basic " + b64("laptop:canary-1") + "\r\n", "", "", false},
+		{"Basic not-base64!", "", "", false},
+		{"Bearer " + b64("laptop:canary-1"), "", "", false}, // Basic only
+		{"Basic", "", "", false},
+		{"", "", "", false},
+	}
+	for _, c := range cases {
+		name, secret, ok := parseProxyAuth(c.in)
+		if name != c.name || secret != c.secret || ok != c.ok {
+			t.Errorf("parseProxyAuth(%q) = %q, %q, %v; want %q, %q, %v", c.in, name, secret, ok, c.name, c.secret, c.ok)
+		}
+	}
+}
+
+// connectStatus sends a CONNECT for api.github.com:443 with extra header
+// lines and returns the response.
+func (h *harness) connectStatus(extra string) *http.Response {
+	h.t.Helper()
+	_, _, resp := h.rawConnectAs("", "api.github.com:443", extra)
+	return resp
+}
+
+func TestProxyAuthMissing407(t *testing.T) {
+	h := newHarness(t)
+	resp := h.connectStatus("")
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Proxy-Authenticate"); got != `Basic realm="credenza"` {
+		t.Errorf("Proxy-Authenticate %q", got)
+	}
+	if events := h.auditEvents(); len(events) != 0 {
+		t.Errorf("audit events %+v, want none", events)
+	}
+	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "(client 1, not-connect 0, conn-limit 0, rate-limited 0)") {
+		t.Errorf("ErrorLog lines %q", lines)
+	}
+}
+
+func TestProxyAuthWrongSecret(t *testing.T) {
+	h := newHarness(t)
+	cases := map[string]string{
+		"wrong secret":   basic("laptop", "EXAMPLE-NOT-A-SECRET-1"),
+		"unknown client": basic("worker-9", h.proxySecret("laptop")),
+		"other's secret": basic("laptop", h.proxySecret("worker-1")),
+	}
+	for name, auth := range cases {
+		resp := h.connectStatus("Proxy-Authorization: " + auth + "\r\n")
+		if resp.StatusCode != http.StatusProxyAuthRequired {
+			t.Errorf("%s: status %d, want 407", name, resp.StatusCode)
+		}
+	}
+	resp := h.connectStatus(h.proxyAuthLine("laptop") + h.proxyAuthLine("laptop"))
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Errorf("two Proxy-Authorization headers: status %d, want 407", resp.StatusCode)
+	}
+	h.setClient("laptop", func(c *client.Client) { c.Perms = nil })
+	if resp := h.connectStatus(h.proxyAuthLine("laptop")); resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Errorf("client without the proxy permission: status %d, want 407", resp.StatusCode)
+	}
+	if events := h.auditEvents(); len(events) != 0 {
+		t.Errorf("audit events %+v, want none", events)
+	}
+}
+
+func TestProxyAuthFromRange(t *testing.T) {
+	h := newHarness(t)
+	h.setClient("laptop", func(c *client.Client) {
+		c.From = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
+	})
+	if resp := h.connectStatus(h.proxyAuthLine("laptop")); resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	h.setClient("laptop", func(c *client.Client) {
+		c.From = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}
+	})
+	if resp := h.connectStatus(h.proxyAuthLine("laptop")); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d from an allowed range, want 200", resp.StatusCode)
+	}
+}
+
+func TestProxyAuthIPv6Zone(t *testing.T) {
+	h := newHarness(t)
+	h.setClient("laptop", func(c *client.Client) {
+		c.From = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
+	})
+	r := &http.Request{
+		Header:     http.Header{"Proxy-Authorization": {basic("laptop", h.proxySecret("laptop"))}},
+		RemoteAddr: "[2001:db8::1%en0]:5000",
+	}
+	name, _, ok := h.handler.authenticate(r)
+	if !ok || name != "laptop" {
+		t.Fatalf("authenticate from a zoned address = %q, %v; want laptop, true", name, ok)
+	}
+	r.RemoteAddr = "[fe80::1%en0]:5000"
+	if _, _, ok := h.handler.authenticate(r); ok {
+		t.Fatal("authenticate from outside From succeeded")
+	}
+	if a, ok := remoteAddr("[::ffff:192.0.2.7]:1"); !ok || a != netip.MustParseAddr("192.0.2.7") {
+		t.Errorf("remoteAddr of a mapped address = %v, %v", a, ok)
+	}
+	if _, ok := remoteAddr("garbage"); ok {
+		t.Error("remoteAddr accepted garbage")
+	}
+}
+
+func TestProxyAuthChallengeThenRetry(t *testing.T) {
+	h := newHarness(t)
+	conn, br, resp := h.rawConnectAs("", "api.github.com:443", "")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Proxy-Authenticate"); got != `Basic realm="credenza"` {
+		t.Errorf("Proxy-Authenticate %q", got)
+	}
+	if resp.Close {
+		t.Fatal("407 carries Connection: close")
+	}
+	// git repeats the CONNECT on the same connection.
+	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+"\r\n")
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("repeated CONNECT on the same connection: status %d, want 200", resp.StatusCode)
+	}
+	if _, _, resp := h.rawConnect("api.github.com:443", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT with the header on a new connection: status %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestPresenterMismatch(t *testing.T) {
+	h := newHarness(t)
+	gh, _ := h.mintFor("worker-1", "worker-1")
+	resp, body := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+gh))
+	if resp.StatusCode != http.StatusForbidden || body != "credenza: denied (presenter)\n" {
+		t.Fatalf("status %d body %q, want 403 presenter", resp.StatusCode, body)
+	}
+	if n := h.hitCount(); n != 0 {
+		t.Errorf("upstream hit %d times", n)
+	}
+	if e := h.lastAudit(); e.Reason != "presenter" || e.Decision != "deny" || e.Client != "laptop" {
+		t.Errorf("audit %+v", e)
+	}
+	// worker-1 is accepted by laptop and presents laptop's tokens.
+	gh, _ = h.mintFor("worker-1", "laptop")
+	if resp, _ := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+gh)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("token of worker-1 presented by laptop: status %d, want 200", resp.StatusCode)
+	}
+	if e := h.lastAudit(); e.Decision != "allow" || e.Client != "laptop" {
+		t.Errorf("audit %+v", e)
+	}
+}
+
+func TestAcceptNarrowedDeniesNextRequest(t *testing.T) {
+	h := newHarness(t)
+	gh, _ := h.mintFor("laptop", "worker-1")
+	tc, err := h.tunnelAs("worker-1", "api.github.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	br := bufio.NewReader(tc)
+	get := func() *http.Response {
+		t.Helper()
+		io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token "+gh+"\r\n\r\n")
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+	if resp := get(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first request: status %d, want 200", resp.StatusCode)
+	}
+	h.setClient("worker-1", func(c *client.Client) { c.Accept = nil })
+	if resp := get(); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("request after Accept narrowed: status %d, want 403", resp.StatusCode)
+	}
+	if e := h.lastAudit(); e.Reason != "presenter" || e.Client != "worker-1" {
+		t.Errorf("audit %+v", e)
+	}
+	if n := h.hitCount(); n != 1 {
+		t.Errorf("upstream hit %d times, want 1", n)
+	}
+}
+
+func TestClientRemoveCutsOpenTunnel(t *testing.T) {
+	h := newHarness(t)
+	ended, _ := streamUntilCut(t, h, "worker-1", time.Hour)
+	stillOpen(t, ended, 100*time.Millisecond, "before CloseClient")
+	h.handler.CloseClient("worker-1") // no tunnel of worker-1: nothing happens
+	stillOpen(t, ended, 100*time.Millisecond, "after CloseClient of another client")
+	start := time.Now()
+	h.handler.CloseClient("laptop")
+	select {
+	case <-ended:
+		if d := time.Since(start); d >= time.Second {
+			t.Errorf("stream ended after %v, want under 1s", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stream still open 1s after CloseClient")
+	}
+}

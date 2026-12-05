@@ -15,39 +15,39 @@ func TestParseAndRewrite(t *testing.T) {
 		in, token, want string
 		ok              bool
 	}{
-		{"token fbt_A", "fbt_A", "token REAL", true},
+		{"token crz_A", "crz_A", "token REAL", true},
 		{"Bearer sk-ant-oat01-B", "sk-ant-oat01-B", "Bearer REAL", true},
-		{"bearer fbt_C", "fbt_C", "bearer REAL", true},
-		{"Basic " + b64("x-access-token:fbt_D"), "fbt_D", "Basic " + b64("x-access-token:REAL"), true},
-		{"Basic " + b64(":fbt_E"), "", "", false}, // empty user: GitHub rejects it (R: git item 4)
-		{"Basic " + b64("fbt_F"), "", "", false},  // no colon
+		{"bearer crz_C", "crz_C", "bearer REAL", true},
+		{"Basic " + b64("x-access-token:crz_D"), "crz_D", "Basic " + b64("x-access-token:REAL"), true},
+		{"Basic " + b64(":crz_E"), "", "", false}, // empty user: GitHub rejects it (R: git item 4)
+		{"Basic " + b64("crz_F"), "", "", false},  // no colon
 		{"Basic !!!", "", "", false},
 		{"Digest x", "", "", false},
 		{"token", "", "", false},
 		{"token a b", "", "", false},
 		// Cases beyond the plan list.
-		{"TOKEN fbt_G", "fbt_G", "TOKEN REAL", true},
-		{"basic " + b64("u:fbt_H"), "fbt_H", "basic " + b64("u:REAL"), true},
+		{"TOKEN crz_G", "crz_G", "TOKEN REAL", true},
+		{"basic " + b64("u:crz_H"), "crz_H", "basic " + b64("u:REAL"), true},
 		{"Basic " + b64("u:a:b"), "a:b", "Basic " + b64("u:REAL"), true},                   // RFC 7617: split at the first colon
 		{"Basic " + b64("x-access-token:"), "", "", false},                                 // empty password
 		{"Basic " + b64("u:a b"), "", "", false},                                           // whitespace in the password
-		{"Basic " + b64("u\r\n:fbt_I"), "", "", false},                                     // control bytes in the user
-		{"Basic " + b64("x access:fbt_S"), "fbt_S", "Basic " + b64("x access:REAL"), true}, // RFC 7617 allows a space in the user
+		{"Basic " + b64("u\r\n:crz_I"), "", "", false},                                     // control bytes in the user
+		{"Basic " + b64("x access:crz_S"), "crz_S", "Basic " + b64("x access:REAL"), true}, // RFC 7617 allows a space in the user
 		{"Basic dTpm\r\nYnRfSw==", "", "", false},                                          // base64 decoding skips CR and LF
 		{"Basic dTpmYnRfSx==", "", "", false},                                              // non-zero padding bits: Strict
-		{"Basic " + b64("u\x7f:fbt_T"), "", "", false},                                     // DEL in the user
-		{"Basic " + base64.RawStdEncoding.EncodeToString([]byte("u:fbt_J")), "", "", false},
+		{"Basic " + b64("u\x7f:crz_T"), "", "", false},                                     // DEL in the user
+		{"Basic " + base64.RawStdEncoding.EncodeToString([]byte("u:crz_J")), "", "", false},
 		{"Basic", "", "", false},
 		{"Basic ", "", "", false},
-		{"Basic " + b64("u:fbt_K") + " x", "", "", false},
+		{"Basic " + b64("u:crz_K") + " x", "", "", false},
 		{"token ", "", "", false},
-		{"token  fbt_L", "", "", false},
-		{" token fbt_M", "", "", false},
-		{"token fbt_N ", "", "", false},
-		{"token\tfbt_O", "", "", false},
-		{"token fbt_P\x7f", "", "", false},
-		{"Bearer fbt_Q\r\nX-Evil: 1", "", "", false},
-		{"Bearerx fbt_R", "", "", false},
+		{"token  crz_L", "", "", false},
+		{" token crz_M", "", "", false},
+		{"token crz_N ", "", "", false},
+		{"token\tcrz_O", "", "", false},
+		{"token crz_P\x7f", "", "", false},
+		{"Bearer crz_Q\r\nX-Evil: 1", "", "", false},
+		{"Bearerx crz_R", "", "", false},
 		{"", "", "", false},
 	}
 	for _, tc := range cases {
@@ -77,9 +77,9 @@ func TestParseKeepsSchemeAndUser(t *testing.T) {
 		in   string
 		want Cred
 	}{
-		{"token fbt_A", Cred{Scheme: "token", Token: "fbt_A"}},
-		{"BeArEr fbt_B", Cred{Scheme: "BeArEr", Token: "fbt_B"}},
-		{"Basic " + b64("x-access-token:fbt_C"), Cred{Scheme: "Basic", User: "x-access-token", Token: "fbt_C"}},
+		{"token crz_A", Cred{Scheme: "token", Token: "crz_A"}},
+		{"BeArEr crz_B", Cred{Scheme: "BeArEr", Token: "crz_B"}},
+		{"Basic " + b64("x-access-token:crz_C"), Cred{Scheme: "Basic", User: "x-access-token", Token: "crz_C"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.in, func(t *testing.T) {

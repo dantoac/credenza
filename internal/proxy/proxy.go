@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package proxy is the broker's data plane: an HTTP proxy that accepts
-// CONNECT from listed clients, intercepts the TLS tunnel with a leaf
-// certificate from the credenza CA, and forwards each request upstream with
-// the temporary token in its Authorization header replaced by the real
-// secret, when the token's scope allows the host, method and path.
+// CONNECT from enrolled clients that pass Proxy-Authorization, intercepts
+// the TLS tunnel with a leaf certificate from the credenza CA, and forwards
+// each request upstream with the temporary token in its Authorization
+// header replaced by the real secret, when the token's scope allows the
+// host, method and path and the client may present the token.
 package proxy
 
 import (
@@ -13,19 +14,21 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/ca"
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/token"
 )
@@ -39,18 +42,23 @@ const (
 
 // Config is what the proxy needs from serve.
 type Config struct {
-	CA               *ca.CA
-	Tokens           *token.Registry // the caller runs Tokens.Prune often: it ends the requests in flight of expired tokens
-	Secret           func(name string) (string, bool)
-	Audit            *audit.Log
-	Clients          []netip.Prefix    // empty means every client is denied
-	Upstream         http.RoundTripper // nil means NewUpstream()
-	ErrorLog         *log.Logger       // operational log; never receives header values
-	Now              func() time.Time  // nil means time.Now; drives the unaudited-deny rate limit
-	HandshakeTimeout time.Duration     // 0 means 10s; tests lower it
-	MaxConns         int               // 0 means 256: open connections, tunnels included
-	MaxConnsPerIP    int               // 0 means 32: open connections from one client address
-	DenyBurst        int               // 0 means 200: audited denies per client before the 1/s rate applies
+	CA     *ca.CA
+	Tokens *token.Registry // the caller runs Tokens.Prune often: it ends the requests in flight of expired tokens
+	Secret func(name string) (string, bool)
+	Audit  *audit.Log
+	// Client returns the current record of a client; nil denies every
+	// client. It is called on every CONNECT and on every request in a
+	// tunnel, so a change to a record applies from the next request.
+	Client             func(name string) (client.Client, bool)
+	Upstream           http.RoundTripper // nil means NewUpstream()
+	ErrorLog           *log.Logger       // operational log; never receives header values
+	Now                func() time.Time  // nil means time.Now; drives the unaudited-deny rate limit
+	HandshakeTimeout   time.Duration     // 0 means 10s; tests lower it
+	MaxConns           int               // 0 means 256: open connections, tunnels included
+	MaxUnauth          int               // 0 means 64: open connections not yet authenticated
+	MaxUnauthPerIP     int               // 0 means 8: open connections not yet authenticated from one address
+	DefaultClientConns int               // 0 means 32: open connections of a client whose MaxConns is 0
+	DenyBurst          int               // 0 means 200: audited denies per client before the 1/s rate applies
 }
 
 // NewUpstream returns the transport the proxy forwards with: no proxy (the
@@ -83,14 +91,15 @@ func NewServer(addr string, h http.Handler, errLog *log.Logger) *http.Server {
 		IdleTimeout:       outerIdleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          errLog,
+		ConnContext:       connContext,
 	}
 }
 
 // Deny reasons written to the audit log and to deny bodies.
 const (
-	reasonClient       = "client" // counted, not audited
+	reasonClient       = "client" // a failed Proxy-Authorization: counted, not audited
 	reasonNotConnect   = "not-connect"
-	reasonConnLimit    = "conn-limit"   // counted at accept, never answered
+	reasonConnLimit    = "conn-limit"   // counted at accept, never answered; audited with a 429 over a client's quota
 	reasonRateLimited  = "rate-limited" // a deny over its client's rate: the first audited, the rest counted
 	reasonPort         = "port"
 	reasonHost         = "host"
@@ -99,6 +108,7 @@ const (
 	reasonUpgrade      = "upgrade"
 	reasonNoToken      = "no-token"
 	reasonToken        = "token"
+	reasonPresenter    = "presenter"
 	reasonPath         = "path"
 	reasonScope        = "scope"
 	reasonSecret       = "secret"
@@ -110,9 +120,11 @@ type Handler struct {
 	cfg Config
 	rp  *httputil.ReverseProxy
 
-	limiter   *denyLimiter
-	mu        sync.Mutex
-	unaudited unaudited
+	limiter        *denyLimiter
+	conns          *connTable
+	unauthLifetime time.Duration
+	mu             sync.Mutex
+	unaudited      unaudited
 }
 
 // unaudited counts the denies that write no audit event.
@@ -139,13 +151,25 @@ func New(cfg Config) *Handler {
 	if cfg.MaxConns <= 0 {
 		cfg.MaxConns = defaultMaxConns
 	}
-	if cfg.MaxConnsPerIP <= 0 {
-		cfg.MaxConnsPerIP = defaultMaxConnsPerIP
+	if cfg.MaxUnauth <= 0 {
+		cfg.MaxUnauth = defaultMaxUnauth
+	}
+	if cfg.MaxUnauthPerIP <= 0 {
+		cfg.MaxUnauthPerIP = defaultMaxUnauthPerIP
+	}
+	if cfg.DefaultClientConns <= 0 {
+		cfg.DefaultClientConns = defaultClientConns
 	}
 	if cfg.DenyBurst <= 0 {
 		cfg.DenyBurst = defaultDenyBurst
 	}
-	h := &Handler{cfg: cfg, limiter: newDenyLimiter(denyRate, cfg.DenyBurst)}
+	if cfg.Client == nil {
+		cfg.Client = func(string) (client.Client, bool) { return client.Client{}, false }
+	}
+	h := &Handler{
+		cfg: cfg, limiter: newDenyLimiter(denyRate, cfg.DenyBurst),
+		conns: newConnTable(), unauthLifetime: defaultUnauthLifetime,
+	}
 	h.rp = &httputil.ReverseProxy{
 		Rewrite:        rewrite,
 		FlushInterval:  -1,
@@ -157,32 +181,26 @@ func New(cfg Config) *Handler {
 	return h
 }
 
+// ServeHTTP serves the CONNECT requests of the outer server, in order:
+// Proxy-Authorization (a 407 challenge on failure, counted, connection
+// kept open for the repeated CONNECT), the client's connection quota, the
+// port and the host, which a token the client may present must allow.
+//
+// net/http closes a connection after any answer to a CONNECT, so every
+// CONNECT is hijacked and answered here: git sends Proxy-Authorization
+// only after a 407 and repeats the CONNECT on the same connection.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Every answer here is a deny: close the connection so a peer cannot
-	// keep it open. Hijack ignores response headers.
-	w.Header().Set("Connection", "close")
-	client, ok := clientAddr(r.RemoteAddr, h.cfg.Clients)
-	if !ok {
-		h.countDeny(w, reasonClient)
-		return
-	}
 	if r.Method != http.MethodConnect {
+		// Close the connection, so a peer cannot keep it open.
+		w.Header().Set("Connection", "close")
 		h.countDeny(w, reasonNotConnect)
 		return
 	}
-	ev := audit.Event{Event: "proxy", Method: r.Method, Addr: client.String()}
-	host, port, err := net.SplitHostPort(r.Host)
-	if err != nil {
-		host, port = r.Host, ""
-	}
-	host = strings.ToLower(host)
-	ev.Host = host
-	if port != "443" || !policy.ValidHost(host) {
-		h.deny(w, ev, reasonPort)
-		return
-	}
-	if !h.cfg.Tokens.HostAllowed(host) {
-		h.deny(w, ev, reasonHost)
+	lc := connOf(r.Context())
+	if lc == nil {
+		h.cfg.ErrorLog.Printf("credenza: proxy: connection not accepted by the proxy listener")
+		w.Header().Set("Connection", "close")
+		http.Error(w, "credenza: proxy misconfigured", http.StatusInternalServerError)
 		return
 	}
 	conn, brw, err := http.NewResponseController(w).Hijack()
@@ -191,12 +209,110 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	tc, err := h.handshake(r.Context(), conn, brw.Reader, host)
+	h.serveConnect(r.Context(), lc, conn, brw.Reader, r)
+}
+
+// serveConnect answers the CONNECT r on its hijacked connection. Every
+// answer but the 407 and the 200 closes the connection.
+func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn, br *bufio.Reader, r *http.Request) {
+	name, c, ok := h.authenticate(r)
+	for !ok {
+		// The connection stays unauthenticated, within the
+		// unauthenticated lifetime the listener enforces.
+		h.count(reasonClient)
+		if writeResponse(conn, http.StatusProxyAuthRequired, "credenza: proxy authentication required",
+			"Proxy-Authenticate: Basic realm=\"credenza\"\r\n", false) != nil {
+			return
+		}
+		next, nbr, err := readConnect(conn, br)
+		if err != nil {
+			return
+		}
+		if next.Method != http.MethodConnect {
+			h.count(reasonNotConnect)
+			writeDeny(conn, http.StatusForbidden, reasonNotConnect)
+			return
+		}
+		next.RemoteAddr = r.RemoteAddr
+		r, br = next, nbr
+		name, c, ok = h.authenticate(r)
+	}
+	ev := audit.Event{Event: "proxy", Method: r.Method, Client: name, Addr: lc.addr.String()}
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host, port = r.Host, ""
+	}
+	host = strings.ToLower(host)
+	ev.Host = host
+	limit := c.MaxConns
+	if limit <= 0 {
+		limit = h.cfg.DefaultClientConns
+	}
+	if !h.conns.promote(lc, name, limit) {
+		h.audit(ev, reasonConnLimit)
+		writeDeny(conn, http.StatusTooManyRequests, reasonConnLimit)
+		return
+	}
+	if port != "443" || !policy.ValidHost(host) {
+		h.audit(ev, reasonPort)
+		writeDeny(conn, http.StatusForbidden, reasonPort)
+		return
+	}
+	if !h.cfg.Tokens.HostAllowedFor(name, host) {
+		h.audit(ev, reasonHost)
+		writeDeny(conn, http.StatusForbidden, reasonHost)
+		return
+	}
+	tc, err := h.handshake(ctx, conn, br, host)
 	if err != nil {
 		h.audit(ev, reasonTLS)
 		return
 	}
-	h.serveTunnel(tc, host, client)
+	h.serveTunnel(tc, host, name, ev.Addr)
+}
+
+// readConnect reads the next request head on a hijacked outer connection,
+// as the outer server would: within outerIdleTimeout and maxHeaderBytes.
+// It returns the request and the reader that holds what followed it.
+func readConnect(conn net.Conn, br *bufio.Reader) (*http.Request, *bufio.Reader, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(outerIdleTimeout)); err != nil {
+		return nil, nil, err
+	}
+	nbr := bufio.NewReader(io.LimitReader(&prereadConn{Conn: conn, r: br}, maxHeaderBytes))
+	req, err := http.ReadRequest(nbr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if req.ContentLength != 0 {
+		return nil, nil, errors.New("CONNECT with a body")
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return nil, nil, err
+	}
+	return req, nbr, nil
+}
+
+// writeDeny answers a denied CONNECT and asks the peer to close.
+func writeDeny(conn net.Conn, status int, reason string) {
+	writeResponse(conn, status, "credenza: denied ("+reason+")", "", true)
+}
+
+// writeResponse writes a plain-text answer on a hijacked outer connection,
+// with the extra header lines in header, within outerIdleTimeout.
+func writeResponse(conn net.Conn, status int, body, header string, closeConn bool) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(outerIdleTimeout)); err != nil {
+		return err
+	}
+	if closeConn {
+		header += "Connection: close\r\n"
+	}
+	body += "\n"
+	_, err := fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: %d\r\n%s\r\n%s",
+		status, http.StatusText(status), len(body), header, body)
+	if err != nil {
+		return err
+	}
+	return conn.SetWriteDeadline(time.Time{})
 }
 
 // handshake answers the CONNECT and runs the TLS server handshake with a
@@ -232,10 +348,10 @@ func (h *Handler) handshake(ctx context.Context, conn net.Conn, buffered *bufio.
 }
 
 // serveTunnel serves the requests of one decrypted tunnel until it closes.
-func (h *Handler) serveTunnel(tc *tls.Conn, host string, client netip.Addr) {
+func (h *Handler) serveTunnel(tc *tls.Conn, host, client, addr string) {
 	ln := newOneConnListener(tc)
 	srv := &http.Server{
-		Handler:           &tunnel{h: h, host: host, client: client.String()},
+		Handler:           &tunnel{h: h, host: host, client: client, addr: addr},
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    maxHeaderBytes,
@@ -249,18 +365,19 @@ func (h *Handler) serveTunnel(tc *tls.Conn, host string, client netip.Addr) {
 	srv.Serve(ln)
 }
 
-// tunnel handles the requests inside one CONNECT tunnel to host. The
-// server calls it for one request at a time.
+// tunnel handles the requests inside one CONNECT tunnel to host, opened
+// by client from addr. The server calls it for one request at a time.
 type tunnel struct {
 	h      *Handler
 	host   string
 	client string
+	addr   string
 	denies int
 }
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Addr: t.client}
+	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Client: t.client, Addr: t.addr}
 	if !strings.EqualFold(stripPort(r.Host), t.host) {
 		t.deny(w, ev, reasonHostMismatch)
 		return
@@ -290,6 +407,10 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Lease, ev.Scope, ev.Secret = scope.Lease, scope.ScopeName, scope.Secret
+	if !t.presents(scope) {
+		t.deny(w, ev, reasonPresenter)
+		return
+	}
 	cleanPath, ok := policy.CleanRequestPath(r.URL)
 	if !ok {
 		t.deny(w, ev, reasonPath)
@@ -328,6 +449,17 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	h.rp.ServeHTTP(w, r.WithContext(context.WithValue(ctx, forwardKey{}, fw)))
+}
+
+// presents reports whether the tunnel's client may present a token of
+// scope: it is one of the lease's presenters and its current record
+// accepts the lease's owner.
+func (t *tunnel) presents(scope token.Scope) bool {
+	if !slices.Contains(scope.Presenters, t.client) {
+		return false
+	}
+	c, ok := t.h.cfg.Client(t.client)
+	return ok && c.Accepts(scope.Owner, t.client)
 }
 
 // deny answers 403 for a denied request inside the tunnel.
@@ -430,20 +562,14 @@ func (h *Handler) upstreamError(w http.ResponseWriter, r *http.Request, err erro
 	http.Error(w, "credenza: upstream error", http.StatusBadGateway)
 }
 
-// deny writes a deny event with reason and answers 403.
-func (h *Handler) deny(w http.ResponseWriter, ev audit.Event, reason string) {
-	h.audit(ev, reason)
-	http.Error(w, "credenza: denied ("+reason+")", http.StatusForbidden)
-}
-
 // audit writes a deny event, or counts it when the client is over its
-// rate of audited denies: a listed client looping on a denied request
-// must not fill the audit log. The first deny over the rate is written
-// with reason rate-limited instead of its own, so the log shows where an
-// episode of counted denies starts. Allows are never limited. A failed
-// deny write still denies.
+// rate of audited denies (see limiterKey): a client looping on a denied
+// request must not fill the audit log. The first deny over the rate is
+// written with reason rate-limited instead of its own, so the log shows
+// where an episode of counted denies starts. Allows are never limited. A
+// failed deny write still denies.
 func (h *Handler) audit(ev audit.Event, reason string) {
-	if ok, first := h.limiter.allow(ev.Addr, h.cfg.Now()); !ok {
+	if ok, first := h.limiter.allow(limiterKey(ev), h.cfg.Now()); !ok {
 		if !first {
 			h.count(reasonRateLimited)
 			return
@@ -454,6 +580,16 @@ func (h *Handler) audit(ev audit.Event, reason string) {
 	if err := h.cfg.Audit.Write(ev); err != nil {
 		h.cfg.ErrorLog.Printf("credenza: proxy: audit log write failed for a %s deny: %v", reason, err)
 	}
+}
+
+// limiterKey is the deny limiter's bucket for ev: the client name once
+// authenticated, the address before. The prefixes keep the two apart: a
+// client name may look like an address.
+func limiterKey(ev audit.Event) string {
+	if ev.Client != "" {
+		return "client:" + ev.Client
+	}
+	return "addr:" + ev.Addr
 }
 
 // countDeny answers 403 without an audit event: anyone on the LAN can send
@@ -489,28 +625,6 @@ func (h *Handler) count(reason string) {
 			u.since.UTC().Format(time.RFC3339))
 		*u = unaudited{since: now, reported: true}
 	}
-}
-
-// clientAllowed reports whether remoteAddr is inside one of clients.
-func clientAllowed(remoteAddr string, clients []netip.Prefix) bool {
-	_, ok := clientAddr(remoteAddr, clients)
-	return ok
-}
-
-// clientAddr returns the IP of remoteAddr, without IPv4 mapping or zone,
-// and whether one of clients contains it.
-func clientAddr(remoteAddr string, clients []netip.Prefix) (netip.Addr, bool) {
-	ap, err := netip.ParseAddrPort(remoteAddr)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	addr := ap.Addr().Unmap().WithZone("")
-	for _, p := range clients {
-		if p.Contains(addr) {
-			return addr, true
-		}
-	}
-	return netip.Addr{}, false
 }
 
 // isUpgrade reports whether h asks for a protocol upgrade: an Upgrade
