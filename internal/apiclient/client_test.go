@@ -667,7 +667,7 @@ func TestWaitApprovedValidatesApproval(t *testing.T) {
 	}
 	e.mu.Lock()
 	e.approved = true
-	e.self = map[string]any{"unlock_hint": "ssh credenza-host\x1b]0;x\x07 credenza serve‮" + strings.Repeat("x", 4096)}
+	e.self = map[string]any{"unlock_hint": "ssh credenza-host\x1b]0;x\x07 credenza serve\u202e" + strings.Repeat("x", 4096)}
 	e.mu.Unlock()
 	if err := c.WaitApproved(context.Background(), time.Millisecond, nil); err != nil {
 		t.Fatal(err)
@@ -691,7 +691,7 @@ func assertPrintable(t *testing.T, s string) {
 // and is bounded.
 func TestAPIErrorCleaned(t *testing.T) {
 	identity := newKey(t)
-	msg := "credenza: bad\x1b[2J\r\nthing‮ " + strings.Repeat("y", 100000)
+	msg := "credenza: bad\x1b[2J\r\nthing\u202e " + strings.Repeat("y", 100000)
 	srv := newFakeServer(t, identity, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 	})

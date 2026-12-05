@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -32,11 +33,12 @@ import (
 const runSyntax = "credenza run [-config <file>] [-scope <scope>] -- <command> [args...]"
 
 // revokeTimeout bounds the revocation of the lease when the command
-// ends; requestTimeout bounds the lease and CA requests, which signals do
-// not cancel.
+// ends; requestTimeout bounds the lease and CA requests; signalGrace is
+// how long they may still take once a signal is caught.
 const (
 	revokeTimeout  = 10 * time.Second
 	requestTimeout = 60 * time.Second
+	signalGrace    = 2 * time.Second
 )
 
 // issued is one token of a lease: the env it is exported as, its value,
@@ -70,11 +72,18 @@ var inForeground = terminalForeground
 // before the command starts. Tests use it to send one.
 var beforeLaunch = func(chan<- os.Signal) {}
 
+// fetchCA asks the credenza CA as raw PEM. Tests replace it.
+var fetchCA = func(ctx context.Context, api *apiclient.Client) ([]byte, error) {
+	var b []byte
+	err := api.Do(ctx, "GET", "/v1/ca", nil, &b)
+	return b, err
+}
+
 // fixedVars are the variables run sets itself; no token may use them.
 var fixedVars = []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"}
 
 // proxyVars are dropped from the inherited environment: run sets the
-// proxy itself.
+// proxy itself. No token may use them either.
 var proxyVars = []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"}
 
 // systemRoots are the system CA bundles bundle.pem starts with, the
@@ -136,20 +145,28 @@ func (c *cli) runAgent(args []string) int {
 		return c.fail(err)
 	}
 
-	// A signal does not cancel the requests: a lease the server created
-	// is always read, so it can be revoked. A signal caught meanwhile ends
-	// run before the command starts.
+	// A signal does not cancel the requests at once: a lease the server
+	// created is read, so it can be revoked. Once a signal is caught they
+	// get signalGrace more, then run ends before the command starts.
 	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), requestTimeout)
 	defer cancel()
+	w := watchSignals(sigs, cancel, signalGrace)
+	defer w.end()
 	var l mintedLease
 	req := map[string]any{"scope": *scope, "presenters": []string{}}
-	if err := api.Do(reqCtx, "POST", "/v1/leases", req, &l); err != nil {
+	err = api.Do(reqCtx, "POST", "/v1/leases", req, &l)
+	if err == nil && leaseID.MatchString(l.Lease) {
+		defer c.revoke(api, l.Lease)
+	}
+	if s := w.caught(); s != nil {
+		return c.signaled(s)
+	}
+	if err != nil {
 		return c.fail(err)
 	}
 	if !leaseID.MatchString(l.Lease) {
 		return c.fail(errors.New("the credenza answered a lease without a valid id"))
 	}
-	defer c.revoke(api, l.Lease)
 
 	dir, err := os.MkdirTemp("", "credenza-run-")
 	if err != nil {
@@ -157,8 +174,11 @@ func (c *cli) runAgent(args []string) int {
 	}
 	defer os.RemoveAll(dir)
 
-	var caPEM []byte
-	if err := api.Do(reqCtx, "GET", "/v1/ca", nil, &caPEM); err != nil {
+	caPEM, err := fetchCA(reqCtx, api)
+	if s := w.caught(); s != nil {
+		return c.signaled(s)
+	}
+	if err != nil {
 		return c.fail(err)
 	}
 	caFile, bundleFile, roots, err := writeCA(dir, caPEM, os.Getenv("SSL_CERT_FILE"))
@@ -178,11 +198,18 @@ func (c *cli) runAgent(args []string) int {
 	cmd.Env = childEnv
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = c.e.stdin, c.e.stdout, c.e.stderr
 	// A signal that came before the command started ends run here.
+	if s := w.end(); s != nil {
+		return c.signaled(s)
+	}
 	beforeLaunch(sigs)
+	// A SIGINT or SIGQUIT the terminal sends between this check and the
+	// start is not passed on by forwardLoop when run is in the foreground
+	// group, though the command did not exist yet to get it from the
+	// terminal. The window is a few microseconds and the user can press
+	// the key again; accepted.
 	select {
 	case s := <-sigs:
-		fmt.Fprintf(c.e.stderr, "credenza: interrupted\n")
-		return 128 + signalNumber(s)
+		return c.signaled(s)
 	default:
 	}
 	if err := cmd.Start(); err != nil {
@@ -192,7 +219,8 @@ func (c *cli) runAgent(args []string) int {
 	forwarded := make(chan struct{})
 	go func() {
 		defer close(forwarded)
-		forwardLoop(sigs, stopForward, inForeground, func(s os.Signal) { cmd.Process.Signal(s) })
+		foreground := func() bool { return inForeground() && sameGroup(cmd.Process.Pid) }
+		forwardLoop(sigs, stopForward, foreground, func(s os.Signal) { cmd.Process.Signal(s) })
 	}()
 	cmd.Wait()
 	close(stopForward)
@@ -201,9 +229,9 @@ func (c *cli) runAgent(args []string) int {
 }
 
 // forwardSignal reports whether run passes s on to the command. A
-// terminal sends SIGINT and SIGQUIT to its whole foreground group, the
-// command included, so run passes them on only when it is not in that
-// group; SIGTERM and SIGHUP always.
+// terminal sends SIGINT and SIGQUIT to its whole foreground group, so run
+// passes them on only when foreground is false: run is not in that
+// group, or the command left run's group; SIGTERM and SIGHUP always.
 func forwardSignal(s os.Signal, foreground func() bool) bool {
 	if s == os.Interrupt || s == syscall.SIGQUIT {
 		return !foreground()
@@ -224,6 +252,65 @@ func forwardLoop(sigs <-chan os.Signal, stop <-chan struct{}, foreground func() 
 			return
 		}
 	}
+}
+
+// sameGroup reports whether process pid is in run's process group. When
+// its group cannot be read run treats it as another group and passes the
+// signal on.
+func sameGroup(pid int) bool {
+	g, err := syscall.Getpgid(pid)
+	return err == nil && g == syscall.Getpgrp()
+}
+
+// signalWatch holds the first signal caught while run waits on the
+// credenza, before the command starts.
+type signalWatch struct {
+	mu   sync.Mutex
+	sig  os.Signal
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+}
+
+// watchSignals reads sigs until end is called; on the first signal it
+// calls cancel after grace, so a request in flight ends.
+func watchSignals(sigs <-chan os.Signal, cancel func(), grace time.Duration) *signalWatch {
+	w := &signalWatch{stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		select {
+		case s := <-sigs:
+			w.mu.Lock()
+			w.sig = s
+			w.mu.Unlock()
+			t := time.AfterFunc(grace, cancel)
+			<-w.stop
+			t.Stop()
+		case <-w.stop:
+		}
+	}()
+	return w
+}
+
+// caught is the signal caught so far, or nil.
+func (w *signalWatch) caught() os.Signal {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sig
+}
+
+// end stops the watch, after which signals stay in sigs, and returns the
+// signal caught, or nil. It may be called more than once.
+func (w *signalWatch) end() os.Signal {
+	w.once.Do(func() { close(w.stop) })
+	<-w.done
+	return w.caught()
+}
+
+// signaled ends run for signal s caught before the command started.
+func (c *cli) signaled(s os.Signal) int {
+	fmt.Fprintf(c.e.stderr, "credenza: interrupted\n")
+	return 128 + signalNumber(s)
 }
 
 // startFailed reports a command that did not start, with a shell's exit
@@ -257,8 +344,9 @@ func (c *cli) revoke(api *apiclient.Client, id string) {
 
 // writeCA writes ca.pem, the credenza CA, and bundle.pem, the system
 // roots followed by the CA, in dir, both mode 0600. The roots are the
-// first that exist of inherited (an SSL_CERT_FILE, may be empty) and
-// systemRoots; roots is false when none does.
+// first regular file that can be read of inherited (an SSL_CERT_FILE, may
+// be empty) and systemRoots; any other is skipped, whatever the error, so
+// no error text naming it is printed. roots is false when none can.
 func writeCA(dir string, caPEM []byte, inherited string) (caFile, bundleFile string, roots bool, err error) {
 	if b, _ := pem.Decode(caPEM); b == nil || b.Type != "CERTIFICATE" {
 		return "", "", false, errors.New("the credenza CA is not a PEM certificate")
@@ -274,7 +362,7 @@ func writeCA(dir string, caPEM []byte, inherited string) (caFile, bundleFile str
 		}
 		b, err := os.ReadFile(p)
 		if err != nil {
-			return "", "", false, err
+			continue
 		}
 		bundle, roots = b, true
 		break
@@ -308,7 +396,6 @@ func agentEnv(base []string, cfg *apiclient.Config, l mintedLease, caFile, bundl
 		User:   url.UserPassword(cfg.Name, cfg.ProxySecret),
 		Host:   net.JoinHostPort(u.Hostname(), strconv.Itoa(cfg.ProxyPort)),
 	}).String()
-	// In the order of fixedVars.
 	set := [][2]string{
 		{"HTTPS_PROXY", proxy},
 		{"https_proxy", proxy},
@@ -318,17 +405,30 @@ func agentEnv(base []string, cfg *apiclient.Config, l mintedLease, caFile, bundl
 		{"CODEX_CA_CERTIFICATE", bundleFile},
 		{"SSL_CERT_FILE", bundleFile},
 	}
+	// taken says why a name cannot hold a token: what run does with it,
+	// or "" for the env of a token already seen.
+	taken := map[string]string{}
+	for _, n := range l.Unset {
+		taken[n] = "which the lease unsets"
+	}
+	for _, n := range proxyVars {
+		taken[n] = "which run removes"
+	}
+	for _, n := range fixedVars {
+		taken[n] = "which run sets itself"
+	}
 	for _, t := range l.Tokens {
 		if !envName.MatchString(t.Env) {
 			return nil, fmt.Errorf("the credenza answered a token for %q, which is not a variable name", printableName(t.Env))
 		}
 		// The name is checked above, so it is safe to print.
-		if slices.Contains(fixedVars, t.Env) {
-			return nil, fmt.Errorf("the credenza answered a token for %s, which run sets itself", t.Env)
+		if why, ok := taken[t.Env]; ok {
+			if why == "" {
+				return nil, fmt.Errorf("the credenza answered two tokens for %s", t.Env)
+			}
+			return nil, fmt.Errorf("the credenza answered a token for %s, %s", t.Env, why)
 		}
-		if slices.ContainsFunc(set[len(fixedVars):], func(kv [2]string) bool { return kv[0] == t.Env }) {
-			return nil, fmt.Errorf("the credenza answered two tokens for %s", t.Env)
-		}
+		taken[t.Env] = ""
 		set = append(set, [2]string{t.Env, t.Token})
 	}
 	drop := slices.Concat(proxyVars, l.Unset)
