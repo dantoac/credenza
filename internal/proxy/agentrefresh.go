@@ -47,6 +47,14 @@ func (h *Handler) refreshProfiles(presenter, host string) []policy.Profile {
 // agent refresh rule, for a secret of a live token presenter may present.
 // Such a host is intercepted even when no token scope allows it, so the
 // agent's own refresh never reaches the real server.
+//
+// Interception keys on the lease's presenter list alone, through
+// Registry.SecretsFor, without the client's Accept list: a lease naming a
+// client as presenter makes the token host a refresh host for it even
+// when it does not accept the owner. That fails closed (the stub still
+// checks Accept and answers 401, other paths are 403, and a Direct client
+// loses direct access to that host while the lease lives) and is
+// intended: no request of a presenter reaches the real refresh server.
 func (h *Handler) refreshHost(presenter, host string) bool {
 	return len(h.refreshProfiles(presenter, host)) > 0
 }

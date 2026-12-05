@@ -498,7 +498,9 @@ func (r *Registry) SecretLive(secret string) bool {
 }
 
 // SecretsFor returns the names of the secrets of the live tokens that
-// presenter may present, sorted, each once.
+// presenter may present, sorted, each once. It reads the presenter list
+// alone, not the presenter's Accept list; the proxy's agent refresh
+// interception keys on it that way on purpose, so it fails closed.
 func (r *Registry) SecretsFor(presenter string) []string {
 	now := r.now()
 	r.mu.RLock()

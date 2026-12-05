@@ -4,24 +4,31 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/token"
 )
 
 const (
-	refreshHostName = "auth.example.com"
-	refreshURL      = "https://auth.example.com/oauth/token"
-	otherRenewable  = "other-renewable"
+	refreshHostName  = "auth.example.com"
+	refreshURL       = "https://auth.example.com/oauth/token"
+	otherRenewable   = "other-renewable"
+	altPathRenewable = "alt-path-renewable"
 )
 
 // stubProfile is the profile of the renewable test secret codex.
@@ -42,13 +49,19 @@ func withProfiles(m map[string]policy.Profile) func(*Config) {
 	}
 }
 
-// refreshHarness is a harness whose secret codex has profile p and whose
-// secret other-renewable has a stub profile on another host.
+// refreshHarness is a harness whose secret codex has profile p, whose
+// secret other-renewable has a stub profile on another host and whose
+// secret alt-path-renewable has a stub profile on the same host with
+// another refresh path.
 func refreshHarness(t *testing.T, p policy.Profile, opts ...func(*Config)) *harness {
 	t.Helper()
 	other := stubProfile()
 	other.TokenURL = "https://login.example.com/oauth/token"
-	opts = append([]func(*Config){withProfiles(map[string]policy.Profile{renewableName: p, otherRenewable: other})}, opts...)
+	alt := stubProfile()
+	alt.TokenURL = "https://auth.example.com/oauth/alt"
+	alt.AgentRefreshPath = "/oauth/alt"
+	profiles := map[string]policy.Profile{renewableName: p, otherRenewable: other, altPathRenewable: alt}
+	opts = append([]func(*Config){withProfiles(profiles)}, opts...)
 	return newHarness(t, opts...)
 }
 
@@ -56,7 +69,13 @@ func refreshHarness(t *testing.T, p policy.Profile, opts ...func(*Config)) *harn
 // grant for secret, bound to chatgpt.com in Authorization.
 func (h *harness) mintRenewableFor(owner, presenter, secret string) (lease, tok string) {
 	h.t.Helper()
-	g := policy.Grant{Env: "CODEX_TOKEN", Secret: secret, TTL: time.Hour,
+	return h.mintRenewableTTL(owner, presenter, secret, time.Hour)
+}
+
+// mintRenewableTTL is mintRenewableFor with a grant of ttl.
+func (h *harness) mintRenewableTTL(owner, presenter, secret string, ttl time.Duration) (lease, tok string) {
+	h.t.Helper()
+	g := policy.Grant{Env: "CODEX_TOKEN", Secret: secret, TTL: ttl,
 		Allow: []policy.Rule{{Host: renewableHost, Methods: []string{"GET", "POST"}, Paths: []string{"/backend-api/codex/"}}}}
 	lease, _, issued, err := h.tokens.Mint(token.MintSpec{
 		Owner: owner, Scope: "example/codex", Presenters: []string{presenter},
@@ -85,7 +104,8 @@ func refreshJSON(tok string) string {
 }
 
 // wantStubAnswer checks a 200 whose body is exactly {"access_token": tok},
-// no upstream hit and an allow agent-refresh audit event for the lease.
+// no upstream hit, an allow agent-refresh audit event for the lease, and
+// that neither the audit log nor the error log holds the token.
 func (h *harness) wantStubAnswer(resp *http.Response, body, tok string) {
 	h.t.Helper()
 	if resp.StatusCode != http.StatusOK {
@@ -112,6 +132,16 @@ func (h *harness) wantStubAnswer(resp *http.Response, body, tok string) {
 	if e.Event != "proxy" || e.Decision != "allow" || e.Reason != "agent-refresh" ||
 		e.Lease != scope.Lease || e.Scope != scope.ScopeName || e.Secret != renewableName || e.Host != refreshHostName {
 		h.t.Errorf("audit %+v, want proxy allow agent-refresh for the lease", e)
+	}
+	raw, err := os.ReadFile(h.auditPath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if strings.Contains(string(raw), tok) {
+		h.t.Error("the audit log carries the token")
+	}
+	if strings.Contains(h.errLog.String(), tok) {
+		h.t.Error("the error log carries the token")
 	}
 }
 
@@ -164,23 +194,60 @@ func TestStubRejectsForeignToken(t *testing.T) {
 	if _, err := h.tokens.Revoke(revokedLease, "laptop"); err != nil {
 		t.Fatal(err)
 	}
+	_, expired := h.mintRenewableTTL("laptop", "laptop", renewableName, time.Minute)
+	h.clock.Advance(2 * time.Minute)
+	_, altPath := h.mintRenewableFor("laptop", "laptop", altPathRenewable)
+	form := url.Values{"refresh_token": {own}}.Encode()
 	cases := []struct{ name, body string }{
 		{"lease for worker-1", refreshJSON(forWorker)},
 		{"static secret", refreshJSON(h.ghTok)},
 		{"profile with another host", refreshJSON(otherHost)},
 		{"revoked", refreshJSON(revoked)},
+		{"expired", refreshJSON(expired)},
+		{"profile with another refresh path on the same host", refreshJSON(altPath)},
+		{"form body under a JSON profile", form},
 		{"not a token", refreshJSON("canary-9-EXAMPLE-NOT-A-SECRET")},
 		{"no refresh_token", `{"grant_type":"refresh_token","client_id":"x"}`},
 		{"malformed JSON", `{"refresh_token":"` + own},
 		{"duplicate refresh_token", `{"refresh_token":"canary-9-EXAMPLE-NOT-A-SECRET","refresh_token":"` + own + `"}`},
 	}
-	all := []string{own, forWorker, otherHost, revoked, h.ghTok}
+	all := []string{own, forWorker, otherHost, revoked, expired, altPath, h.ghTok}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, body := h.postRefresh("application/json", tc.body)
 			h.wantRefreshDenied(resp, body, http.StatusUnauthorized, all...)
 		})
 	}
+}
+
+// TestStubFormRejects: under a form profile, a duplicated refresh_token
+// and a JSON body are refused.
+func TestStubFormRejects(t *testing.T) {
+	p := stubProfile()
+	p.Encoding = "form"
+	h := refreshHarness(t, p)
+	tok := h.mintRenewable()
+	dup := url.Values{"refresh_token": {"canary-9-EXAMPLE-NOT-A-SECRET", tok}}.Encode()
+	for name, body := range map[string]string{"duplicate refresh_token": dup, "JSON body": refreshJSON(tok)} {
+		t.Run(name, func(t *testing.T) {
+			resp, got := h.postRefresh("application/x-www-form-urlencoded", body)
+			h.wantRefreshDenied(resp, got, http.StatusUnauthorized, tok)
+		})
+	}
+}
+
+// TestStubNeedsAccept: the stub answers for a lease of another owner only
+// while the tunnel's client accepts that owner.
+func TestStubNeedsAccept(t *testing.T) {
+	h := refreshHarness(t, stubProfile())
+	_, tok := h.mintRenewableFor("worker-1", "laptop", renewableName)
+	resp, body := h.postRefresh("application/json", refreshJSON(tok))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("while laptop accepts worker-1: status %d, want 200", resp.StatusCode)
+	}
+	h.setClient("laptop", func(c *client.Client) { c.Accept = nil })
+	resp, body = h.postRefresh("application/json", refreshJSON(tok))
+	h.wantRefreshDenied(resp, body, http.StatusUnauthorized, tok)
 }
 
 func TestStubBodyCap(t *testing.T) {
@@ -212,19 +279,31 @@ func TestAgentRefreshDeny(t *testing.T) {
 func TestRefreshHostOtherPaths403(t *testing.T) {
 	h := refreshHarness(t, stubProfile())
 	tok := h.mintRenewable()
-	cases := []struct{ method, url string }{
-		{http.MethodGet, refreshURL},
-		{http.MethodPost, "https://auth.example.com/other"},
-		{http.MethodPost, "https://auth.example.com/oauth/token/"},
-		{http.MethodPost, "https://auth.example.com/OAuth/Token"},
-		{http.MethodPost, "https://auth.example.com/oauth%2Ftoken"},
-		{http.MethodPost, "https://auth.example.com/oauth/token/x"},
+	upgrade := map[string]string{"Connection": "Upgrade", "Upgrade": "websocket"}
+	websocket := map[string]string{"Connection": "Upgrade", "Upgrade": "websocket",
+		"Sec-WebSocket-Key": base64.StdEncoding.EncodeToString([]byte("EXAMPLE-NONCE-16")), "Sec-WebSocket-Version": "13"}
+	cases := []struct {
+		name, method, url string
+		header            map[string]string
+	}{
+		{"GET refresh path", http.MethodGet, refreshURL, nil},
+		{"POST other", http.MethodPost, "https://auth.example.com/other", nil},
+		{"trailing slash", http.MethodPost, "https://auth.example.com/oauth/token/", nil},
+		{"case variant", http.MethodPost, "https://auth.example.com/OAuth/Token", nil},
+		{"encoded slash", http.MethodPost, "https://auth.example.com/oauth%2Ftoken", nil},
+		{"subtree", http.MethodPost, "https://auth.example.com/oauth/token/x", nil},
+		{"POST refresh path with Upgrade", http.MethodPost, refreshURL, upgrade},
+		{"WebSocket GET refresh path", http.MethodGet, refreshURL, websocket},
+		{"WebSocket GET other", http.MethodGet, "https://auth.example.com/other", websocket},
 	}
 	for _, tc := range cases {
-		t.Run(tc.method+" "+tc.url, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			req, err := http.NewRequest(tc.method, tc.url, strings.NewReader(refreshJSON(tok)))
 			if err != nil {
 				t.Fatal(err)
+			}
+			for k, v := range tc.header {
+				req.Header.Set(k, v)
 			}
 			resp, body := h.do(req)
 			h.wantDenied(resp, body, "refresh-host")
@@ -256,11 +335,21 @@ func TestRefreshHostSharedWithScope(t *testing.T) {
 	if got, hits := h.upstream(); hits != 1 || got.Authorization != "Bearer "+keySecret {
 		t.Fatalf("upstream hits %d, rewritten %t", hits, got.Authorization == "Bearer "+keySecret)
 	}
-	for _, u := range []string{"https://auth.example.com/OAuth/Token", "https://auth.example.com/oauth/token/"} {
-		resp, body = h.do(newRequest(t, http.MethodPost, u, "Bearer "+keyTok))
+	for _, tc := range []struct{ method, url string }{
+		{http.MethodPost, "https://auth.example.com/OAuth/Token"},
+		{http.MethodPost, "https://auth.example.com/oauth/token/"},
+		{http.MethodGet, refreshURL},
+	} {
+		resp, body = h.do(newRequest(t, tc.method, tc.url, "Bearer "+keyTok))
 		if resp.StatusCode != http.StatusForbidden || body != "credenza: denied (refresh-host)\n" {
-			t.Fatalf("POST %s: status %d, body %q, want 403 refresh-host", u, resp.StatusCode, body)
+			t.Fatalf("%s %s: status %d, body %q, want 403 refresh-host", tc.method, tc.url, resp.StatusCode, body)
 		}
+	}
+	// An encoded variant is not a clean path, so it follows the normal
+	// order, which denies it before any forward.
+	resp, body = h.do(newRequest(t, http.MethodPost, "https://auth.example.com/oauth%2Ftoken", "Bearer "+keyTok))
+	if resp.StatusCode != http.StatusForbidden || body != "credenza: denied (path)\n" {
+		t.Fatalf("POST encoded refresh path: status %d, body %q, want 403 path", resp.StatusCode, body)
 	}
 	if n := h.hitCount(); n != 1 {
 		t.Fatalf("upstream hit %d times, want 1", n)
@@ -268,6 +357,51 @@ func TestRefreshHostSharedWithScope(t *testing.T) {
 	resp, body = h.postRefresh("application/json", refreshJSON(tok))
 	if resp.StatusCode != http.StatusOK || h.hitCount() != 1 {
 		t.Fatalf("refresh: status %d, upstream hits %d", resp.StatusCode, h.hitCount())
+	}
+}
+
+// TestAgentRefreshDeniesCloseTunnel: agent-refresh and refresh-host
+// denials count in the tunnel's deny limit; the last one closes it.
+func TestAgentRefreshDeniesCloseTunnel(t *testing.T) {
+	h := refreshHarness(t, stubProfile())
+	h.mintRenewable()
+	tc, err := h.tunnel(refreshHostName, refreshHostName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	br := bufio.NewReader(tc)
+	bad := refreshJSON("canary-9-EXAMPLE-NOT-A-SECRET")
+	for i := 1; i <= maxTunnelDenies; i++ {
+		want := http.StatusUnauthorized
+		raw := fmt.Sprintf("POST /oauth/token HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			refreshHostName, len(bad), bad)
+		if i%2 == 0 {
+			want = http.StatusForbidden
+			raw = "GET /other HTTP/1.1\r\nHost: " + refreshHostName + "\r\n\r\n"
+		}
+		if _, err := io.WriteString(tc, raw); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("request %d: status %d, want %d", i, resp.StatusCode, want)
+		}
+		if resp.Close != (i == maxTunnelDenies) {
+			t.Fatalf("request %d: Connection close %v", i, resp.Close)
+		}
+	}
+	tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("read after the last deny: %v, want EOF", err)
+	}
+	if n := h.hitCount(); n != 0 {
+		t.Errorf("upstream hit %d times", n)
 	}
 }
 
