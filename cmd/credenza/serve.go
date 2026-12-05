@@ -4,6 +4,10 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,70 +17,120 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/dantoac/credenza/internal/api"
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/control"
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/proxy"
+	"github.com/dantoac/credenza/internal/refresh"
+	"github.com/dantoac/credenza/internal/service"
+	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/internal/state"
 	"github.com/dantoac/credenza/internal/store"
 	"github.com/dantoac/credenza/internal/token"
 )
 
 const (
 	passphraseAttempts = 3
-	// pruneEvery bounds how long a request in flight outlives its
-	// token's lease when nobody renews it.
+	// pruneEvery bounds how long a request in flight, or an open
+	// WebSocket, outlives its token's lease when nobody renews it.
 	pruneEvery = 5 * time.Second
-	// spaceEvery is the free-space check's interval (runbook R11).
+	// spaceEvery is the free-space check's interval (runbook R15).
 	spaceEvery        = time.Minute
-	defaultMaxSession = control.DefaultMaxSession
-	minMaxSession     = time.Minute
-	maxMaxSession     = 720 * time.Hour
+	minLeaseLimit     = time.Minute
+	maxLeaseLimit     = 720 * time.Hour
+	defaultBackupKeep = 30
+	maxBackupKeep     = 10000
 )
 
-// upstreamForTest replaces the proxy's upstream transport in tests; nil
-// in production.
-var upstreamForTest http.RoundTripper
+// stdlibWithheld is the line serve writes in place of each line of the
+// process-wide standard logger (see stdlibSink).
+const stdlibWithheld = "credenza: a standard library log line was withheld (it may quote remote bytes)"
+
+// Test hooks for the proxy; nil in production.
+var (
+	upstreamForTest http.RoundTripper
+	resolverForTest func(ctx context.Context, host string) ([]netip.Addr, error)
+)
+
+const serveSyntax = "credenza serve [-dir <dir>] [-proxy-listen <addr>] [-api-listen <addr>] [-max-session <dur>] [-max-self <dur>] [-backup-keep <n>] [-unlock-hint <text>]"
+
+// serveFlags is a parsed serve command line.
+type serveFlags struct {
+	dir, proxyListen, apiListen, unlockHint string
+	maxSession, maxSelf                     time.Duration
+	backupKeep                              int
+}
+
+// parseServe parses and checks the serve flags. On false the caller
+// returns code.
+func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
+	cmd := newCommand("serve", serveSyntax)
+	proxyListen := cmd.fs.String("proxy-listen", ":8888", "proxy listen address")
+	apiListen := cmd.fs.String("api-listen", ":8443", "API listen address")
+	maxSession := cmd.fs.String("max-session", service.DefaultMaxSession.String(), "absolute limit of a renewed lease, 1m to 720h")
+	maxSelf := cmd.fs.String("max-self", service.DefaultMaxSelf.String(), "lifetime of a lease for its own client, 1m to 720h")
+	backupKeep := cmd.fs.Int("backup-keep", defaultBackupKeep, "store backups to keep")
+	unlockHint := cmd.fs.String("unlock-hint", "", "how a client is told to unlock this serve; default its command line")
+	if code, ok := c.parse(cmd, args, 0); !ok {
+		return serveFlags{}, code, false
+	}
+	f := serveFlags{dir: *cmd.dir, proxyListen: *proxyListen, apiListen: *apiListen, unlockHint: *unlockHint, backupKeep: *backupKeep}
+	for _, d := range []struct {
+		name string
+		text string
+		out  *time.Duration
+	}{{"-max-session", *maxSession, &f.maxSession}, {"-max-self", *maxSelf, &f.maxSelf}} {
+		v, err := time.ParseDuration(d.text)
+		if err != nil || v < minLeaseLimit || v > maxLeaseLimit {
+			return serveFlags{}, usage(c.e, "invalid "+d.name+" (want a duration from 1m to 720h, such as 24h)", serveSyntax), false
+		}
+		*d.out = v
+	}
+	if f.backupKeep < 1 || f.backupKeep > maxBackupKeep {
+		return serveFlags{}, usage(c.e, fmt.Sprintf("invalid -backup-keep (want 1 to %d)", maxBackupKeep), serveSyntax), false
+	}
+	for _, l := range []struct{ name, addr string }{{"-proxy-listen", f.proxyListen}, {"-api-listen", f.apiListen}} {
+		if _, _, err := net.SplitHostPort(l.addr); err != nil {
+			return serveFlags{}, usage(c.e, "invalid "+l.name+" address (want host:port or :port)", serveSyntax), false
+		}
+	}
+	if f.unlockHint == "" {
+		f.unlockHint = strings.Join(append([]string{"credenza", "serve"}, args...), " ")
+	}
+	return f, exitOK, true
+}
 
 func (c *cli) serve(args []string) int {
-	cmd := newCommand("serve", "credenza serve [-dir <dir>] [-listen <addr>] [-max-session <dur>] -clients <cidr,...>")
-	listen := cmd.fs.String("listen", ":8888", "proxy listen address")
-	clientList := cmd.fs.String("clients", "", "comma-separated client CIDRs")
-	maxSessionText := cmd.fs.String("max-session", defaultMaxSession.String(), "absolute lease limit per task, 1m to 720h")
-	if code, ok := c.parse(cmd, args, 0); !ok {
+	// Flags first: a usage error needs no hardening and no passphrase.
+	f, code, ok := c.parseServe(args)
+	if !ok {
 		return code
-	}
-	maxSession, err := time.ParseDuration(*maxSessionText)
-	if err != nil || maxSession < minMaxSession || maxSession > maxMaxSession {
-		return usage(c.e, "invalid -max-session (want a duration from 1m to 720h, such as 24h)", cmd.syntax)
-	}
-	clients, err := parseClients(*clientList)
-	if err != nil {
-		return usage(c.e, err.Error(), cmd.syntax)
-	}
-	// Here, not after the slow unlock.
-	if _, _, err := net.SplitHostPort(*listen); err != nil {
-		return usage(c.e, "invalid -listen address (want host:port or :port)", cmd.syntax)
 	}
 	// Before the passphrase exists in memory.
 	if code, ok := c.hardened(); !ok {
 		return code
 	}
-	dir := *cmd.dir
 	// The state dir is usually a separate filesystem's mount point (a USB
 	// stick on the reference deployment). Nothing is created before this
 	// check, so an unmounted one leaves the root filesystem untouched.
-	storeFile := filepath.Join(dir, "store.enc")
+	storeFile := filepath.Join(f.dir, "store.enc")
 	if _, err := os.Stat(storeFile); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return c.fail(fmt.Errorf("store not found at %s (is its filesystem mounted?)", storeFile))
 		}
 		return c.fail(err)
 	}
+	// store.Load validates the data, which also fills each grant's TTL.
+	// A credenza 2 store fails here with store.ErrLegacy, whose text
+	// says to run credenza migrate.
 	d, pass, err := c.unlockServe(storeFile)
 	if err != nil {
 		return c.fail(err)
@@ -88,11 +142,11 @@ func (c *cli) serve(args []string) int {
 	if err != nil {
 		return c.fail(err)
 	}
-	policyFile := filepath.Join(dir, "policy.json")
-	if err := checkPolicy(policyFile, d, authority); err != nil {
+	identity, err := identityKey(d)
+	if err != nil {
 		return c.fail(err)
 	}
-	auditPath := filepath.Join(dir, "audit.log")
+	auditPath := filepath.Join(f.dir, "audit.log")
 	auditLog, err := audit.Open(auditPath)
 	if err != nil {
 		return c.fail(err)
@@ -100,58 +154,99 @@ func (c *cli) serve(args []string) int {
 	// One logger for every line from here on, so writes to stderr from
 	// the listeners' goroutines are serialized.
 	errLog := log.New(c.e.stderr, "", 0)
+	// net/http writes some events through the process-wide standard
+	// logger, among them the first bytes of an unsolicited response on an
+	// idle upstream connection, which may quote a credential. None of
+	// that text reaches any output while serve runs.
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(stdlibSink{errLog})
 	warnNotAppendOnly(errLog, auditPath)
-	socket := filepath.Join(dir, "run", "broker.sock")
-	adminSocket := filepath.Join(dir, "run", "admin.sock")
-	ctlLn, adminLn, proxyLn, err := c.listen(storeFile, socket, adminSocket, *listen)
+	adminSocket := filepath.Join(f.dir, "run", "admin.sock")
+	adminLn, proxyLn, apiLn, err := c.listen(storeFile, adminSocket, f.proxyListen, f.apiListen)
 	if err != nil {
 		auditLog.Close()
 		return c.fail(err)
 	}
+	proxyAddr, apiAddr := proxyLn.Addr().String(), apiLn.Addr().String()
+	_, portText, _ := net.SplitHostPort(proxyAddr)
+	proxyPort, _ := strconv.Atoi(portText)
+
+	// pass is kept, not cleared: the state saves the store with it for
+	// serve's whole life.
+	st := state.New(storeFile, pass, d, filepath.Join(f.dir, "backup"), f.backupKeep, c.e.now)
+	live := ca.NewLive(authority)
 	tokens := token.NewRegistry(c.e.now)
-	secrets := newLiveSecrets(storeFile, pass, d.Secrets)
-	svc := &control.Service{
-		Policy: func() (*policy.Policy, error) { return policy.Load(policyFile) },
-		HasSecret: func(name string) bool {
-			_, ok := secrets.Get(name)
-			return ok
+	renewer := refresh.New(refresh.Config{
+		Secrets: func() map[string]refresh.Entry { return refresh.Entries(st.View()) },
+		Secret:  func(name string) (refresh.Entry, bool) { return refresh.EntryOf(st.View(), name) },
+		Rotate:  st.Rotate,
+		Live:    tokens.SecretLive,
+		Audit: func(ev audit.Event) {
+			// The event's fields are names and fixed codes; the error
+			// is the local file's. Neither holds text from a remote
+			// party.
+			if err := auditLog.Write(ev); err != nil {
+				errLog.Printf("credenza: refresh: audit write failed for secret %s: %v", ev.Secret, err)
+			}
 		},
-		CheckHost:    authority.CheckHost,
-		Tokens:       tokens,
-		Audit:        auditLog,
-		MaxSession:   maxSession,
-		SetSecret:    secrets.Set,
-		RemoveSecret: secrets.Remove,
-		LoadPolicy: func(body []byte) error {
-			return loadPolicy(policyFile, body, func(name string) bool {
-				_, ok := secrets.Get(name)
-				return ok
-			}, authority.CheckHost)
-		},
-	}
-	addr := proxyLn.Addr().String()
+		Exchange: c.e.exchange,
+		Now:      c.e.now,
+		ErrorLog: errLog,
+	})
 	handler := proxy.New(proxy.Config{
-		CA:       authority,
-		Tokens:   tokens,
-		Secret:   secrets.Get,
-		Audit:    auditLog,
-		Clients:  clients,
+		CA:     live,
+		Tokens: tokens,
+		Secret: &refresh.Source{View: st.View, Manager: renewer},
+		Audit:  auditLog,
+		Client: func(name string) (client.Client, bool) {
+			cl, ok := st.View().Clients[name]
+			return cl, ok
+		},
+		Profile: func(secret string) (policy.Profile, bool) {
+			e, ok := refresh.EntryOf(st.View(), secret)
+			return e.Profile, ok
+		},
 		Upstream: upstreamForTest,
+		Resolver: resolverForTest,
 		ErrorLog: errLog,
 		Now:      c.e.now,
 	})
-	srv := proxy.NewServer(addr, handler, errLog)
+	svc := &service.Service{
+		State:      st,
+		Tokens:     tokens,
+		Audit:      auditLog,
+		CA:         live,
+		Refresh:    renewer,
+		MaxSession: f.maxSession,
+		MaxSelf:    f.maxSelf,
+		Now:        c.e.now,
+	}
+	apiSrv := api.New(api.Config{
+		Service:    svc,
+		Identity:   identity,
+		ProxyPort:  proxyPort,
+		UnlockHint: f.unlockHint,
+		Now:        c.e.now,
+		ErrorLog:   errLog,
+	})
+	// Removing a client, or taking its proxy permission, closes its
+	// tunnels and its API connections.
+	svc.Closers = []service.ConnCloser{handler, apiSrv}
+	srv := proxy.NewServer(proxyAddr, handler, errLog)
 
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
 	failed := make(chan error, 3)
 	var wg sync.WaitGroup
+	wg.Go(func() { renewer.Run(ctx) })
 	wg.Go(func() {
-		if err := control.Serve(ctlLn, svc); err != nil {
-			failed <- fmt.Errorf("control socket: %w", err)
+		if err := apiSrv.ServeAdmin(adminLn); !errors.Is(err, http.ErrServerClosed) {
+			failed <- fmt.Errorf("admin socket: %w", err)
 		}
 	})
 	wg.Go(func() {
-		if err := control.ServeAdmin(adminLn, svc); err != nil {
-			failed <- fmt.Errorf("admin socket: %w", err)
+		if err := apiSrv.ServeNetwork(apiLn); !errors.Is(err, http.ErrServerClosed) {
+			failed <- fmt.Errorf("api: %w", err)
 		}
 	})
 	wg.Go(func() {
@@ -159,9 +254,10 @@ func (c *cli) serve(args []string) int {
 			failed <- fmt.Errorf("proxy: %w", err)
 		}
 	})
-	errLog.Printf("credenza: serving proxy on %s, control on %s, admin on %s", addr, socket, adminSocket)
+	fp := sign.Fingerprint(identity.Public().(ed25519.PublicKey))
+	errLog.Printf("credenza: serving proxy on %s, api on %s (key %s), admin on %s", proxyAddr, apiAddr, fp, adminSocket)
 	if c.e.ready != nil {
-		c.e.ready(addr, socket)
+		c.e.ready(proxyAddr, apiAddr, adminSocket)
 	}
 
 	prune := time.NewTicker(pruneEvery)
@@ -178,20 +274,22 @@ wait:
 		case serveErr = <-failed:
 			break wait
 		case <-prune.C:
+			// Ends the requests in flight and the WebSockets of expired
+			// tokens.
 			tokens.Prune()
 		case <-spaceTick.C:
 			space.check(errLog, auditPath, c.e.now())
 		}
 	}
-	// Closing the Unix listener removes the socket file. Hijacked tunnels
+	// Closing the unix listener removes the socket file. Hijacked tunnels
 	// are not tracked by Close; their audit writes fail closed once the
 	// log is closed, and process exit ends them.
-	ctlLn.Close()
-	adminLn.Close()
+	cancel()
+	apiSrv.Close()
 	srv.Close()
 	wg.Wait()
-	// control.Serve and ServeAdmin have returned, so no mint or secret
-	// verb is writing to the log.
+	// The API servers and the renewer have returned, so only hijacked
+	// tunnels may still write to the log.
 	if err := auditLog.Close(); err != nil && serveErr == nil {
 		serveErr = fmt.Errorf("close audit log: %w", err)
 	}
@@ -201,21 +299,35 @@ wait:
 	return exitOK
 }
 
-// parseClients parses the -clients list. It must name at least one prefix:
-// an empty list would deny every client.
-func parseClients(list string) ([]netip.Prefix, error) {
-	if list == "" {
-		return nil, errors.New("-clients is required")
+// stdlibSink is the output of the process-wide standard logger while
+// serve runs. A line there may quote bytes a remote server sent (net/http
+// logs the start of an unsolicited response on an idle connection), so
+// each is replaced by the fixed line stdlibWithheld.
+type stdlibSink struct{ errLog *log.Logger }
+
+func (s stdlibSink) Write(p []byte) (int, error) {
+	s.errLog.Print(stdlibWithheld)
+	return len(p), nil
+}
+
+// identityKey returns the server's Ed25519 identity key from the store.
+func identityKey(d *store.Data) (ed25519.PrivateKey, error) {
+	if d.Identity == nil {
+		return nil, errors.New("no server identity in store; run credenza migrate")
 	}
-	var clients []netip.Prefix
-	for s := range strings.SplitSeq(list, ",") {
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
-			return nil, fmt.Errorf("invalid -clients entry %q (want a CIDR such as 192.168.1.0/24)", s)
-		}
-		clients = append(clients, p)
+	block, _ := pem.Decode([]byte(d.Identity.KeyPEM))
+	if block == nil || block.Type != "PRIVATE KEY" {
+		return nil, errors.New("server identity in store is not a PKCS#8 PEM key")
 	}
-	return clients, nil
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, errors.New("server identity in store is not a PKCS#8 PEM key")
+	}
+	ed, ok := key.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("server identity in store is not an Ed25519 key")
+	}
+	return ed, nil
 }
 
 // unlockServe reads the passphrase up to passphraseAttempts times and
@@ -243,113 +355,10 @@ func (c *cli) unlockServe(path string) (*store.Data, []byte, error) {
 	}
 }
 
-// checkPolicy loads the policy and checks that every grant's secret is in
-// the store and that the CA can serve every host: a CA whose name
-// constraints miss a policy host would make every client reject its
-// leaves.
-func checkPolicy(path string, d *store.Data, authority *ca.CA) error {
-	p, err := policy.Load(path)
-	if err != nil {
-		return err
-	}
-	if err := enforceable(p, func(name string) bool {
-		_, ok := d.Secrets[name]
-		return ok
-	}, authority.CheckHost); err != nil {
-		return fmt.Errorf("policy: %w", err)
-	}
-	return nil
-}
-
-// enforceable checks that every grant's secret exists and that the CA
-// can serve every host of p.
-func enforceable(p *policy.Policy, hasSecret func(string) bool, checkHost func(string) error) error {
-	for _, grants := range p.Projects {
-		for _, g := range grants {
-			if !hasSecret(g.Secret) {
-				return fmt.Errorf("secret %q not in store", g.Secret)
-			}
-		}
-	}
-	for _, host := range p.Hosts() {
-		if err := checkHost(host); err != nil {
-			return fmt.Errorf("host %q not permitted by the CA: %v", host, err)
-		}
-	}
-	return nil
-}
-
-// loadPolicy is policy-load: it parses body with the rules of
-// policy.Parse, checks it like serve's start does against the live
-// secrets, and replaces the file at path with body (writeAtomic). A
-// refused body wraps control.ErrInvalidPolicy and leaves the file as it
-// was.
-func loadPolicy(path string, body []byte, hasSecret func(string) bool, checkHost func(string) error) error {
-	p, err := policy.Parse(body)
-	if err == nil {
-		err = enforceable(p, hasSecret, checkHost)
-	}
-	if err != nil {
-		// policy.Parse errors start with "policy: ".
-		return fmt.Errorf("%w: %s", control.ErrInvalidPolicy, strings.TrimPrefix(err.Error(), "policy: "))
-	}
-	if err := writeAtomic(path, body, 0o644); err != nil {
-		return fmt.Errorf("write policy: %w", err)
-	}
-	return nil
-}
-
-// writeAtomic replaces path with b: a temp file in the same directory,
-// written, chmod'ed to mode, synced and renamed over path, then the
-// directory synced. A reader sees the old file or the new one, never a
-// part; an error before the rename removes the temp file and leaves path
-// unchanged. After the rename the new file is in force, so a failed
-// directory sync is not an error: the file may only be lost by a crash
-// before the directory reaches the disk. The file is owned by the
-// running user, which policy.Load requires.
-func writeAtomic(path string, b []byte, mode os.FileMode) (err error) {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if _, err = f.Write(b); err != nil {
-		return err
-	}
-	// Chmod after writing so the umask does not change mode.
-	if err = f.Chmod(mode); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp, path); err != nil {
-		return err
-	}
-	// The rename is done and the new file is in force: report success
-	// whatever the directory sync does.
-	if d, derr := os.Open(dir); derr == nil {
-		d.Sync()
-		d.Close()
-	}
-	return nil
-}
-
-// listen opens the control and admin sockets and the proxy listener.
-// The store lock covers the sockets' stale checks, so two serves cannot
-// both decide a socket is stale; a running serve is refused by that
-// check.
-func (c *cli) listen(storeFile, socket, adminSocket, addr string) (ctlLn, adminLn, proxyLn net.Listener, err error) {
+// listen opens the admin socket and the proxy and API listeners. The
+// store lock covers the socket's stale check, so two serves cannot both
+// decide the socket is stale; a running serve is refused by that check.
+func (c *cli) listen(storeFile, adminSocket, proxyAddr, apiAddr string) (adminLn, proxyLn, apiLn net.Listener, err error) {
 	// A Ctrl-C after the last prompt still stops before listening.
 	if c.ctx.Err() != nil {
 		return nil, nil, nil, errInterrupted
@@ -359,20 +368,92 @@ func (c *cli) listen(storeFile, socket, adminSocket, addr string) (ctlLn, adminL
 		return nil, nil, nil, err
 	}
 	defer unlock()
-	ctlLn, err = control.Listen(socket)
+	adminLn, err = listenUnix(adminSocket)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	adminLn, err = control.Listen(adminSocket)
+	proxyLn, err = net.Listen("tcp", proxyAddr)
 	if err != nil {
-		ctlLn.Close()
-		return nil, nil, nil, err
-	}
-	proxyLn, err = net.Listen("tcp", addr)
-	if err != nil {
-		ctlLn.Close()
 		adminLn.Close()
 		return nil, nil, nil, err
 	}
-	return ctlLn, adminLn, proxyLn, nil
+	apiLn, err = net.Listen("tcp", apiAddr)
+	if err != nil {
+		adminLn.Close()
+		proxyLn.Close()
+		return nil, nil, nil, err
+	}
+	return adminLn, proxyLn, apiLn, nil
+}
+
+// listenUnix creates the socket directory with mode 0700 and listens on
+// path with mode 0600: the file permissions are the admin API's
+// authentication. A socket left at path by a serve that died is removed;
+// a socket that still answers means another serve runs, and listenUnix
+// fails. The parent of the socket directory must exist: nothing above it
+// is created, so a missing state directory is not recreated.
+func listenUnix(path string) (net.Listener, error) {
+	dir := filepath.Dir(path)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("socket directory %s is not a directory", dir)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		return nil, fmt.Errorf("socket directory %s has mode %04o, want 0700", dir, perm)
+	}
+	if err := removeStale(path); err != nil {
+		return nil, err
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// removeStale removes a socket at path that refuses connections. It
+// leaves anything else in place and returns an error for it.
+func removeStale(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&fs.ModeSocket == 0 {
+		return fmt.Errorf("%s exists and is not a socket", path)
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err == nil {
+		conn.Close()
+		return fmt.Errorf("another credenza serve is running on %s", path)
+	}
+	// Treat only a refused connection as stale. On Linux a live server
+	// with a full backlog gives EAGAIN, not ECONNREFUSED; darwin and
+	// FreeBSD refuse in that case too, which needs a stopped serve.
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("check socket %s: %w", path, err)
+	}
+	return os.Remove(path)
+}
+
+// serving reports whether a serve answers on the admin socket at path.
+func serving(path string) bool {
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
 }

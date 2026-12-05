@@ -32,7 +32,7 @@ func TestMain(m *testing.M) {
 const (
 	pass    = "correct horse battery"
 	newPass = "a brand new passphrase"
-	canary  = "ghp_CANARY_VALUE_42"
+	canary  = "canary-2-EXAMPLE-NOT-A-SECRET"
 )
 
 type fakeIO struct {
@@ -141,8 +141,11 @@ func TestInit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(d.Secrets) != 0 || d.CA != nil {
-				t.Fatalf("new store not empty: %d secrets, CA %v", len(d.Secrets), d.CA != nil)
+			if len(d.Secrets) != 0 || len(d.Scopes) != 0 || len(d.Clients) != 0 || d.CA != nil {
+				t.Fatalf("new store not empty: %d secrets, %d scopes, %d clients, CA %v", len(d.Secrets), len(d.Scopes), len(d.Clients), d.CA != nil)
+			}
+			if _, err := identityKey(d); err != nil {
+				t.Fatalf("new store has no usable server identity: %v", err)
 			}
 		})
 	}
@@ -175,7 +178,7 @@ func TestSecretAddListRm(t *testing.T) {
 		{[]string{pass}, []string{"secret", "list", "-dir", dir}, 0, "github-app\n", ""},
 		{[]string{pass, canary}, []string{"secret", "add", "-dir", dir, "github-app"}, 1, "", "exists"},
 		{[]string{pass, canary}, []string{"secret", "add", "-dir", dir, "-replace", "github-app"}, 0, "", "saved"},
-		{[]string{pass, "sk-other"}, []string{"secret", "add", "-dir", dir, "claude-oauth"}, 0, "", "saved"},
+		{[]string{pass, "EXAMPLE-NOT-A-SECRET-3"}, []string{"secret", "add", "-dir", dir, "claude-oauth"}, 0, "", "saved"},
 		{[]string{pass}, []string{"secret", "list", "-dir", dir}, 0, "claude-oauth\ngithub-app\n", ""},
 		{[]string{pass}, []string{"secret", "rm", "-dir", dir, "claude-oauth"}, 0, "", "credenza: secret claude-oauth removed; used at next serve start"},
 		{[]string{pass}, []string{"secret", "rm", "-dir", dir, "github-app"}, 0, "", "removed"},
@@ -204,7 +207,7 @@ func TestSecretAddReplaceKeepsValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Secrets["github-app"] != "second-value" {
+	if d.Secrets["github-app"].Value != "second-value" {
 		t.Fatal("replace did not store the new value")
 	}
 }
@@ -229,10 +232,10 @@ func TestSecretBadName(t *testing.T) {
 func TestSecretAddRejectsValue(t *testing.T) {
 	dir := initStore(t)
 	before := storeBytes(t, dir)
-	for _, v := range []string{"", "ghp_a\nb", "ghp_a\rb", "ghp_a\x00b", "ghp_a\tb", "ghp_a\x1bb", "ghp_a\x7fb", " ghp_a", "ghp_a ", "ghp_a\xffb"} {
+	for _, v := range []string{"", "EXAMPLE_a\nb", "EXAMPLE_a\rb", "EXAMPLE_a\x00b", "EXAMPLE_a\tb", "EXAMPLE_a\x1bb", "EXAMPLE_a\x7fb", " EXAMPLE_a", "EXAMPLE_a ", "EXAMPLE_a\xffb"} {
 		f := credenza(t, 1, []string{pass, v}, "secret", "add", "-dir", dir, "github-app")
 		assertOneLine(t, f.errb.String())
-		if v != "" && strings.Contains(f.errb.String(), "ghp_a") {
+		if v != "" && strings.Contains(f.errb.String(), "EXAMPLE_a") {
 			t.Fatalf("value %q echoed in stderr %q", v, f.errb)
 		}
 		if !bytes.Equal(before, storeBytes(t, dir)) {
@@ -548,51 +551,6 @@ func TestPasswd(t *testing.T) {
 	}
 }
 
-func TestPolicyCheck(t *testing.T) {
-	valid, err := os.ReadFile("../../internal/policy/testdata/valid.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		name    string
-		content []byte // nil: no file
-		want    int
-		out     string
-	}{
-		{"valid", valid, 0, "policy ok: 1 project(s)\n"},
-		{"invalid", []byte(`{"version": 2, "projects": {}}`), 1, ""},
-		{"not json", []byte("{\n\"version\": 1,\n"), 1, ""},
-		{"missing", nil, 1, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if tc.content != nil {
-				p := filepath.Join(dir, "policy.json")
-				if err := os.WriteFile(p, tc.content, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chmod(p, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			f := credenza(t, tc.want, nil, "policy", "check", "-dir", dir)
-			if f.out.String() != tc.out {
-				t.Fatalf("stdout %q, want %q", f.out, tc.out)
-			}
-			if len(f.prompts) != 0 {
-				t.Fatalf("prompted %v", f.prompts)
-			}
-			if tc.want != 0 {
-				assertOneLine(t, f.errb.String())
-				if !strings.HasPrefix(f.errb.String(), "credenza: policy: ") {
-					t.Fatalf("stderr %q", f.errb)
-				}
-			}
-		})
-	}
-}
-
 func TestVersion(t *testing.T) {
 	f := credenza(t, 0, nil, "version")
 	if f.out.String() != version+"\n" || f.errb.Len() != 0 {
@@ -615,12 +573,12 @@ func TestHelp(t *testing.T) {
 
 func TestUsageDoesNotEchoOperands(t *testing.T) {
 	for _, args := range [][]string{
-		{"ghp_PASTED"},
-		{"secret", "ghp_PASTED"},
-		{"ca", "ghp_PASTED"},
-		{"policy", "ghp_PASTED"},
-		{"secret", "add", "-ghp_PASTED", "github-app"},
-		{"secret", "list", "ghp_PASTED"},
+		{"EXAMPLE-PASTED"},
+		{"secret", "EXAMPLE-PASTED"},
+		{"ca", "EXAMPLE-PASTED"},
+		{"serve", "EXAMPLE-PASTED"},
+		{"secret", "add", "-EXAMPLE-PASTED", "github-app"},
+		{"secret", "list", "EXAMPLE-PASTED"},
 	} {
 		f := credenza(t, 2, nil, args...)
 		if strings.Contains(f.errb.String(), "PASTED") {
@@ -661,7 +619,8 @@ func TestUsage(t *testing.T) {
 		{"ca"},
 		{"ca", "frob"},
 		{"policy"},
-		{"policy", "check", "extra"},
+		{"ssh-command"},
+		{"ssh-admin"},
 		{"init", "extra"},
 		{"passwd", "extra"},
 		{"ca-cert", "extra"},
@@ -694,7 +653,7 @@ func TestSecretAddOfflineWhenDown(t *testing.T) {
 	}
 	l.(*net.UnixListener).SetUnlinkOnClose(false)
 	l.Close()
-	f := credenza(t, 0, []string{pass, "ghp_offline"}, "secret", "add", "-dir", dir, "-replace", "github-app")
+	f := credenza(t, 0, []string{pass, "EXAMPLE-NOT-A-SECRET-4"}, "secret", "add", "-dir", dir, "-replace", "github-app")
 	if want := []string{"passphrase: ", "secret value: "}; !slices.Equal(f.prompts, want) {
 		t.Fatalf("prompts %q, want %q", f.prompts, want)
 	}
@@ -717,58 +676,27 @@ func TestSecretAddOfflineWhenDown(t *testing.T) {
 	}
 }
 
-func TestSecretAddUsesSocketWhenServing(t *testing.T) {
+// TestSecretEditRefusedWhileServing: the offline secret verbs refuse to
+// change the store under a running serve, before any prompt.
+func TestSecretEditRefusedWhileServing(t *testing.T) {
 	dir := setupDir(t)
 	startServe(t, dir)
 	before := storeBytes(t, dir)
-	// No -replace: an existing name is refused, after the value prompt
-	// only, and the store is unchanged.
-	f := credenza(t, 1, []string{canary}, "secret", "add", "-dir", dir, "github-app")
-	if want := []string{"secret value: "}; !slices.Equal(f.prompts, want) {
-		t.Fatalf("prompts %q, want %q", f.prompts, want)
+	for _, args := range [][]string{
+		{"secret", "add", "-dir", dir, "github-app"},
+		{"secret", "add", "-dir", dir, "-replace", "github-app"},
+		{"secret", "rm", "-dir", dir, "github-app"},
+	} {
+		f := credenza(t, 1, []string{pass, canary}, args...)
+		if len(f.prompts) != 0 {
+			t.Fatalf("%v: prompted %q", args, f.prompts)
+		}
+		assertOneLine(t, f.errb.String())
+		if !strings.Contains(f.errb.String(), "credenza serve is running") {
+			t.Fatalf("%v: stderr %q", args, f.errb)
+		}
 	}
-	if !strings.Contains(f.errb.String(), "exists") {
-		t.Fatalf("stderr %q", f.errb)
-	}
-	assertOneLine(t, f.errb.String())
 	if !bytes.Equal(before, storeBytes(t, dir)) {
-		t.Fatal("refused add changed store.enc")
-	}
-	f = credenza(t, 0, []string{canary}, "secret", "add", "-dir", dir, "-replace", "github-app")
-	if want := []string{"secret value: "}; !slices.Equal(f.prompts, want) {
-		t.Fatalf("prompts %q, want %q", f.prompts, want)
-	}
-	if got := f.errb.String(); got != "credenza: secret github-app saved; live\n" {
-		t.Fatalf("stderr %q", got)
-	}
-	f = credenza(t, 0, []string{canary}, "secret", "add", "-dir", dir, "extra")
-	if got := f.errb.String(); got != "credenza: secret extra saved; live\n" {
-		t.Fatalf("stderr %q", got)
-	}
-	f = credenza(t, 0, nil, "secret", "rm", "-dir", dir, "extra")
-	if len(f.prompts) != 0 {
-		t.Fatalf("rm prompted %q", f.prompts)
-	}
-	if got := f.errb.String(); got != "credenza: secret extra removed; live\n" {
-		t.Fatalf("rm stderr %q", got)
-	}
-	f = credenza(t, 1, nil, "secret", "rm", "-dir", dir, "extra")
-	if !strings.Contains(f.errb.String(), "not found") {
-		t.Fatalf("rm missing: stderr %q", f.errb)
-	}
-	// A bad value is refused before it is sent.
-	f = credenza(t, 1, []string{"a\rb"}, "secret", "add", "-dir", dir, "-replace", "github-app")
-	if !strings.Contains(f.errb.String(), "control character") {
-		t.Fatalf("bad value: stderr %q", f.errb)
-	}
-	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Secrets["github-app"] != canary {
-		t.Fatal("github-app does not hold the new value")
-	}
-	if _, ok := d.Secrets["extra"]; ok {
-		t.Fatal("extra still in the store")
+		t.Fatal("refused edit changed store.enc")
 	}
 }

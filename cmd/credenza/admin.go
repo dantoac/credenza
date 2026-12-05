@@ -5,6 +5,10 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,8 +20,9 @@ import (
 	"strings"
 
 	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/control"
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/service"
 	"github.com/dantoac/credenza/internal/store"
 )
 
@@ -197,16 +202,52 @@ func (c *cli) create(path string) error {
 	if err != nil {
 		return err
 	}
-	return c.save(path, &store.Data{Version: 1, Secrets: map[string]string{}}, pass)
+	id, err := newIdentity()
+	if err != nil {
+		return err
+	}
+	return c.save(path, &store.Data{
+		Version:  3,
+		Identity: id,
+		Secrets:  map[string]store.Secret{},
+		Scopes:   map[string]policy.Scope{},
+		Clients:  map[string]client.Client{},
+	}, pass)
 }
 
-// save writes the store unless the context was cancelled meanwhile: a
-// Ctrl-C during the key derivation, after the last prompt, still aborts.
+// newIdentity returns a new server identity: an Ed25519 key, PKCS#8 PEM.
+func newIdentity() (*store.Identity, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate server identity: %w", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("encode server identity: %w", err)
+	}
+	return &store.Identity{KeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))}, nil
+}
+
+// save validates d and writes the store unless the context was cancelled
+// meanwhile: a Ctrl-C during the key derivation, after the last prompt,
+// still aborts. Data that would not load again is never written.
 func (c *cli) save(path string, d *store.Data, pass string) error {
 	if c.ctx.Err() != nil {
 		return errInterrupted
 	}
+	if err := d.Validate(); err != nil {
+		return err
+	}
 	return store.Save(path, d, pass)
+}
+
+// refuseServing fails when a serve runs on dir: the offline verbs would
+// change the store under it.
+func refuseServing(dir string) error {
+	if serving(adminSocket(dir)) {
+		return fmt.Errorf("credenza serve is running on %s; stop it to edit the store offline", dir)
+	}
+	return nil
 }
 
 func refuseExisting(path string) error {
@@ -258,21 +299,31 @@ func (c *cli) secretAdd(args []string) int {
 	if !ok {
 		return code
 	}
-	if sock := adminSocket(*cmd.dir); control.Up(sock) {
-		return c.secretAddLive(sock, name, *replace)
+	if err := refuseServing(*cmd.dir); err != nil {
+		return c.fail(err)
 	}
 	err := c.edit(*cmd.dir, "passphrase: ", func(d *store.Data, pass string) (string, error) {
-		if _, ok := d.Secrets[name]; ok && !*replace {
+		old, ok := d.Secrets[name]
+		if ok && !*replace {
 			return "", fmt.Errorf("secret %s exists; use -replace to overwrite it", name)
+		}
+		if ok && old.Renewable() {
+			return "", fmt.Errorf("secret %s is renewable; replace it while credenza serve runs", name)
 		}
 		v, err := c.prompt("secret value: ")
 		if err != nil {
 			return "", err
 		}
-		if err := control.CheckSecretValue(v); err != nil {
+		if err := service.CheckSecretValue(v); err != nil {
 			return "", err
 		}
-		d.Secrets[name] = v
+		// A new secret has no destination host until one is bound; a
+		// replaced one keeps its binding.
+		b := old.Binding
+		if !ok {
+			b = policy.Binding{Header: policy.CredentialHeaders[0]}
+		}
+		d.Secrets[name] = store.Secret{Type: store.TypeStatic, Value: v, Binding: b}
 		return pass, nil
 	})
 	if err != nil {
@@ -286,37 +337,6 @@ func adminSocket(dir string) string {
 	return filepath.Join(dir, "run", "admin.sock")
 }
 
-// secretAddLive sends the value to a running serve, which saves the store
-// and uses the value at once. No passphrase is asked: the socket is 0600
-// in a 0700 directory, so only the broker user reaches it.
-func (c *cli) secretAddLive(sock, name string, replace bool) int {
-	v, err := c.prompt("secret value: ")
-	if err != nil {
-		return c.fail(err)
-	}
-	if err := control.CheckSecretValue(v); err != nil {
-		return c.fail(err)
-	}
-	if len(v) > control.MaxSecretValue {
-		return c.fail(fmt.Errorf("secret value is longer than %d bytes", control.MaxSecretValue))
-	}
-	args := []string{"secret-set", name}
-	if replace {
-		args = append(args, "replace")
-	}
-	return c.callAdmin(sock, args, []byte(v+"\n"), "secret %s saved; live", name)
-}
-
-// callAdmin sends one admin request and reports done or the error line.
-func (c *cli) callAdmin(sock string, args []string, body []byte, format string, a ...any) int {
-	code, errLine := control.CallBody(sock, args, body, io.Discard)
-	if code != control.ExitOK {
-		fmt.Fprintf(c.e.stderr, "credenza: %s\n", errLine)
-		return exitErr
-	}
-	return c.done(format, a...)
-}
-
 func (c *cli) secretRm(args []string) int {
 	cmd := newCommand("secret rm", "credenza secret rm [-dir <dir>] <name>")
 	if code, ok := c.parse(cmd, args, 1); !ok {
@@ -326,8 +346,8 @@ func (c *cli) secretRm(args []string) int {
 	if !ok {
 		return code
 	}
-	if sock := adminSocket(*cmd.dir); control.Up(sock) {
-		return c.callAdmin(sock, []string{"secret-rm", name}, []byte{}, "secret %s removed; live", name)
+	if err := refuseServing(*cmd.dir); err != nil {
+		return c.fail(err)
 	}
 	err := c.edit(*cmd.dir, "passphrase: ", func(d *store.Data, pass string) (string, error) {
 		if _, ok := d.Secrets[name]; !ok {
@@ -471,26 +491,6 @@ func (c *cli) passwd(args []string) int {
 		return c.fail(err)
 	}
 	return c.done("passphrase changed")
-}
-
-func (c *cli) policy(args []string) int {
-	const syntax = "credenza policy check [-dir <dir>]"
-	if len(args) == 0 {
-		return usage(c.e, "missing policy command", syntax)
-	}
-	if args[0] != "check" {
-		return usage(c.e, "unknown policy command", syntax)
-	}
-	cmd := newCommand("policy check", syntax)
-	if code, ok := c.parse(cmd, args[1:], 0); !ok {
-		return code
-	}
-	p, err := policy.Load(filepath.Join(*cmd.dir, "policy.json"))
-	if err != nil {
-		return c.fail(err)
-	}
-	fmt.Fprintf(c.e.stdout, "policy ok: %d project(s)\n", len(p.Projects))
-	return exitOK
 }
 
 func (c *cli) version(args []string) int {
