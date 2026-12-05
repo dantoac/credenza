@@ -38,16 +38,18 @@ func notRunning(dir string) error {
 // the error text the server answered; no serve on dir is notRunning.
 func adminDo(dir, method, path string, in, out any) error {
 	var body io.Reader
+	size := int64(0)
 	switch v := in.(type) {
 	case nil:
 	case []byte:
-		body = bytes.NewReader(v)
+		body, size = bytes.NewReader(v), int64(len(v))
 	default:
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(raw)
+		// It may hold a secret value: zeroed when the transport is done.
+		body, size = newClearingBody(raw), int64(len(raw))
 	}
 	sock := adminSocket(dir)
 	tr := &http.Transport{
@@ -60,8 +62,12 @@ func adminDo(dir, method, path string, in, out any) error {
 	defer tr.CloseIdleConnections()
 	req, err := http.NewRequest(method, "http://credenza-host"+path, body)
 	if err != nil {
+		if c, ok := body.(io.Closer); ok {
+			c.Close()
+		}
 		return err
 	}
+	req.ContentLength = size
 	resp, err := (&http.Client{Transport: tr, Timeout: adminTimeout}).Do(req)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
@@ -97,6 +103,24 @@ func adminDo(dir, method, path string, in, out any) error {
 			return fmt.Errorf("admin socket %s: unexpected answer: %w", sock, err)
 		}
 	}
+	return nil
+}
+
+// clearingBody is a request body that zeroes its bytes when closed. The
+// transport closes a request body once it is written or the request
+// failed, possibly after Do returned, so the bytes are never zeroed while
+// they are being sent.
+type clearingBody struct {
+	*bytes.Reader
+	b []byte
+}
+
+func newClearingBody(b []byte) *clearingBody {
+	return &clearingBody{Reader: bytes.NewReader(b), b: b}
+}
+
+func (c *clearingBody) Close() error {
+	clear(c.b)
 	return nil
 }
 

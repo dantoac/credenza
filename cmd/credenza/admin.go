@@ -352,6 +352,7 @@ func (c *cli) secretValue() (string, error) {
 		return c.prompt("secret value: ")
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.e.stdin, maxSecretValue+1))
+	defer clear(raw)
 	if err != nil {
 		return "", fmt.Errorf("read the secret value: %w", err)
 	}

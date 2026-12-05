@@ -240,7 +240,8 @@ func (c *cli) clientSet(args []string) int {
 		return c.fail(fmt.Errorf("client %s not found", name))
 	}
 	spec := rec.clientSpec
-	flags.apply(cmd.fs, &spec)
+	// The same flags were checked above, so apply cannot fail here.
+	_ = flags.apply(cmd.fs, &spec)
 	if err := adminDo(*cmd.dir, "PUT", "/v1/admin/clients/"+name, spec, nil); err != nil {
 		return c.fail(err)
 	}
