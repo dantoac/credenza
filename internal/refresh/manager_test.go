@@ -925,3 +925,64 @@ func TestStatusSpentIsRetrying(t *testing.T) {
 		t.Fatalf("Status after a new stored token = %+v, want idle with no error", st)
 	}
 }
+
+func TestUnknownProviderCodeIsPermanent(t *testing.T) {
+	const canary = "example_canary_code"
+	e := newEnv()
+	e.exchange = func(int, string, time.Time) (Result, error) {
+		return Result{}, &PermanentError{Status: 400, Code: canary}
+	}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrNeedsLogin) {
+		t.Fatalf("Token = %v, want ErrNeedsLogin", err)
+	}
+	if st := status(t, m); st.State != "needs-login" || st.LastError != "permanent" {
+		t.Fatalf("Status = %+v, want needs-login with permanent", st)
+	}
+	if got := reasons(e.audits()); len(got) != 1 || got[0] != "deny needs-login permanent" {
+		t.Fatalf("audit = %q, want one deny needs-login permanent", got)
+	}
+	if strings.Contains(e.logs.String(), canary) {
+		t.Fatalf("log carries the provider code: %q", e.logs.String())
+	}
+}
+
+func TestForgetKeepsHeldRotation(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: fmt.Sprintf("EXAMPLE-REFRESH-%d", n+1), Expires: now.Add(time.Hour)}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full")}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a failed rotate write = %v, want ErrUnavailable", err)
+	}
+	// A profile replace forgets the secret; its stored refresh token is
+	// still the one the endpoint already rotated away from.
+	m.Forget(secretName)
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-1" {
+		t.Fatalf("Token after Forget = %q, want the held EXAMPLE-ACCESS-1", tok)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d (sent %v), want 1: the spent token was sent again", n, e.sent)
+	}
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	if len(e.rotations) != 2 || e.rotations[1] != want {
+		t.Fatalf("rotations = %v, want a second %v", e.rotations, want)
+	}
+}
+
+func TestForgetClearsNeedsLoginSameToken(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(int, string, time.Time) (Result, error) {
+		return Result{}, &PermanentError{Status: 400, Code: "invalid_grant"}
+	}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrNeedsLogin) {
+		t.Fatalf("Token = %v, want ErrNeedsLogin", err)
+	}
+	m.Forget(secretName)
+	if st := status(t, m); st.State != "idle" || st.LastError != "" {
+		t.Fatalf("Status after Forget = %+v, want idle", st)
+	}
+}

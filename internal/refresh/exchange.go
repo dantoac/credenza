@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -41,9 +40,28 @@ const (
 	maxExpiresIn = 100 * 365 * 24 * 3600
 )
 
-// errorCode is what an error code of the endpoint must look like to be
-// kept; anything else is dropped so no response text reaches an error.
-var errorCode = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+// knownCodes are the error codes of the endpoint that are kept, as fixed
+// local labels; any other code is dropped, so no response text (a code
+// may echo a token) reaches an error, the audit or the log.
+var knownCodes = map[string]string{
+	"invalid_grant":             "invalid_grant",
+	"invalid_client":            "invalid_client",
+	"unauthorized_client":       "unauthorized_client",
+	"invalid_scope":             "invalid_scope",
+	"unsupported_grant_type":    "unsupported_grant_type",
+	"refresh_token_reused":      "refresh_token_reused",
+	"refresh_token_expired":     "refresh_token_expired",
+	"refresh_token_invalidated": "refresh_token_invalidated",
+}
+
+// localCode returns the fixed local label of the endpoint code c, or
+// "permanent" when c is empty or not a known code.
+func localCode(c string) string {
+	if l, ok := knownCodes[c]; ok {
+		return l
+	}
+	return "permanent"
+}
 
 // Result is a successful renewal.
 type Result struct {
@@ -61,8 +79,8 @@ type Result struct {
 // status 400 or 401, such as invalid_grant. The secret needs a new login.
 type PermanentError struct {
 	Status int
-	// Code is the endpoint's error code, only if it is 1 to 64 lowercase
-	// letters, digits or underscores; otherwise empty.
+	// Code is the endpoint's error code as a fixed local label, only if
+	// it is one of knownCodes; otherwise empty.
 	Code string
 }
 
@@ -206,10 +224,7 @@ func errorCodeOf(raw []byte) string {
 	case map[string]any:
 		code, _ = e["code"].(string)
 	}
-	if !errorCode.MatchString(code) {
-		return ""
-	}
-	return code
+	return knownCodes[code]
 }
 
 func parseSuccess(p policy.Profile, raw []byte, sent string, now time.Time) (Result, error) {

@@ -295,12 +295,29 @@ func (m *Manager) Stale(name, used string) {
 }
 
 // Forget drops what the Manager knows of name. Call it when the secret
-// is replaced or removed. A renewal in flight finishes on the dropped
-// state and does not touch the new one.
+// is replaced or removed, or its profile changes. A renewal in flight
+// finishes on the dropped state and does not touch the new one.
+//
+// When the store still holds the refresh token the state sends and the
+// state has a renewal in flight, a held rotation or a spent token, only
+// the access token, the backoff and the needs-login state are dropped: the
+// endpoint has already seen that refresh token, so the flight, the held
+// result (still written, then published) and the spent mark stay.
 func (m *Manager) Forget(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.states, name)
+	st, ok := m.states[name]
+	if !ok {
+		return
+	}
+	e, ok := m.entry(name)
+	if !ok || e.RefreshToken != st.refresh || (st.flight == nil && st.held == nil && !st.spent()) {
+		delete(m.states, name)
+		return
+	}
+	st.access, st.expires, st.stale = "", time.Time{}, false
+	st.needsLogin, st.lastError = false, ""
+	st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
 }
 
 // Status returns the state of the renewable secret name, false when the
@@ -530,16 +547,13 @@ func (m *Manager) apply(st *secretState, j job, got *renewal, err error, rotateF
 		return nil, fmt.Sprintf("credenza: refresh: secret %s changed during a renewal; result dropped, waiting for the stored refresh token", j.name)
 
 	case errors.As(err, &perm):
-		code := perm.Code
-		if code == "" {
-			code = "permanent"
-		}
+		code := localCode(perm.Code)
 		st.needsLogin, st.lastError = true, code
 		st.access, st.expires, st.stale, st.held = "", time.Time{}, false, nil
 		st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
 		f.err = ErrNeedsLogin
 		ev.Decision, ev.Reason = "deny", "needs-login "+code
-		return ev, fmt.Sprintf("credenza: refresh: secret %s needs a new login: %v", j.name, err)
+		return ev, fmt.Sprintf("credenza: refresh: secret %s needs a new login: status %d %s", j.name, perm.Status, code)
 	}
 
 	// A transient failure of the exchange, or of the rotation write with

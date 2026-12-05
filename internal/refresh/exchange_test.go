@@ -234,6 +234,9 @@ func TestExchangePermanent(t *testing.T) {
 		{"400 code not matching", 400, `{"error":"Bad Thing!"}`, "", "refresh refused: status 400"},
 		{"400 code too long", 400, `{"error":"` + strings.Repeat("a", 65) + `"}`, "", "refresh refused: status 400"},
 		{"400 not JSON", 400, `<html>detail text</html>`, "", "refresh refused: status 400"},
+		{"400 code not allowed", 400, `{"error":"example_canary_code"}`, "", "refresh refused: status 400"},
+		{"401 object code not allowed", 401, `{"error":{"code":"example_canary_code"}}`, "", "refresh refused: status 401"},
+		{"400 invalid_client", 400, `{"error":"invalid_client"}`, "invalid_client", "refresh refused: status 400 invalid_client"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
