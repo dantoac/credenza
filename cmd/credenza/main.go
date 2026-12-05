@@ -107,7 +107,7 @@ func run(ctx context.Context, args []string, e env) int {
 	case "enroll":
 		return c.enroll(rest)
 	case "run":
-		return c.fail(fmt.Errorf("%s is not available in this build", cmd))
+		return c.runAgent(rest)
 	case "version":
 		return c.version(rest)
 	case "help", "-h", "-help", "--help":

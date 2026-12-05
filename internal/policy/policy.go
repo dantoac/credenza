@@ -106,7 +106,7 @@ func (g *Grant) validate(at string) error {
 		}
 	}
 	for j, p := range g.LocalLogin {
-		if !validLocalLogin(p) {
+		if !ValidLocalLogin(p) {
 			return fmt.Errorf("policy: %s.local_login[%d]: %q must start with \"~/\" and have no \"..\" segment", at, j, p)
 		}
 	}

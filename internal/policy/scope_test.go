@@ -169,3 +169,16 @@ func TestDefaultTokenPrefix(t *testing.T) {
 		t.Errorf("CredentialHeaders = %s", got)
 	}
 }
+
+func TestLocalLoginRejectsDotAndEmpty(t *testing.T) {
+	for _, p := range []string{"~/a//b", "~/./a", "~/a/.", "~/a/", "~//a", "~/a/../b"} {
+		if ValidLocalLogin(p) {
+			t.Errorf("ValidLocalLogin(%q) = true, want false", p)
+		}
+	}
+	for _, p := range []string{"~/.config/gh/hosts.yml", "~/.netrc", "~/a/b"} {
+		if !ValidLocalLogin(p) {
+			t.Errorf("ValidLocalLogin(%q) = false, want true", p)
+		}
+	}
+}
