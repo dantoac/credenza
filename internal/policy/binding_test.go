@@ -110,6 +110,30 @@ func TestBindingDenies(t *testing.T) {
 	if got := DeniesPath([]string{"/a/σ/"}, "/A/ς/b"); !got {
 		t.Error("deny /a/σ/: DeniesPath(/A/ς/b) = false, want true")
 	}
+	// Dotted and dotless I: EqualFold alone misses them; lower or upper
+	// casing makes them equal to i or I, so the deny holds.
+	for _, tt := range []struct{ deny, path string }{
+		{"/i", "/\u0130"},    // İ lowers to i
+		{"/\u0130", "/i"},    // and the other way
+		{"/i", "/\u0130/x"},  // descendant
+		{"/I", "/\u0131"},    // ı uppers to I
+		{"/i", "/\u0131"},    // and so to i through I
+		{"/\u0131/", "/I/x"}, // deny entry with a trailing slash
+		{"/admin", "/adm\u0130n"},
+		{"/admin", "/adm\u0131n/x"},
+	} {
+		if !DeniesPath([]string{tt.deny}, tt.path) {
+			t.Errorf("DeniesPath(%q, %q) = false, want true", tt.deny, tt.path)
+		}
+	}
+	// Only simple folding equates theta symbol and capital theta symbol:
+	// lower and upper casing keep them apart.
+	if !DeniesPath([]string{"/\u03d1"}, "/\u03f4/x") {
+		t.Error(`DeniesPath("/ϑ", "/ϴ/x") = false, want true`)
+	}
+	if DeniesPath([]string{"/i"}, "/\u0130x") {
+		t.Error(`DeniesPath("/i", "/İx") = true, want false: a sibling`)
+	}
 	if (Binding{}).Denies("/anything") {
 		t.Error("empty binding denies a path")
 	}
