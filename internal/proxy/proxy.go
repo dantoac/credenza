@@ -40,11 +40,12 @@ import (
 )
 
 const (
-	defaultHandshakeTimeout = 10 * time.Second
-	maxHeaderBytes          = 32 << 10
-	outerIdleTimeout        = 30 * time.Second
-	unauditedReportEvery    = time.Minute
-	connectEstablished      = "HTTP/1.1 200 Connection Established\r\n\r\n"
+	defaultHandshakeTimeout  = 10 * time.Second
+	defaultDirectIdleTimeout = 10 * time.Minute
+	maxHeaderBytes           = 32 << 10
+	outerIdleTimeout         = 30 * time.Second
+	unauditedReportEvery     = time.Minute
+	connectEstablished       = "HTTP/1.1 200 Connection Established\r\n\r\n"
 )
 
 // Config is what the proxy needs from serve.
@@ -134,8 +135,9 @@ const (
 // Handler is the proxy: it serves CONNECT itself and denies every
 // other method. Listener wraps its TCP listener.
 type Handler struct {
-	cfg Config
-	rp  *httputil.ReverseProxy
+	cfg               Config
+	rp                *httputil.ReverseProxy
+	directIdleTimeout time.Duration
 
 	limiter   *denyLimiter
 	conns     *connTable
@@ -190,7 +192,7 @@ func New(cfg Config) *Handler {
 	}
 	h := &Handler{
 		cfg: cfg, limiter: newDenyLimiter(denyRate, cfg.DenyBurst),
-		conns: newConnTable(),
+		conns: newConnTable(), directIdleTimeout: defaultDirectIdleTimeout,
 	}
 	h.rp = &httputil.ReverseProxy{
 		Rewrite:        rewrite,
@@ -291,18 +293,26 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 			"Proxy-Authenticate: Basic realm=\"credenza\"\r\n", true)
 		return
 	}
-	validHost := policy.ValidHost(host)
-	intercept := validHost && (port == "443" || current.Direct) && h.cfg.Tokens.HostAllowedFor(name, host)
-	if validHost && !intercept && current.Direct {
-		h.serveDirect(ctx, lc, br, ev, port)
-		return
-	}
-	if port != "443" || !validHost {
+	if !policy.ValidHost(host) {
 		h.audit(ev, reasonPort)
 		writeDeny(conn, http.StatusForbidden, reasonPort)
 		return
 	}
-	if !intercept {
+	if port != "443" {
+		reason := reasonPort
+		if current.Direct {
+			reason = reasonHost
+		}
+		h.audit(ev, reason)
+		writeDeny(conn, http.StatusForbidden, reason)
+		return
+	}
+	tokenHost := h.cfg.Tokens.HostAllowedFor(name, host)
+	if !tokenHost {
+		if current.Direct {
+			h.serveDirect(ctx, lc, br, ev)
+			return
+		}
 		h.audit(ev, reasonHost)
 		writeDeny(conn, http.StatusForbidden, reasonHost)
 		return

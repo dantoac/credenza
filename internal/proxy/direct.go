@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
@@ -18,6 +19,7 @@ import (
 const (
 	reasonDirectAddr = "direct-addr"
 	reasonDirectDial = "direct-dial"
+	reasonDirectDNS  = "direct-dns"
 )
 
 var (
@@ -80,26 +82,25 @@ func (c *limitConn) directContext(parent context.Context) (context.Context, cont
 	return ctx, cancel
 }
 
-func (h *Handler) serveDirect(parent context.Context, conn *limitConn, br *bufio.Reader, ev audit.Event, port string) {
-	if port != "443" {
-		h.audit(ev, reasonHost)
-		writeDeny(conn, http.StatusForbidden, reasonHost)
-		return
-	}
+func (h *Handler) serveDirect(parent context.Context, conn *limitConn, br *bufio.Reader, ev audit.Event) {
 	ctx, cancel := conn.directContext(parent)
 	defer cancel()
 	if ctx.Err() != nil {
 		return
 	}
 	addrs, err := h.cfg.Resolver(ctx, ev.Host)
-	var target netip.Addr
-	if err == nil {
-		for _, addr := range addrs {
-			if publicAddr(addr) {
-				target = addr.Unmap().WithZone("")
-				break
-			}
-		}
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		h.cfg.ErrorLog.Printf("credenza: proxy: direct DNS lookup failed for %s", ev.Host)
+		h.audit(ev, reasonDirectDNS)
+		writeDeny(conn, http.StatusBadGateway, reasonDirectDNS)
+		return
+	}
+	upstream, target := h.dialPublicAddrs(ctx, addrs)
+	if upstream != nil {
+		defer upstream.Close()
 	}
 	if ctx.Err() != nil {
 		return
@@ -109,22 +110,14 @@ func (h *Handler) serveDirect(parent context.Context, conn *limitConn, br *bufio
 		writeDeny(conn, http.StatusForbidden, reasonDirectAddr)
 		return
 	}
-	// Dial the checked IP directly. Resolving the name again would allow
-	// DNS to change the target after the address check.
-	upstream, err := h.cfg.DialDirect(ctx, netip.AddrPortFrom(target, 443))
-	if err != nil {
-		if ctx.Err() == nil {
-			h.audit(ev, reasonDirectDial)
-			writeDeny(conn, http.StatusBadGateway, reasonDirectDial)
-		}
-		return
-	}
-	defer upstream.Close()
-	if ctx.Err() != nil {
+	if upstream == nil {
+		h.audit(ev, reasonDirectDial)
+		writeDeny(conn, http.StatusBadGateway, reasonDirectDial)
 		return
 	}
 	ev.Event = "direct"
 	ev.Decision = "allow"
+	ev.Reason = "target=" + target.String()
 	if err := h.cfg.Audit.Write(ev); err != nil {
 		h.cfg.ErrorLog.Printf("credenza: proxy: audit log write failed, direct tunnel refused: %v", err)
 		writeResponse(conn, http.StatusServiceUnavailable, "credenza: audit log unavailable", "", true)
@@ -146,20 +139,108 @@ func (h *Handler) serveDirect(parent context.Context, conn *limitConn, br *bufio
 		conn.Close()
 	})
 	defer stop()
+	idle := newDirectIdle(h.directIdleTimeout, cancel)
+	defer idle.stop()
+	client := directPeer{conn: conn, reader: &prereadConn{Conn: conn, r: br}, idle: idle}
+	server := directPeer{conn: upstream, reader: upstream, idle: idle}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		copyDirect(upstream, &prereadConn{Conn: conn, r: br}, cancel)
+		copyDirect(server, client, cancel)
 	}()
-	copyDirect(conn, upstream, cancel)
+	copyDirect(client, server, cancel)
 	<-done
 }
 
-func copyDirect(dst net.Conn, src io.Reader, cancel context.CancelFunc) {
+// dialPublicAddrs tries vetted numeric targets in resolver order. When
+// every dial fails, it returns the last attempted target and a nil conn.
+func (h *Handler) dialPublicAddrs(ctx context.Context, addrs []netip.Addr) (net.Conn, netip.AddrPort) {
+	var target netip.AddrPort
+	for _, addr := range addrs {
+		if ctx.Err() != nil {
+			break
+		}
+		if !publicAddr(addr) {
+			continue
+		}
+		// A numeric target keeps the dial from looking up the name again.
+		target = netip.AddrPortFrom(addr.Unmap().WithZone(""), 443)
+		conn, err := h.cfg.DialDirect(ctx, target)
+		if err == nil {
+			return conn, target
+		}
+	}
+	return nil, target
+}
+
+func copyDirect(dst, src directPeer, cancel context.CancelFunc) {
 	if _, err := io.Copy(dst, src); err == nil {
-		if half, ok := dst.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
+		if half, ok := dst.conn.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
 			return
 		}
 	}
 	cancel()
+}
+
+type directPeer struct {
+	conn   net.Conn
+	reader io.Reader
+	idle   *directIdle
+}
+
+func (p directPeer) Read(b []byte) (int, error) {
+	n, err := p.reader.Read(b)
+	if n > 0 {
+		p.idle.refresh()
+	}
+	return n, err
+}
+
+func (p directPeer) Write(b []byte) (int, error) {
+	n, err := p.conn.Write(b)
+	if n > 0 {
+		p.idle.refresh()
+	}
+	return n, err
+}
+
+// directIdle shares one inactivity deadline across both directions.
+// Each transfer moves the deadline. Only the timer callback rearms it.
+type directIdle struct {
+	mu       sync.Mutex
+	timeout  time.Duration
+	deadline time.Time
+	timer    *time.Timer
+}
+
+func newDirectIdle(timeout time.Duration, cancel context.CancelFunc) *directIdle {
+	idle := &directIdle{timeout: timeout, deadline: time.Now().Add(timeout)}
+	idle.mu.Lock()
+	defer idle.mu.Unlock()
+	idle.timer = time.AfterFunc(timeout, func() {
+		idle.mu.Lock()
+		defer idle.mu.Unlock()
+		if idle.timer == nil {
+			return
+		}
+		if remaining := time.Until(idle.deadline); remaining > 0 {
+			idle.timer.Reset(remaining)
+			return
+		}
+		cancel()
+	})
+	return idle
+}
+
+func (idle *directIdle) refresh() {
+	idle.mu.Lock()
+	defer idle.mu.Unlock()
+	idle.deadline = time.Now().Add(idle.timeout)
+}
+
+func (idle *directIdle) stop() {
+	idle.mu.Lock()
+	defer idle.mu.Unlock()
+	idle.timer.Stop()
+	idle.timer = nil
 }
