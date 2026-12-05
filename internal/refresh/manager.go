@@ -109,8 +109,10 @@ type Status struct {
 	// "needs-login".
 	State                string
 	Expires, LastRefresh time.Time
-	// LastError is "transient", "rotate-write" or the code of a permanent
-	// refusal ("permanent" when the endpoint gave none); never a value.
+	// LastError is "transient", "rotate-write", "rotate-stale" (a renewal
+	// result was dropped and its refresh token is not sent again) or the
+	// code of a permanent refusal ("permanent" when the endpoint gave
+	// none); never a value.
 	LastError string
 }
 
@@ -287,6 +289,9 @@ func (m *Manager) Status(name string) (Status, bool) {
 	switch {
 	case st.needsLogin:
 		s.State = "needs-login"
+	case st.spent():
+		// Token refuses until the store shows another refresh token.
+		s.State, s.LastError = "retrying", "rotate-stale"
 	case st.failing:
 		s.State = "retrying"
 	case st.access != "":

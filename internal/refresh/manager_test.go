@@ -900,3 +900,28 @@ func TestMarginCapFromExchangeTime(t *testing.T) {
 		t.Fatalf("Token past half the lifetime = %q, want EXAMPLE-ACCESS-2", tok)
 	}
 }
+
+// While the refresh token the state would send is spent, Token refuses
+// with ErrUnavailable and Status says retrying with the fixed reason
+// rotate-stale, not idle; a new stored token starts over as idle.
+func TestStatusSpentIsRetrying(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: fmt.Sprintf("EXAMPLE-REFRESH-%d", n+1), Expires: now.Add(time.Hour)}, nil
+	}
+	cfg := e.config()
+	cfg.Rotate = func(name, old, new string) error {
+		return fmt.Errorf("secret %q: %w", name, state.ErrRotateStale)
+	}
+	m := New(cfg)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a stale rotation = %v, want ErrUnavailable", err)
+	}
+	if st := status(t, m); st.State != "retrying" || st.LastError != "rotate-stale" {
+		t.Fatalf("Status while spent = %+v, want retrying with rotate-stale", st)
+	}
+	e.setRefresh("EXAMPLE-REFRESH-9")
+	if st := status(t, m); st.State != "idle" || st.LastError != "" {
+		t.Fatalf("Status after a new stored token = %+v, want idle with no error", st)
+	}
+}
