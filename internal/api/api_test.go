@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +129,7 @@ func newTestEnv(t *testing.T, edit func(cfg *Config)) *testEnv {
 		Service:    svc,
 		Identity:   idKey,
 		ProxyPort:  8443,
+		ProxyCA:    []byte("EXAMPLE-PROXY-CA-PEM\n"),
 		UnlockHint: "example unlock hint",
 		ErrorLog:   log.New(logs, "", 0),
 	}
@@ -859,8 +862,55 @@ func TestAdminApproveAndScopes(t *testing.T) {
 	if code != http.StatusOK || string(out) != "EXAMPLE-CA-PEM\n" {
 		t.Fatalf("ca: %d %q", code, out)
 	}
-	if code, out := e.do(t, key, "GET", "/v1/ca", nil); code != http.StatusOK || string(out) != "EXAMPLE-CA-PEM\n" {
+	if code, out := e.do(t, key, "GET", "/v1/ca", nil); code != http.StatusOK || string(out) != "EXAMPLE-CA-PEM\nEXAMPLE-PROXY-CA-PEM\n" {
 		t.Fatalf("network ca: %d %q", code, out)
+	}
+}
+
+// TestCAEndpointHasBothCAs: GET /v1/ca answers two PEM certificates,
+// the credenza CA first, then the proxy CA; the admin CA is the credenza
+// CA alone.
+func TestCAEndpointHasBothCAs(t *testing.T) {
+	certPEM, keyPEM, err := ca.New(ca.DefaultName, []string{"example.com"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := ca.Load(certPEM, keyPEM, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyPEM, _, err := ca.NewProxy([]string{"localhost"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEnv(t, func(cfg *Config) {
+		cfg.Service.CA = ca.NewLive(root)
+		cfg.ProxyCA = proxyPEM
+	})
+	key := e.approve(t, "laptop", laptopSpec)
+	code, out := e.do(t, key, "GET", "/v1/ca", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/ca: %d %s", code, out)
+	}
+	var names []string
+	rest := out
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		cert, err := x509.ParseCertificate(b.Bytes)
+		if b.Type != "CERTIFICATE" || err != nil {
+			t.Fatalf("block %s: %v", b.Type, err)
+		}
+		names = append(names, cert.Subject.CommonName)
+	}
+	if !slices.Equal(names, []string{ca.DefaultName, ca.ProxyName}) || len(bytes.TrimSpace(rest)) != 0 {
+		t.Fatalf("GET /v1/ca holds %q and %d trailing bytes, want the credenza CA then the proxy CA", names, len(rest))
+	}
+	if code, out := e.admin(t, "GET", "/v1/admin/ca", nil); code != http.StatusOK || !bytes.Equal(out, certPEM) {
+		t.Fatalf("admin CA: %d %q", code, out)
 	}
 }
 

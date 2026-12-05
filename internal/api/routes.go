@@ -137,8 +137,10 @@ func (s *Server) self(w http.ResponseWriter, _ *http.Request, p service.Principa
 	})
 }
 
+// ca answers the credenza CA, which signs the intercepted hosts, then
+// the proxy CA, which signs the proxy listener.
 func (s *Server) ca(w http.ResponseWriter, _ *http.Request, _ service.Principal, _ client.Client, _ []byte) {
-	writePEM(w, s.svc.CA.CertPEM())
+	writePEM(w, append(s.svc.CA.CertPEM(), s.cfg.ProxyCA...))
 }
 
 func writePEM(w http.ResponseWriter, pem []byte) {

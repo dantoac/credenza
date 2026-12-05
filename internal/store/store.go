@@ -40,12 +40,15 @@ import (
 
 // Data is the plaintext content of the store.
 type Data struct {
-	Version  int                      `json:"version"` // 3
-	Identity *Identity                `json:"identity,omitempty"`
-	CA       *CA                      `json:"ca,omitempty"`
-	Secrets  map[string]Secret        `json:"secrets"`
-	Scopes   map[string]policy.Scope  `json:"scopes"`
-	Clients  map[string]client.Client `json:"clients"`
+	Version  int       `json:"version"` // 3
+	Identity *Identity `json:"identity,omitempty"`
+	CA       *CA       `json:"ca,omitempty"`
+	// ProxyCA signs the proxy listener's certificate; serve creates it
+	// for its -proxy-name list. See ca.NewProxy.
+	ProxyCA *CA                      `json:"proxy_ca,omitempty"`
+	Secrets map[string]Secret        `json:"secrets"`
+	Scopes  map[string]policy.Scope  `json:"scopes"`
+	Clients map[string]client.Client `json:"clients"`
 	// Profiles are the owner's refresh profiles; built-in profiles are
 	// not stored. See ProfileOf.
 	Profiles map[string]policy.Profile `json:"profiles,omitempty"`
@@ -369,6 +372,10 @@ func (d *Data) Clone() *Data {
 	if d.CA != nil {
 		ca := *d.CA
 		c.CA = &ca
+	}
+	if d.ProxyCA != nil {
+		ca := *d.ProxyCA
+		c.ProxyCA = &ca
 	}
 	if d.Secrets != nil {
 		c.Secrets = make(map[string]Secret, len(d.Secrets))

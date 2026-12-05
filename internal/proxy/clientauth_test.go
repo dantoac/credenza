@@ -67,7 +67,7 @@ func TestProxyAuthMissing407(t *testing.T) {
 	if events := h.auditEvents(); len(events) != 0 {
 		t.Errorf("audit events %+v, want none", events)
 	}
-	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "(client 1, not-connect 0, conn-limit 0, rate-limited 0)") {
+	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "(client 1, not-connect 0, conn-limit 0, rate-limited 0, tls-handshake 0)") {
 		t.Errorf("ErrorLog lines %q", lines)
 	}
 }
@@ -461,7 +461,7 @@ func TestFirstConnectWithBody(t *testing.T) {
 	for name, rest := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
-			conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+			conn, err := h.dialBroker()
 			if err != nil {
 				t.Fatal(err)
 			}

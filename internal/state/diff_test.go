@@ -115,6 +115,20 @@ func TestDiffIdentityAndCA(t *testing.T) {
 	}
 }
 
+func TestDiffProxyCA(t *testing.T) {
+	before := baseData()
+	after := before.Clone()
+	after.ProxyCA = &store.CA{CertPEM: "canary-10", KeyPEM: "canary-11"}
+	if got, want := Diff(before, after), []string{"+ proxy-ca"}; !slices.Equal(got, want) {
+		t.Fatalf("Diff = %q, want %q", got, want)
+	}
+	again := after.Clone()
+	again.ProxyCA.KeyPEM = "canary-12"
+	if got, want := Diff(after, again), []string{"~ proxy-ca"}; !slices.Equal(got, want) {
+		t.Fatalf("Diff = %q, want %q", got, want)
+	}
+}
+
 func TestDiffTruncated(t *testing.T) {
 	before := baseData()
 	after := before.Clone()

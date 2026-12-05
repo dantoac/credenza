@@ -273,6 +273,30 @@ func (s *served) caPEM(t *testing.T) []byte {
 	return s.adminOK(t, "GET", "/v1/admin/ca", nil)
 }
 
+// proxyCAPEM is the proxy CA, read from the store: serve saves it before
+// it is ready.
+func (s *served) proxyCAPEM(t *testing.T) []byte {
+	t.Helper()
+	d, err := store.Load(filepath.Join(s.dir, "store.enc"), s.io.pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ProxyCA == nil {
+		t.Fatal("store has no proxy CA")
+	}
+	return []byte(d.ProxyCA.CertPEM)
+}
+
+// proxyPool is a pool holding the proxy CA alone.
+func (s *served) proxyPool(t *testing.T) *x509.CertPool {
+	t.Helper()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(s.proxyCAPEM(t)) {
+		t.Fatal("proxy CA is not a PEM certificate")
+	}
+	return pool
+}
+
 // serverKey returns the server's identity key from the store in dir,
 // opened with passphrase.
 func serverKey(t *testing.T, dir, passphrase string) ed25519.PrivateKey {
@@ -412,15 +436,24 @@ func (c *apiClient) proxyAuth() string {
 }
 
 // proxyHTTP returns an HTTP client that tunnels through serve's proxy as
-// this client and trusts only caPEM.
+// this client and trusts only caPEM and the proxy CA. Go verifies the
+// proxy and the tunnel's host with one TLSClientConfig, so both CAs are in
+// its pool. The proxy is reached by its name, localhost; every dial goes
+// to the proxy's address.
 func (c *apiClient) proxyHTTP(t *testing.T, caPEM []byte) *http.Client {
 	t.Helper()
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
+	if !pool.AppendCertsFromPEM(caPEM) || !pool.AppendCertsFromPEM(c.s.proxyCAPEM(t)) {
 		t.Fatal("CA is not a PEM certificate")
 	}
+	_, port, _ := net.SplitHostPort(c.s.proxyAddr)
+	addr := c.s.proxyAddr
 	tr := &http.Transport{
-		Proxy:           http.ProxyURL(&url.URL{Scheme: "http", User: url.UserPassword(c.name, c.proxySecret), Host: c.s.proxyAddr}),
+		Proxy: http.ProxyURL(&url.URL{Scheme: "https", User: url.UserPassword(c.name, c.proxySecret), Host: net.JoinHostPort("localhost", port)}),
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
 		TLSClientConfig: &tls.Config{RootCAs: pool},
 	}
 	t.Cleanup(tr.CloseIdleConnections)
@@ -440,11 +473,12 @@ func get(t *testing.T, c *http.Client, rawURL, auth string) (int, string) {
 	return code, string(body)
 }
 
-// rawConnect sends CONNECT target to the proxy with proxyAuth (none when
-// empty) and returns the conn, its reader and the proxy's response.
-func rawConnect(t *testing.T, proxyAddr, target, proxyAuth string) (net.Conn, *bufio.Reader, *http.Response) {
+// rawConnect sends CONNECT target to s's proxy, over TLS verified for
+// localhost against the proxy CA, with proxyAuth (none when empty) and
+// returns the conn, its reader and the proxy's response.
+func rawConnect(t *testing.T, s *served, target, proxyAuth string) (net.Conn, *bufio.Reader, *http.Response) {
 	t.Helper()
-	conn, err := net.Dial("tcp", proxyAddr)
+	conn, err := tls.Dial("tcp", s.proxyAddr, &tls.Config{ServerName: "localhost", RootCAs: s.proxyPool(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

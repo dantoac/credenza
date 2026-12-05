@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -17,7 +18,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -66,14 +69,25 @@ var (
 // set: fixed text, so no state dir or flag value reaches the clients.
 const defaultUnlockHint = "credenza serve"
 
-const serveSyntax = "credenza serve [-dir <dir>] [-proxy-listen <addr>] [-api-listen <addr>] [-max-session <dur>] [-max-self <dur>] [-backup-keep <n>] [-unlock-hint <text>]"
+const serveSyntax = "credenza serve [-dir <dir>] [-proxy-listen <addr>] [-proxy-name <name>]... [-api-listen <addr>] [-max-session <dur>] [-max-self <dur>] [-backup-keep <n>] [-unlock-hint <text>]"
+
+// defaultProxyName is the proxy listener's name when no -proxy-name is
+// given.
+const defaultProxyName = "localhost"
 
 // serveFlags is a parsed serve command line.
 type serveFlags struct {
 	dir, proxyListen, apiListen, unlockHint string
+	proxyNames                              []string // sorted, no repeats
 	maxSession, maxSelf                     time.Duration
 	backupKeep                              int
 }
+
+// stringList is a flag that may be repeated.
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
 // parseServe parses and checks the serve flags. On false the caller
 // returns code.
@@ -85,6 +99,8 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 	maxSelf := cmd.fs.String("max-self", service.DefaultMaxSelf.String(), "lifetime of a lease for its own client, 1m to 720h")
 	backupKeep := cmd.fs.Int("backup-keep", defaultBackupKeep, "store backups to keep")
 	unlockHint := cmd.fs.String("unlock-hint", "", "how a client is told to unlock this serve; default \""+defaultUnlockHint+"\"")
+	var proxyNames stringList
+	cmd.fs.Var(&proxyNames, "proxy-name", "DNS name clients reach the proxy by, repeatable; default "+defaultProxyName)
 	if code, ok := c.parse(cmd, args, 0); !ok {
 		return serveFlags{}, code, false
 	}
@@ -111,6 +127,18 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 	if f.unlockHint == "" {
 		f.unlockHint = defaultUnlockHint
 	}
+	if len(proxyNames) == 0 {
+		proxyNames = stringList{defaultProxyName}
+	}
+	for _, n := range proxyNames {
+		// The value is not quoted: it may be a secret pasted in the
+		// wrong place.
+		if ca.ValidProxyName(n) != nil {
+			return serveFlags{}, usage(c.e, "invalid -proxy-name (want a lowercase DNS name such as localhost, not an IP address)", serveSyntax), false
+		}
+	}
+	slices.Sort(proxyNames)
+	f.proxyNames = slices.Compact(proxyNames)
 	return f, exitOK, true
 }
 
@@ -199,6 +227,22 @@ func (c *cli) serve(args []string) int {
 	// pass is kept, not cleared: the state saves the store with it for
 	// serve's whole life.
 	st := state.New(storeFile, pass, d, filepath.Join(f.dir, "backup"), f.backupKeep, c.e.now)
+	proxyCA, err := ensureProxyCA(st, auditLog, errLog, f.proxyNames, c.e.now)
+	if err == nil {
+		// Each name verified against the CA's constraint now, so a CA
+		// that cannot serve one fails here and not at every handshake.
+		err = checkProxyNames(proxyCA, f.proxyNames)
+	}
+	if err == nil {
+		_, err = proxyCA.ServerLeaf(f.proxyNames)
+	}
+	if err != nil {
+		adminLn.Close()
+		proxyLn.Close()
+		apiLn.Close()
+		auditLog.Close()
+		return c.fail(err)
+	}
 	live := ca.NewLive(authority)
 	tokens := token.NewRegistry(c.e.now)
 	renewer := refresh.New(refresh.Config{
@@ -219,7 +263,10 @@ func (c *cli) serve(args []string) int {
 		ErrorLog: errLog,
 	})
 	handler := proxy.New(proxy.Config{
-		CA:     live,
+		CA: live,
+		Certificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return proxyCA.ServerLeaf(f.proxyNames)
+		},
 		Tokens: tokens,
 		Secret: &refresh.Source{View: st.View, Manager: renewer},
 		Audit:  auditLog,
@@ -250,6 +297,7 @@ func (c *cli) serve(args []string) int {
 		Service:    svc,
 		Identity:   identity,
 		ProxyPort:  proxyPort,
+		ProxyCA:    proxyCA.CertPEM(),
 		UnlockHint: f.unlockHint,
 		Now:        c.e.now,
 		ErrorLog:   errLog,
@@ -311,6 +359,7 @@ wait:
 	// log is closed, and process exit ends them.
 	cancel()
 	srv.Close()
+	handler.Close()
 	// An owner or client change saves the store, then writes its audit
 	// line: the API requests in progress get drainTimeout to finish both
 	// before the log closes. Close then ends what is left.

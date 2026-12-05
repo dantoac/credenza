@@ -7,11 +7,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -26,19 +30,21 @@ import (
 	"time"
 
 	"github.com/dantoac/credenza/internal/apiclient"
+	"github.com/dantoac/credenza/internal/ca"
 )
 
 // The child that credenza run launches in these tests is the test binary
 // itself, in TestHelperProcess. Its behavior comes from the environment,
 // which run passes on.
 const (
-	helperMode   = "CRZ_RUN_HELPER"  // env, exit7, wait-signal, wait-signal-group or wait-file
-	helperReport = "CRZ_RUN_REPORT"  // file where the child writes what it saw
-	helperGo     = "CRZ_RUN_GO"      // file wait-file waits for
-	helperMain   = "CRZ_RUN_MAIN"    // "1": this process is credenza itself
-	helperFG     = "CRZ_RUN_FG"      // credenza itself: "1" in the terminal's foreground group, "0" not
-	helperHangCA = "CRZ_RUN_HANG_CA" // credenza itself: "1" the CA request waits until it is cancelled
-	helperProbe  = "CRZ_FG_PROBE"    // "1": print what terminalForeground answers
+	helperMode      = "CRZ_RUN_HELPER"     // env, exit7, wait-signal, wait-signal-group or wait-file
+	helperReport    = "CRZ_RUN_REPORT"     // file where the child writes what it saw
+	helperGo        = "CRZ_RUN_GO"         // file wait-file waits for
+	helperMain      = "CRZ_RUN_MAIN"       // "1": this process is credenza itself
+	helperFG        = "CRZ_RUN_FG"         // credenza itself: "1" in the terminal's foreground group, "0" not
+	helperHangCA    = "CRZ_RUN_HANG_CA"    // credenza itself: a file the CA request creates, then it waits until it is cancelled
+	helperHangLease = "CRZ_RUN_HANG_LEASE" // credenza itself: a file the lease request creates, then it waits until it is cancelled
+	helperProbe     = "CRZ_FG_PROBE"       // "1": print what terminalForeground answers
 )
 
 // childArgv is the command credenza run launches: the helper process.
@@ -69,11 +75,20 @@ func TestHelperProcess(t *testing.T) {
 		fg := os.Getenv(helperFG) == "1"
 		os.Unsetenv(helperFG)
 		inForeground = func() bool { return fg }
-		if os.Getenv(helperHangCA) == "1" {
+		if mark := os.Getenv(helperHangCA); mark != "" {
 			os.Unsetenv(helperHangCA)
 			fetchCA = func(ctx context.Context, _ *apiclient.Client) ([]byte, error) {
+				os.WriteFile(mark, nil, 0o600)
 				<-ctx.Done()
 				return nil, ctx.Err()
+			}
+		}
+		if mark := os.Getenv(helperHangLease); mark != "" {
+			os.Unsetenv(helperHangLease)
+			askLease = func(ctx context.Context, _ *apiclient.Client, _ any, _ *mintedLease) error {
+				os.WriteFile(mark, nil, 0o600)
+				<-ctx.Done()
+				return ctx.Err()
 			}
 		}
 		i := slices.Index(os.Args, "--")
@@ -161,7 +176,7 @@ type runFixture struct {
 	report  string // the helper's report file
 	tmp     string // TMPDIR for run
 	home    string // HOME for run
-	caPEM   string
+	caPEM   string // GET /v1/ca: the credenza CA, then the proxy CA
 	api     *apiclient.Client
 	argvRun []string // run's arguments up to the child command
 }
@@ -192,12 +207,14 @@ func newRunFixtureWith(t *testing.T, spec map[string]any, setup func(s *served))
 	c := s.enroll(t, "laptop", spec)
 	_, port, _ := net.SplitHostPort(s.proxyAddr)
 	p, _ := strconv.Atoi(port)
+	// The proxy needs a DNS name: serve's default -proxy-name, localhost.
+	_, apiPort, _ := net.SplitHostPort(s.apiAddr)
 	cfg := &apiclient.Config{
-		URL: "https://" + s.apiAddr, ServerKey: base64.StdEncoding.EncodeToString(c.serverPub),
+		URL: "https://" + net.JoinHostPort("localhost", apiPort), ServerKey: base64.StdEncoding.EncodeToString(c.serverPub),
 		Name: "laptop", Key: base64.StdEncoding.EncodeToString(c.key.Seed()),
 		ProxySecret: c.proxySecret, ProxyPort: p, UnlockHint: "credenza serve",
 	}
-	f := &runFixture{s: s, cfg: cfg, path: filepath.Join(privateDir(t), "client.json"), caPEM: string(s.caPEM(t))}
+	f := &runFixture{s: s, cfg: cfg, path: filepath.Join(privateDir(t), "client.json"), caPEM: string(s.caPEM(t)) + string(s.proxyCAPEM(t))}
 	if err := cfg.Save(f.path); err != nil {
 		t.Fatal(err)
 	}
@@ -476,9 +493,10 @@ func TestTerminalForegroundWithoutTTY(t *testing.T) {
 	}
 }
 
-// TestRunSignalDuringLeaseRequest: a credenza that never answers does not
-// hold run after a signal: it exits 128 plus the signal within the grace.
-func TestRunSignalDuringLeaseRequest(t *testing.T) {
+// TestRunSignalWhileCredenzaHangs: a credenza that never answers (its
+// first request, the CA, hangs) does not hold run after a signal: it
+// exits 128 plus the signal within the grace.
+func TestRunSignalWhileCredenzaHangs(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -500,7 +518,7 @@ func TestRunSignalDuringLeaseRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &apiclient.Config{
-		URL: "https://" + ln.Addr().String(), ServerKey: base64.StdEncoding.EncodeToString(pub),
+		URL: "https://" + localhostAddr(ln.Addr().String()), ServerKey: base64.StdEncoding.EncodeToString(pub),
 		Name: "laptop", Key: base64.StdEncoding.EncodeToString(key.Seed()),
 		ProxySecret: "EXAMPLE-NOT-A-SECRET-6", ProxyPort: 3128, UnlockHint: "credenza serve",
 	}
@@ -532,12 +550,16 @@ func TestRunSignalDuringLeaseRequest(t *testing.T) {
 	assertNotExist(t, report)
 }
 
-// TestRunSignalDuringCARequest: a signal while the CA request hangs ends
-// run within the grace; the lease it already holds is revoked.
+// TestRunSignalDuringCARequest: a signal while the CA request hangs, with
+// a real credenza, ends run within the grace; no lease was asked yet.
 func TestRunSignalDuringCARequest(t *testing.T) {
 	f := newRunFixture(t)
-	r := f.startRunProcess(t, "env", false, helperHangCA+"=1")
-	waitFor(t, "the lease", func() bool { return len(f.leases(t)) == 1 })
+	mark := filepath.Join(t.TempDir(), "ca-asked")
+	r := f.startRunProcess(t, "env", false, helperHangCA+"="+mark)
+	waitFor(t, "the CA request", func() bool {
+		_, err := os.Stat(mark)
+		return err == nil
+	})
 	start := time.Now()
 	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
@@ -552,8 +574,134 @@ func TestRunSignalDuringCARequest(t *testing.T) {
 	if l := f.leases(t); len(l) != 0 {
 		t.Fatalf("leases after the signal: %s", l)
 	}
+	// No lease was asked at all, not one asked and revoked.
+	if n := auditCount(t, f.s.dir, "mint"); n != 0 {
+		t.Fatalf("%d mint events after the signal, want 0", n)
+	}
 	assertNotExist(t, f.report)
 	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunSignalDuringProxyCheck: a SIGTERM while the proxy's TLS
+// handshake hangs ends run within the grace, as during the requests; no
+// lease is asked and the command never starts.
+func TestRunSignalDuringProxyCheck(t *testing.T) {
+	f := newRunFixture(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Held open, never answered: the handshake hangs.
+			accepted <- c
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	f.cfg.ProxyPort, _ = strconv.Atoi(port)
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	r := f.startRunProcess(t, "env", false)
+	select {
+	case c := <-accepted:
+		t.Cleanup(func() { c.Close() })
+	case <-time.After(30 * time.Second):
+		t.Fatal("run did not reach the proxy")
+	}
+	start := time.Now()
+	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	code := r.wait(t)
+	if elapsed := time.Since(start); elapsed > signalGrace+5*time.Second {
+		t.Fatalf("run ended %v after the signal", elapsed)
+	}
+	if code != 128+int(syscall.SIGTERM) || r.errb.String() != "credenza: interrupted\n" {
+		t.Fatalf("exit %d, stderr %q", code, r.errb)
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the signal: %s", l)
+	}
+	// No lease was asked at all, not one asked and revoked.
+	if n := auditCount(t, f.s.dir, "mint"); n != 0 {
+		t.Fatalf("%d mint events after the signal, want 0", n)
+	}
+	assertNotExist(t, f.report)
+	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunSignalDuringLeaseRequest: a SIGTERM while the lease request
+// hangs ends run within the grace: the lease's own context still ends
+// when the grace does.
+func TestRunSignalDuringLeaseRequest(t *testing.T) {
+	f := newRunFixture(t)
+	mark := filepath.Join(t.TempDir(), "lease-asked")
+	r := f.startRunProcess(t, "env", false, helperHangLease+"="+mark)
+	waitFor(t, "the lease request", func() bool {
+		_, err := os.Stat(mark)
+		return err == nil
+	})
+	start := time.Now()
+	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	code := r.wait(t)
+	if elapsed := time.Since(start); elapsed > signalGrace+5*time.Second {
+		t.Fatalf("run ended %v after the signal", elapsed)
+	}
+	if code != 128+int(syscall.SIGTERM) || r.errb.String() != "credenza: interrupted\n" {
+		t.Fatalf("exit %d, stderr %q", code, r.errb)
+	}
+	assertNotExist(t, f.report)
+	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunLeaseHasItsOwnBudget: the pre-flight (CA request and proxy
+// handshake) runs under its own short deadline, and the lease request
+// gets a fresh requestTimeout, not what the pre-flight left of a shared
+// one.
+func TestRunLeaseHasItsOwnBudget(t *testing.T) {
+	f := newRunFixture(t)
+	oldCA, oldLease := fetchCA, askLease
+	t.Cleanup(func() { fetchCA, askLease = oldCA, oldLease })
+	var caAt, caDL, leaseAt, leaseDL time.Time
+	var caOK, leaseOK bool
+	fetchCA = func(ctx context.Context, api *apiclient.Client) ([]byte, error) {
+		caAt = time.Now()
+		caDL, caOK = ctx.Deadline()
+		return oldCA(ctx, api)
+	}
+	askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+		leaseAt = time.Now()
+		leaseDL, leaseOK = ctx.Deadline()
+		return oldLease(ctx, api, req, l)
+	}
+	if code, io := f.run(t, "env"); code != 0 {
+		t.Fatalf("exit %d stderr %q", code, io.errb)
+	}
+	if !caOK || !leaseOK {
+		t.Fatalf("deadlines: CA %v, lease %v; want both", caOK, leaseOK)
+	}
+	if left := caDL.Sub(caAt); left > preflightTimeout {
+		t.Fatalf("pre-flight has %v, want at most %v", left, preflightTimeout)
+	}
+	if left := leaseDL.Sub(leaseAt); left < requestTimeout-time.Second {
+		t.Fatalf("lease request has %v, want about %v", left, requestTimeout)
+	}
+}
+
+// localhostAddr is addr, a host:port, with the host localhost: run
+// reaches the proxy by a DNS name only.
+func localhostAddr(addr string) string {
+	_, port, _ := net.SplitHostPort(addr)
+	return net.JoinHostPort("localhost", port)
 }
 
 // TestForwardSignalRule: SIGINT and SIGQUIT, which a terminal sends to
@@ -660,7 +808,7 @@ func TestRunLockedHint(t *testing.T) {
 	}
 	const hint = "start credenza on credenza-host"
 	cfg := &apiclient.Config{
-		URL: "https://" + addr, ServerKey: base64.StdEncoding.EncodeToString(pub),
+		URL: "https://" + localhostAddr(addr), ServerKey: base64.StdEncoding.EncodeToString(pub),
 		Name: "laptop", Key: base64.StdEncoding.EncodeToString(key.Seed()),
 		ProxySecret: "EXAMPLE-NOT-A-SECRET-3", ProxyPort: 3128, UnlockHint: hint,
 	}
@@ -716,10 +864,10 @@ func TestRunCAEnvPerClient(t *testing.T) {
 		t.Errorf("temporary directory mode %s", rep.DirMode)
 	}
 	if rep.CA != f.caPEM {
-		t.Errorf("ca.pem is not the credenza CA")
+		t.Errorf("ca.pem is not the credenza CA then the proxy CA")
 	}
 	if !strings.HasSuffix(rep.Bundle, f.caPEM) {
-		t.Errorf("bundle.pem does not end with the credenza CA")
+		t.Errorf("bundle.pem does not end with the credenza CA and the proxy CA")
 	}
 	assertNotExist(t, dir)
 }
@@ -739,9 +887,176 @@ func TestRunProxyURLCarriesAuth(t *testing.T) {
 	}
 	pw, _ := u.User.Password()
 	// The proxy is serve's own listener: no forwarder on loopback.
-	if u.Scheme != "http" || u.User.Username() != "laptop" || pw != f.cfg.ProxySecret || u.Host != f.s.proxyAddr || u.Path != "" {
-		t.Fatalf("HTTPS_PROXY is not http://laptop:<proxy secret>@%s", f.s.proxyAddr)
+	_, port, _ := net.SplitHostPort(f.s.proxyAddr)
+	want := net.JoinHostPort("localhost", port)
+	if u.Scheme != "https" || u.User.Username() != "laptop" || pw != f.cfg.ProxySecret || u.Host != want || u.Path != "" {
+		t.Fatalf("HTTPS_PROXY is not https://laptop:<proxy secret>@%s", want)
 	}
+}
+
+// TestRunProxyURLIsHTTPS: the proxy URL is https by the name of the
+// client configuration's URL, and git is told the proxy CA file.
+func TestRunProxyURLIsHTTPS(t *testing.T) {
+	f := newRunFixture(t)
+	if code, io := f.run(t, "env"); code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	env := f.readReport(t).Env
+	for _, name := range []string{"HTTPS_PROXY", "https_proxy"} {
+		if !strings.HasPrefix(env[name], "https://laptop:") || !strings.Contains(env[name], "@localhost:") {
+			t.Errorf("%s is not https://laptop:<proxy secret>@localhost:<port>", name)
+		}
+	}
+	if ca := env["NODE_EXTRA_CA_CERTS"]; ca == "" || env["GIT_PROXY_SSL_CAINFO"] != ca || filepath.Base(ca) != "ca.pem" {
+		t.Errorf("GIT_PROXY_SSL_CAINFO = %q, want %q", env["GIT_PROXY_SSL_CAINFO"], ca)
+	}
+}
+
+// TestRunProxyNameMismatch: a proxy whose certificate does not cover the
+// host of the client's URL stops run before the command, with a fixed
+// message that names the host and holds no secret; the lease is revoked.
+func TestRunProxyNameMismatch(t *testing.T) {
+	f := newRunFixture(t)
+	f.s.stop()
+	// The same state dir, served under another name.
+	args := append(serveArgs(f.s.dir), "-proxy-name", "credenza-host")
+	s := launchArgs(t, args, newServeIO(pass, time.Now))
+	_, port, _ := net.SplitHostPort(s.proxyAddr)
+	_, apiPort, _ := net.SplitHostPort(s.apiAddr)
+	f.cfg.URL = "https://" + net.JoinHostPort("localhost", apiPort)
+	f.cfg.ProxyPort, _ = strconv.Atoi(port)
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	api, err := apiclient.New(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.api = api
+	code, io := f.run(t, "env")
+	want := "credenza: the proxy certificate does not cover localhost; run serve with -proxy-name localhost\n"
+	if code != 1 || io.errb.String() != want {
+		t.Fatalf("exit %d stderr %q, want 1 and %q", code, io.errb, want)
+	}
+	if _, err := os.Stat(f.report); err == nil {
+		t.Fatal("the command ran")
+	}
+	if out := io.out.String() + io.errb.String(); strings.Contains(out, f.cfg.ProxySecret) {
+		t.Fatal("output shows the proxy secret")
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the refusal: %d, want 0", len(l))
+	}
+	// The proxy is checked before the lease is asked: no mint, no revoke.
+	if n := auditCount(t, f.s.dir, "mint") + auditCount(t, f.s.dir, "revoke"); n != 0 {
+		t.Fatalf("%d mint or revoke events after the refusal, want 0", n)
+	}
+	assertEmptyDir(t, f.tmp)
+}
+
+// auditCount is the number of events of kind ev in the audit log of dir.
+func auditCount(t *testing.T, dir, ev string) int {
+	t.Helper()
+	return strings.Count(readFile(t, filepath.Join(dir, "audit.log")), `"event":"`+ev+`"`)
+}
+
+// freePort is a loopback port nothing listens on.
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
+}
+
+// assertRunRefused checks a run stopped before the command with exactly
+// want on stderr, no lease left or minted, no temporary files, and
+// neither the proxy secret nor a proxy URL in its output.
+func (f *runFixture) assertRunRefused(t *testing.T, code int, io *serveIO, want string) {
+	t.Helper()
+	if code != 1 || io.errb.String() != want {
+		t.Fatalf("exit %d stderr %q, want 1 and %q", code, io.errb, want)
+	}
+	if _, err := os.Stat(f.report); err == nil {
+		t.Fatal("the command ran")
+	}
+	out := io.out.String() + io.errb.String()
+	if strings.Contains(out, f.cfg.ProxySecret) || strings.Contains(out, "https://") || strings.Contains(out, "@") {
+		t.Fatal("output shows the proxy secret or a proxy URL")
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the refusal: %d, want 0", len(l))
+	}
+	if n := auditCount(t, f.s.dir, "mint"); n != 0 {
+		t.Fatalf("%d mint events after the refusal, want 0", n)
+	}
+	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunProxyUnreachable: nothing listens on the proxy port: run stops
+// with the fixed handshake message, host and port only.
+func TestRunProxyUnreachable(t *testing.T) {
+	f := newRunFixture(t)
+	f.cfg.ProxyPort = freePort(t)
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	code, io := f.run(t, "env")
+	f.assertRunRefused(t, code, io, fmt.Sprintf("credenza: the proxy at localhost:%d did not complete a TLS handshake\n", f.cfg.ProxyPort))
+}
+
+// TestRunProxyOtherServer: a TLS server on the proxy port whose
+// certificate is not from the proxy CA gets the handshake message, not
+// the advice to change -proxy-name: the name is not what failed.
+func TestRunProxyOtherServer(t *testing.T) {
+	f := newRunFixture(t)
+	other := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(other.Close)
+	f.cfg.ProxyPort = other.Listener.Addr().(*net.TCPAddr).Port
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	code, io := f.run(t, "env")
+	f.assertRunRefused(t, code, io, fmt.Sprintf("credenza: the proxy at localhost:%d did not complete a TLS handshake\n", f.cfg.ProxyPort))
+}
+
+// TestRunNoProxyCA: a credenza that answers its own CA alone (one older
+// than the TLS proxy) stops run before the lease.
+func TestRunNoProxyCA(t *testing.T) {
+	f := newRunFixture(t)
+	old := fetchCA
+	t.Cleanup(func() { fetchCA = old })
+	first, _ := pem.Decode([]byte(f.caPEM))
+	fetchCA = func(context.Context, *apiclient.Client) ([]byte, error) {
+		return pem.EncodeToMemory(first), nil
+	}
+	code, io := f.run(t, "env")
+	f.assertRunRefused(t, code, io, "credenza: the credenza answered no proxy CA; update credenza on the credenza host\n")
+}
+
+// TestRunProxyHostIP: a client URL with an IP address stops run before
+// any request: the proxy has DNS names only.
+func TestRunProxyHostIP(t *testing.T) {
+	f := newRunFixture(t)
+	f.cfg.URL = "https://192.0.2.1:8443"
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	code, io := f.run(t, "env")
+	want := "credenza: the proxy needs a DNS name; enroll with a name, not 192.0.2.1\n"
+	if code != 1 || io.errb.String() != want {
+		t.Fatalf("exit %d stderr %q, want 1 and %q", code, io.errb, want)
+	}
+	if _, err := os.Stat(f.report); err == nil {
+		t.Fatal("the command ran")
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the refusal: %d, want 0", len(l))
+	}
+	assertEmptyDir(t, f.tmp)
 }
 
 func TestRunRevokeFailureReported(t *testing.T) {
@@ -819,11 +1134,11 @@ func TestRunNoSystemRoots(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d; stderr %q", code, io.errb)
 	}
-	if want := "credenza: note: no system CA bundle found; bundle.pem holds only the credenza CA\n"; io.errb.String() != want {
+	if want := "credenza: note: no system CA bundle found; bundle.pem holds only the credenza and proxy CAs\n"; io.errb.String() != want {
 		t.Fatalf("stderr %q, want %q", io.errb, want)
 	}
 	if got := f.readReport(t).Bundle; got != f.caPEM {
-		t.Fatal("bundle.pem is not the credenza CA alone")
+		t.Fatal("bundle.pem is not the credenza and proxy CAs alone")
 	}
 }
 
@@ -848,12 +1163,12 @@ func TestAgentEnvRefusesCollisions(t *testing.T) {
 		{"OLD_TOKEN", []issued{{Env: "OLD_TOKEN", Token: value}}},
 	} {
 		l := mintedLease{Tokens: tc.tokens, Unset: []string{"OLD_TOKEN"}}
-		_, err := agentEnv(nil, cfg, l, "/ca.pem", "/bundle.pem")
+		_, err := agentEnv(nil, cfg, "localhost", l, "/ca.pem", "/bundle.pem")
 		if err == nil || !strings.Contains(err.Error(), tc.name) || strings.Contains(err.Error(), value) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
-	if _, err := agentEnv(nil, cfg, mintedLease{Tokens: []issued{{Env: "EXAMPLE_TOKEN", Token: value}}}, "/ca.pem", "/bundle.pem"); err != nil {
+	if _, err := agentEnv(nil, cfg, "localhost", mintedLease{Tokens: []issued{{Env: "EXAMPLE_TOKEN", Token: value}}}, "/ca.pem", "/bundle.pem"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -982,5 +1297,51 @@ func TestWriteCAUnusableCandidates(t *testing.T) {
 		if roots != tc.roots || readFile(t, bundleFile) != tc.bundle {
 			t.Errorf("%s: roots %v, bundle.pem not as expected", tc.name, roots)
 		}
+	}
+}
+
+// TestVerifyProxyCases: only a proxy CA leaf for other names is
+// errNotCovered; another authority or an expired leaf is not.
+func TestVerifyProxyCases(t *testing.T) {
+	newCA := func(names []string, at time.Time) (*ca.CA, *x509.CertPool) {
+		t.Helper()
+		certPEM, keyPEM, err := ca.NewProxy(names, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := ca.Load(certPEM, keyPEM, func() time.Time { return at })
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(certPEM)
+		return c, pool
+	}
+	leaf := func(c *ca.CA, names ...string) []*x509.Certificate {
+		t.Helper()
+		l, err := c.ServerLeaf(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []*x509.Certificate{l.Leaf}
+	}
+	now := time.Now()
+	proxyCA, roots := newCA([]string{"localhost", "credenza-host"}, now)
+	otherCA, _ := newCA([]string{"localhost"}, now)
+	oldCA, oldRoots := newCA([]string{"localhost", "credenza-host"}, now.AddDate(0, -1, 0))
+	if err := verifyProxy(leaf(proxyCA, "localhost"), "localhost", roots); err != nil {
+		t.Errorf("matching leaf: %v", err)
+	}
+	if err := verifyProxy(leaf(proxyCA, "credenza-host"), "localhost", roots); !errors.Is(err, errNotCovered) {
+		t.Errorf("leaf for another name: %v, want errNotCovered", err)
+	}
+	if err := verifyProxy(leaf(otherCA, "localhost"), "localhost", roots); err == nil || errors.Is(err, errNotCovered) {
+		t.Errorf("leaf of another authority: %v, want a verification error", err)
+	}
+	if err := verifyProxy(leaf(oldCA, "credenza-host"), "localhost", oldRoots); err == nil || errors.Is(err, errNotCovered) {
+		t.Errorf("expired leaf for another name: %v, want a verification error", err)
+	}
+	if err := verifyProxy(nil, "localhost", roots); err == nil || errors.Is(err, errNotCovered) {
+		t.Errorf("no certificate: %v", err)
 	}
 }

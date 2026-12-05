@@ -124,6 +124,8 @@ type harness struct {
 	auditPath string
 	errLog    *lockedBuffer
 	caPool    *x509.CertPool
+	proxyPool *x509.CertPool // the proxy CA alone
+	proxyPEM  []byte         // the proxy CA
 	broker    *httptest.Server
 	client    *http.Client
 	handler   *Handler
@@ -206,6 +208,10 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 
 	authority, caPool := newCA(t)
 	h.caPool = caPool
+	proxyCA, proxyPEM := newProxyCA(t)
+	h.proxyPEM = proxyPEM
+	h.proxyPool = x509.NewCertPool()
+	h.proxyPool.AppendCertsFromPEM(proxyPEM)
 	secrets := map[string]string{"github-app": ghSecret, "claude-oauth": clSecret, "example-key": keySecret}
 	cfg := Config{
 		CA:       ca.NewLive(authority),
@@ -216,6 +222,9 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 		Upstream: upstreamTransport,
 		ErrorLog: errLog,
 		Now:      h.clock.Now,
+		Certificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return proxyCA.ServerLeaf([]string{proxyHost})
+		},
 	}
 	for _, o := range opts {
 		o(&cfg)
@@ -236,21 +245,65 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	return h
 }
 
+// proxyHost is the name of the broker's TLS listener in the tests.
+const proxyHost = "localhost"
+
+// newProxyCA returns a proxy CA for proxyHost and its certificate.
+func newProxyCA(t *testing.T) (*ca.CA, []byte) {
+	t.Helper()
+	certPEM, keyPEM, err := ca.NewProxy([]string{proxyHost}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := ca.Load(certPEM, keyPEM, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, certPEM
+}
+
 // clientAs returns an HTTP client that goes through the broker as the
 // named proxy client.
 func (h *harness) clientAs(name string) *http.Client {
 	h.t.Helper()
-	brokerURL, err := url.Parse(h.broker.URL)
-	if err != nil {
-		h.t.Fatal(err)
+	u := h.proxyURL()
+	u.User = url.UserPassword(name, h.proxySecret(name))
+	return &http.Client{Transport: h.transport(u)}
+}
+
+// proxyURL is the broker's https URL by its name, proxyHost.
+func (h *harness) proxyURL() *url.URL {
+	_, port, _ := net.SplitHostPort(h.broker.Listener.Addr().String())
+	return &url.URL{Scheme: "https", Host: net.JoinHostPort(proxyHost, port)}
+}
+
+// transport goes through the broker at proxy. Go verifies the proxy and
+// the tunnel's host with the same TLSClientConfig, so its pool holds the
+// proxy CA and the credenza CA; every dial goes to the broker's address.
+func (h *harness) transport(proxy *url.URL) *http.Transport {
+	h.t.Helper()
+	pool := h.caPool.Clone()
+	if !pool.AppendCertsFromPEM(h.proxyPEM) {
+		h.t.Fatal("cannot add the proxy CA to the pool")
 	}
-	brokerURL.User = url.UserPassword(name, h.proxySecret(name))
+	addr := h.broker.Listener.Addr().String()
 	tr := &http.Transport{
-		Proxy:           http.ProxyURL(brokerURL),
-		TLSClientConfig: &tls.Config{RootCAs: h.caPool},
+		Proxy: http.ProxyURL(proxy),
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+		TLSClientConfig: &tls.Config{RootCAs: pool},
 	}
 	h.t.Cleanup(tr.CloseIdleConnections)
-	return &http.Client{Transport: tr}
+	return tr
+}
+
+// dialBroker opens a TLS connection to the broker that verifies its
+// certificate for proxyHost against the proxy CA.
+func (h *harness) dialBroker() (net.Conn, error) {
+	return tls.Dial("tcp", h.broker.Listener.Addr().String(),
+		&tls.Config{ServerName: proxyHost, RootCAs: h.proxyPool, NextProtos: []string{"http/1.1"}})
 }
 
 func (h *harness) lookupClient(name string) (client.Client, bool) {
@@ -447,7 +500,7 @@ func (h *harness) rawConnect(target, extra string) (net.Conn, *bufio.Reader, *ht
 // Proxy-Authorization.
 func (h *harness) rawConnectAs(name, target, extra string) (net.Conn, *bufio.Reader, *http.Response) {
 	h.t.Helper()
-	conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+	conn, err := h.dialBroker()
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -685,7 +738,7 @@ func TestProxyConnectRules(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+			conn, err := h.dialBroker()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -730,7 +783,7 @@ func TestProxyOuterDenyClosesConn(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+			conn, err := h.dialBroker()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -795,9 +848,8 @@ func TestRemoteAddr(t *testing.T) {
 
 func TestProxyUnauditedDeniesRateLimited(t *testing.T) {
 	h := newHarness(t)
-	brokerURL, _ := url.Parse(h.broker.URL)
-	// A plain-HTTP URL makes the client send absolute-URI requests.
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(brokerURL)}}
+	// A plain-HTTP target makes the client send absolute-URI requests.
+	client := &http.Client{Transport: h.transport(h.proxyURL())}
 	defer client.CloseIdleConnections()
 	send := func() {
 		t.Helper()
@@ -817,13 +869,13 @@ func TestProxyUnauditedDeniesRateLimited(t *testing.T) {
 	if events := h.auditEvents(); len(events) != 0 {
 		t.Fatalf("audit log gained %d events", len(events))
 	}
-	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0)") {
+	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0, tls-handshake 0)") {
 		t.Fatalf("ErrorLog lines %q", lines)
 	}
 	h.clock.Advance(61 * time.Second)
 	send()
 	lines := h.unauditedLines()
-	if len(lines) != 2 || !strings.Contains(lines[1], "100 unaudited denials (client 0, not-connect 100, conn-limit 0, rate-limited 0) since ") {
+	if len(lines) != 2 || !strings.Contains(lines[1], "100 unaudited denials (client 0, not-connect 100, conn-limit 0, rate-limited 0, tls-handshake 0) since ") {
 		t.Fatalf("ErrorLog lines %q", lines)
 	}
 	if !strings.HasPrefix(lines[1], "credenza: proxy: ") || strings.Contains(lines[1], "anthropic") {
@@ -885,7 +937,7 @@ func (c *connectThenTLS) Read(p []byte) (int, error) {
 
 func TestProxyClientHelloWithConnect(t *testing.T) {
 	h := newHarness(t)
-	conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+	conn, err := h.dialBroker()
 	if err != nil {
 		t.Fatal(err)
 	}

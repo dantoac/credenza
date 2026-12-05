@@ -32,6 +32,7 @@ func sampleData() *Data {
 		Version:  3,
 		Identity: &Identity{KeyPEM: "EXAMPLE-NOT-A-KEY-1"},
 		CA:       &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-2"},
+		ProxyCA:  &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-3"},
 		Secrets: map[string]Secret{
 			"example": {
 				Value:   "EXAMPLE-NOT-A-SECRET-1",
@@ -410,6 +411,7 @@ func TestCloneIsDeep(t *testing.T) {
 	}
 	c.Identity.KeyPEM = "changed"
 	c.CA.KeyPEM = "changed"
+	c.ProxyCA.KeyPEM = "changed"
 	s := c.Secrets["example"]
 	s.Hosts[0] = "changed.example.com"
 	s.DenyPaths[0] = "/changed/"

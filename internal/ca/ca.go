@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package ca creates the credenza CA and issues the per-host leaf certificates
-// the proxy presents when it intercepts a CONNECT tunnel.
+// the proxy presents when it intercepts a CONNECT tunnel. It also creates
+// the proxy CA, which signs the certificate of the proxy listener itself.
 package ca
 
 import (
@@ -309,20 +310,28 @@ func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.cached(host, []string{host})
+}
+
+// cached returns the leaf cached under key, issuing one for names when
+// there is none, its NotBefore is ahead of the clock or less than 24h of
+// it remain. c.mu must be held.
+func (c *CA) cached(key string, names []string) (*tls.Certificate, error) {
 	now := c.now()
 	// A clock stepped back before NotBefore (a host without an RTC, such as a Raspberry Pi) also reissues.
-	if cert, ok := c.cache[host]; ok && !now.Before(cert.Leaf.NotBefore) && cert.Leaf.NotAfter.Sub(now) >= leafRenewal {
+	if cert, ok := c.cache[key]; ok && !now.Before(cert.Leaf.NotBefore) && cert.Leaf.NotAfter.Sub(now) >= leafRenewal {
 		return cert, nil
 	}
-	cert, err := c.issue(host, now)
+	cert, err := c.issue(names, now)
 	if err != nil {
 		return nil, err
 	}
-	c.cache[host] = cert
+	c.cache[key] = cert
 	return cert, nil
 }
 
-func (c *CA) issue(host string, now time.Time) (*tls.Certificate, error) {
+func (c *CA) issue(names []string, now time.Time) (*tls.Certificate, error) {
+	host := strings.Join(names, ",")
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate leaf key: %w", err)
@@ -335,7 +344,7 @@ func (c *CA) issue(host string, now time.Time) (*tls.Certificate, error) {
 	// as RFC 5280 requires. A CN would also cap the host at 64 bytes.
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		DNSNames:              []string{host},
+		DNSNames:              slices.Clone(names),
 		NotBefore:             now.Add(-backdate),
 		NotAfter:              now.Add(leafValidity),
 		KeyUsage:              x509.KeyUsageDigitalSignature,

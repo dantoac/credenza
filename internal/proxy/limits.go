@@ -5,6 +5,8 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -30,14 +32,43 @@ const (
 	maxTunnelDenies = 20
 )
 
-// Listener wraps the proxy's TCP listener. Accept closes a connection at
+// Listener wraps the proxy's TCP listener: it accepts TLS only, with the
+// certificate of Config.Certificate, TLS 1.2 at least, HTTP/1.1 and no
+// session tickets. The server runs the handshake; a CONNECT sent in clear
+// text never reaches the handler. The limits below apply from the TCP
+// accept, so a connection whose handshake is slow or fails counts against
+// the unauthenticated limits until it closes.
+func (h *Handler) Listener(ln net.Listener) net.Listener {
+	return tls.NewListener(h.limits(ln), h.tlsConfig())
+}
+
+// tlsConfig is the proxy listener's TLS configuration.
+func (h *Handler) tlsConfig() *tls.Config {
+	return &tls.Config{
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if h.cfg.Certificate == nil {
+				return nil, errors.New("the proxy listener has no certificate")
+			}
+			cert, err := h.cfg.Certificate(hello)
+			if err != nil {
+				h.certFailed(err)
+			}
+			return cert, err
+		},
+		MinVersion:             tls.VersionTLS12,
+		NextProtos:             []string{"http/1.1"},
+		SessionTicketsDisabled: true,
+	}
+}
+
+// limits wraps ln with the connection limits. Accept closes a connection at
 // once, before reading a byte, when it would pass MaxConns in total,
 // MaxUnauth unauthenticated or MaxUnauthPerIP unauthenticated from one
 // address, or one IPv6 /64 (counted as conn-limit). A new connection is unauthenticated
 // until a CONNECT on it passes Proxy-Authorization; then it moves to its
 // client's quota. One still unauthenticated after the unauthenticated
 // lifetime is closed. A hijacked tunnel holds its slot until it closes.
-func (h *Handler) Listener(ln net.Listener) net.Listener {
+func (h *Handler) limits(ln net.Listener) net.Listener {
 	return &limitListener{Listener: ln, h: h}
 }
 
@@ -270,9 +301,12 @@ func (c *limitConn) CloseWrite() error {
 
 type connKey struct{}
 
-// connContext stores the *limitConn of a connection in its context, so
-// the handler can move it to its client's quota.
+// connContext stores the *limitConn of a connection, under its TLS layer,
+// in its context, so the handler can move it to its client's quota.
 func connContext(ctx context.Context, c net.Conn) context.Context {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
 	if lc, ok := c.(*limitConn); ok {
 		return context.WithValue(ctx, connKey{}, lc)
 	}
