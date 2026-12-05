@@ -382,7 +382,9 @@ func (h *Handler) handshake(ctx context.Context, conn net.Conn, buffered *bufio.
 // serveTunnel serves the requests of one decrypted tunnel until it
 // closes. A tunnel hijacked by a WebSocket opening is served until the
 // handler that hijacked it returns, so the caller does not close the
-// outer connection under it.
+// outer connection under it. Bytes a client sends after the opening
+// request and before the 101 are not forwarded (ReverseProxy copies from
+// the connection, not from its read buffer); clients wait for the 101.
 func (h *Handler) serveTunnel(tc *tls.Conn, host, client, secret string, addr netip.Addr) {
 	ln := newOneConnListener(tc)
 	t := &tunnel{h: h, host: host, client: client, secret: secret, addr: addr, ln: ln}

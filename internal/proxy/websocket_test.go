@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,17 @@ func readWSText(r io.Reader) (string, error) {
 // secret in Authorization, answers 101 and echoes text frames until the
 // connection ends.
 func serveWSEcho(w http.ResponseWriter, r *http.Request) {
+	serveWSEchoHeader(w, r, "")
+}
+
+// serveWSEchoAuth is serveWSEcho with the received Authorization echoed
+// in an X-Echo header of the 101.
+func serveWSEchoAuth(w http.ResponseWriter, r *http.Request) {
+	serveWSEchoHeader(w, r, "X-Echo: "+r.Header.Get("Authorization")+"\r\n")
+}
+
+// serveWSEchoHeader is serveWSEcho with the header lines extra in the 101.
+func serveWSEchoHeader(w http.ResponseWriter, r *http.Request, extra string) {
 	if r.Header.Get("Authorization") != "Bearer "+keySecret {
 		http.Error(w, "bad credential", http.StatusUnauthorized)
 		return
@@ -99,7 +111,7 @@ func serveWSEcho(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 	io.WriteString(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Accept: "+wsAccept(key)+"\r\n\r\n")
+		"Sec-WebSocket-Accept: "+wsAccept(key)+"\r\n"+extra+"\r\n")
 	if brw.Flush() != nil {
 		return
 	}
@@ -125,7 +137,9 @@ func (h *harness) wsOpen(tok, extra string) (net.Conn, *bufio.Reader, *http.Resp
 	}
 	h.t.Cleanup(func() { tc.Close() })
 	var nonce [16]byte
-	rand.Read(nonce[:])
+	if _, err := rand.Read(nonce[:]); err != nil {
+		h.t.Fatal(err)
+	}
 	key := base64.StdEncoding.EncodeToString(nonce[:])
 	raw := "GET /v1/responses HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer " + tok + "\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n" + extra + "\r\n"
@@ -151,7 +165,15 @@ const wsUpgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\n"
 // and checks one echoed message.
 func (h *harness) wsEstablished() (net.Conn, *bufio.Reader) {
 	h.t.Helper()
-	h.setRespond(serveWSEcho)
+	tc, br, _ := h.wsEstablishedWith(serveWSEcho)
+	return tc, br
+}
+
+// wsEstablishedWith is wsEstablished with the upstream endpoint respond;
+// it also returns the 101 the client received.
+func (h *harness) wsEstablishedWith(respond http.HandlerFunc) (net.Conn, *bufio.Reader, *http.Response) {
+	h.t.Helper()
+	h.setRespond(respond)
 	tok := h.mintBound(policy.Binding{Header: "Authorization"})
 	tc, br, resp := h.wsOpen(tok, wsUpgrade)
 	if resp.StatusCode != http.StatusSwitchingProtocols {
@@ -170,7 +192,7 @@ func (h *harness) wsEstablished() (net.Conn, *bufio.Reader) {
 		h.t.Fatalf("echo %q, want hello", msg)
 	}
 	tc.SetReadDeadline(time.Time{})
-	return tc, br
+	return tc, br, resp
 }
 
 func TestWebSocketHandshakeRewritten(t *testing.T) {
@@ -189,6 +211,26 @@ func TestWebSocketHandshakeRewritten(t *testing.T) {
 	}
 	if strings.Contains(h.errLog.String(), keySecret) {
 		t.Error("the secret reached the error log")
+	}
+}
+
+// A 101 header that echoes the credential is dropped before the client
+// sees the 101.
+func TestWebSocket101HeadersScrubbed(t *testing.T) {
+	h := newHarness(t)
+	_, _, resp := h.wsEstablishedWith(serveWSEchoAuth)
+	if v, ok := resp.Header["X-Echo"]; ok {
+		t.Errorf("X-Echo reached the client: %d values", len(v))
+	}
+	for name, vals := range resp.Header {
+		for _, v := range vals {
+			if strings.Contains(v, keySecret) {
+				t.Errorf("101 header %s carries the secret", name)
+			}
+		}
+	}
+	if !strings.Contains(h.errLog.String(), "dropped response header X-Echo") {
+		t.Error("the dropped header was not logged")
 	}
 }
 
@@ -222,6 +264,12 @@ func TestWebSocketCutOnRevoke(t *testing.T) {
 			}
 		}},
 		{"close client", func(h *harness) { h.handler.CloseClient("laptop") }},
+		{"expiry", func(h *harness) {
+			h.clock.Advance(2 * time.Hour) // past the 1h ttl of mintBound
+			if n := h.tokens.Prune(); n == 0 {
+				h.t.Fatal("nothing pruned")
+			}
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -239,6 +287,42 @@ func TestWebSocketCutOnRevoke(t *testing.T) {
 			if elapsed >= time.Second {
 				t.Errorf("tunnel closed after %v, want under 1s", elapsed)
 			}
+			waitNoTunnelGoroutines(t)
 		})
+	}
+}
+
+// tunnelFrames are the functions of the goroutines that serve a tunnel
+// and its WebSocket copy.
+var tunnelFrames = []string{
+	"httputil.(*ReverseProxy).handleUpgradeResponse",
+	"httputil.switchProtocolCopier",
+	"proxy.(*tunnel).ServeHTTP",
+	"proxy.(*Handler).serveTunnel",
+}
+
+// waitNoTunnelGoroutines fails t when, within 2s, goroutines serving a
+// tunnel are still running. No proxy test runs in parallel, so any left
+// belong to the test that just cut its tunnel.
+func waitNoTunnelGoroutines(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	buf := make([]byte, 1<<20)
+	for {
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		left := ""
+		for _, f := range tunnelFrames {
+			if strings.Contains(stacks, f) {
+				left = f
+				break
+			}
+		}
+		if left == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a goroutine in %s is still running after the cut", left)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
