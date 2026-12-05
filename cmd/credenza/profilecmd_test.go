@@ -43,10 +43,10 @@ func TestProfileAddListShowRm(t *testing.T) {
 
 	list := credenzaIn(t, 0, "", "profile", "list", "-dir", dir).out.String()
 	lines := strings.Split(strings.TrimSuffix(list, "\n"), "\n")
-	if len(lines) != 2 {
+	if len(lines) != 3 {
 		t.Fatalf("list %q", list)
 	}
-	for i, want := range [][]string{{"chatgpt-codex", "builtin"}, {"example-oauth"}} {
+	for i, want := range [][]string{{"NAME", "KIND"}, {"chatgpt-codex", "builtin"}, {"example-oauth", "stored"}} {
 		if got := strings.Fields(lines[i]); !slices.Equal(got, want) {
 			t.Fatalf("list line %d %q, want %q", i, got, want)
 		}

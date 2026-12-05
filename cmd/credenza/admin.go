@@ -305,7 +305,7 @@ func (c *cli) secretName(cmd *command) (string, int, bool) {
 const maxSecretValue = 64 << 10
 
 func (c *cli) secretAdd(args []string) int {
-	cmd := newCommand("secret add", "credenza secret add [-dir <dir>] [-replace] [-type static|refresh] [-profile <profile>] [-meta k=v]... [-import codex-auth] -host h1[,h2] [-header Authorization|X-Api-Key] [-deny-path p1,p2] <name>")
+	cmd := newCommand("secret add", "credenza secret add [-dir <dir>] [-replace] [-type static|refresh] [-profile <profile>] [-meta k=v]... [-import codex-auth] -host h1[,h2] [-header "+strings.Join(policy.CredentialHeaders, "|")+"] [-deny-path p1,p2] <name>")
 	replace := cmd.fs.Bool("replace", false, "overwrite an existing secret")
 	hosts := cmd.fs.String("host", "", "comma-separated hosts the secret may be sent to")
 	header := cmd.fs.String("header", policy.CredentialHeaders[0], "header the secret travels in")

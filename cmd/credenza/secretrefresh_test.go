@@ -35,9 +35,9 @@ func testJWT(t *testing.T, claims map[string]any) string {
 	return enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + enc.EncodeToString(payload) + "."
 }
 
-// codexAuth returns a Codex auth.json with placeholder values. tokens nil
+// codexAuthJSON returns a Codex auth.json with placeholder values. tokens nil
 // leaves the tokens object out, as an API key login does.
-func codexAuth(t *testing.T, tokens map[string]any) string {
+func codexAuthJSON(t *testing.T, tokens map[string]any) string {
 	t.Helper()
 	auth := map[string]any{"OPENAI_API_KEY": nil, "last_refresh": "2026-12-01T00:00:00Z"}
 	if tokens != nil {
@@ -123,6 +123,23 @@ func TestSecretAddRefreshFromPipe(t *testing.T) {
 			t.Fatal("refresh token from the terminal not stored")
 		}
 	})
+	t.Run("bad refresh token", func(t *testing.T) {
+		before := storeBytes(t, dir)
+		for in, want := range map[string]string{
+			"\n":                      "credenza: refresh token is empty\n",
+			" " + refreshFirst + "\n": "credenza: refresh token starts or ends with a space\n",
+			refreshFirst + "\x01\n":   "credenza: refresh token contains a control character\n",
+		} {
+			f := credenzaIn(t, 1, in, "secret", "add", "-dir", dir, "-replace",
+				"-type", "refresh", "-profile", "example-oauth", "-host", "api.example.com", "example-oauth")
+			if got := f.errb.String(); got != want {
+				t.Fatalf("stderr %q, want %q", got, want)
+			}
+		}
+		if !bytes.Equal(before, storeBytes(t, dir)) {
+			t.Fatal("store.enc changed")
+		}
+	})
 	t.Run("usage errors", func(t *testing.T) {
 		before := storeBytes(t, dir)
 		for _, args := range [][]string{
@@ -132,7 +149,9 @@ func TestSecretAddRefreshFromPipe(t *testing.T) {
 			{"-meta", "tenant=example", "-host", "api.example.com", "x"},                                                       // meta on a static secret
 			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant", "-host", "api.example.com", "x"},              // no '='
 			{"-type", "refresh", "-profile", "example-oauth", "-meta", "a=1", "-meta", "a=2", "-host", "api.example.com", "x"}, // duplicate key
-			{"-type", "refresh", "-profile", "Bad Profile", "-host", "api.example.com", "x"},                                   // bad profile name
+			{"-type", "refresh", "-profile", "Bad Profile", "-host", "api.example.com", "x"},
+			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant=", "-host", "api.example.com", "x"},      // empty meta value
+			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant=a\x01", "-host", "api.example.com", "x"}, // not printable                                   // bad profile name
 		} {
 			args = append([]string{"secret", "add", "-dir", dir}, args...)
 			f := credenzaIn(t, 2, refreshFirst+"\n", args...)
@@ -147,9 +166,9 @@ func TestSecretAddRefreshFromPipe(t *testing.T) {
 
 func TestSecretAddImportCodexAuth(t *testing.T) {
 	dir := setupCodexDir(t)
-	startServe(t, dir)
+	s := startServe(t, dir)
 	tokens, idToken := chatgptTokens(t)
-	f := credenzaIn(t, 0, codexAuth(t, tokens), "secret", "add", "-dir", dir,
+	f := credenzaIn(t, 0, codexAuthJSON(t, tokens), "secret", "add", "-dir", dir,
 		"-import", "codex-auth", "-host", "api.example.com", "codex")
 	if got := f.errb.String(); got != "credenza: secret codex saved\n" {
 		t.Fatalf("stderr %q", got)
@@ -169,17 +188,24 @@ func TestSecretAddImportCodexAuth(t *testing.T) {
 	}
 
 	t.Run("explicit meta wins", func(t *testing.T) {
-		credenzaIn(t, 0, codexAuth(t, tokens), "secret", "add", "-dir", dir, "-replace",
+		credenzaIn(t, 0, codexAuthJSON(t, tokens), "secret", "add", "-dir", dir, "-replace",
 			"-import", "codex-auth", "-meta", "account_id=acct-other", "-host", "api.example.com", "codex")
 		if got := storedSecrets(t, dir)["codex"].Meta["account_id"]; got != "acct-other" {
 			t.Fatalf("account_id %q", got)
 		}
 	})
 	t.Run("explicit profile wins", func(t *testing.T) {
-		f := credenzaIn(t, 1, codexAuth(t, tokens), "secret", "add", "-dir", dir, "-replace",
+		f := credenzaIn(t, 1, codexAuthJSON(t, tokens), "secret", "add", "-dir", dir, "-replace",
 			"-import", "codex-auth", "-profile", "absent-profile", "-host", "api.example.com", "codex")
 		if !strings.Contains(f.errb.String(), "absent-profile") {
 			t.Fatalf("stderr %q", f.errb)
+		}
+		s.adminOK(t, "PUT", "/v1/admin/profiles/example-oauth", oauthProfile)
+		credenzaIn(t, 0, codexAuthJSON(t, tokens), "secret", "add", "-dir", dir, "-replace",
+			"-import", "codex-auth", "-profile", "example-oauth", "-host", "api.example.com", "codex")
+		sec := storedSecrets(t, dir)["codex"]
+		if sec.Profile != "example-oauth" || sec.RefreshToken != refreshFirst || sec.Meta["account_id"] != fileAccount {
+			t.Fatalf("stored profile %q meta %v, refresh token matches %v", sec.Profile, sec.Meta, sec.RefreshToken == refreshFirst)
 		}
 	})
 	t.Run("usage errors", func(t *testing.T) {
@@ -188,7 +214,7 @@ func TestSecretAddImportCodexAuth(t *testing.T) {
 			{"-import", "codex-auth", "-type", "static", "-host", "api.example.com", "codex"},
 		} {
 			args = append([]string{"secret", "add", "-dir", dir, "-replace"}, args...)
-			f := credenzaIn(t, 2, codexAuth(t, tokens), args...)
+			f := credenzaIn(t, 2, codexAuthJSON(t, tokens), args...)
 			assertOneLine(t, f.errb.String())
 		}
 	})
@@ -199,7 +225,7 @@ func TestSecretAddImportCodexAuth(t *testing.T) {
 			"not json " + refreshFirst,
 			`{"tokens":{"refresh_token":"` + refreshFirst + `"`,
 			`{"tokens":"` + refreshFirst + `"}`,
-			codexAuth(t, tokens) + strings.Repeat(" ", 64<<10),
+			codexAuthJSON(t, tokens) + strings.Repeat(" ", 64<<10),
 		} {
 			f := credenzaIn(t, 1, in, "secret", "add", "-dir", dir, "-replace", "-import", "codex-auth", "-host", "api.example.com", "codex")
 			assertOneLine(t, f.errb.String())
@@ -219,8 +245,8 @@ func TestSecretAddImportNotChatGPT(t *testing.T) {
 	startServe(t, dir)
 	before := storeBytes(t, dir)
 	for _, in := range []string{
-		codexAuth(t, nil),
-		codexAuth(t, map[string]any{"account_id": fileAccount, "refresh_token": ""}),
+		codexAuthJSON(t, nil),
+		codexAuthJSON(t, map[string]any{"account_id": fileAccount, "refresh_token": ""}),
 	} {
 		f := credenzaIn(t, 1, in, "secret", "add", "-dir", dir, "-import", "codex-auth", "-host", "api.example.com", "codex")
 		if got := f.errb.String(); got != "credenza: codex-auth: the input has no refresh token (is it a ChatGPT login?)\n" {
@@ -237,7 +263,7 @@ func TestSecretAddImportLeavesNoPlaintext(t *testing.T) {
 	dir := setupCodexDir(t)
 	startServe(t, dir)
 	tokens, idToken := chatgptTokens(t)
-	credenzaIn(t, 0, codexAuth(t, tokens), "secret", "add", "-dir", dir, "-import", "codex-auth", "-host", "api.example.com", "codex")
+	credenzaIn(t, 0, codexAuthJSON(t, tokens), "secret", "add", "-dir", dir, "-import", "codex-auth", "-host", "api.example.com", "codex")
 	if storedRefresh(t, dir, "codex") != refreshFirst {
 		t.Fatal("refresh token not stored")
 	}

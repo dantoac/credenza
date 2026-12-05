@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"text/tabwriter"
 
 	"github.com/dantoac/credenza/internal/policy"
 )
@@ -111,8 +110,8 @@ func profiles(dir string) ([]profileEntry, error) {
 	return out, nil
 }
 
-// profileList prints one profile name per line, a built-in one marked
-// "builtin".
+// profileList prints one line per profile: its name and kind, "builtin"
+// or "stored".
 func (c *cli) profileList(args []string) int {
 	cmd := newCommand("profile list", "credenza profile list [-dir <dir>]")
 	if code, ok := c.parse(cmd, args, 0); !ok {
@@ -122,13 +121,13 @@ func (c *cli) profileList(args []string) int {
 	if err != nil {
 		return c.fail(err)
 	}
-	w := tabwriter.NewWriter(c.e.stdout, 0, 0, 2, ' ', 0)
+	w := table(c.e.stdout, "NAME", "KIND")
 	for _, p := range all {
+		kind := "stored"
 		if p.Builtin {
-			row(w, p.Name, "builtin")
-		} else {
-			row(w, p.Name)
+			kind = "builtin"
 		}
+		row(w, p.Name, kind)
 	}
 	return flushTable(c, w)
 }
@@ -157,7 +156,9 @@ func (c *cli) profileShow(args []string) int {
 			return c.fail(err)
 		}
 		b.WriteByte('\n')
-		c.e.stdout.Write(b.Bytes())
+		if _, err := c.e.stdout.Write(b.Bytes()); err != nil {
+			return c.fail(err)
+		}
 		return exitOK
 	}
 	return c.fail(fmt.Errorf("profile %s not found", name))

@@ -49,6 +49,10 @@ func (m *metaFlag) Set(s string) error {
 	if !ok || !policy.ValidMetaKey(k) {
 		return errors.New("want -meta key=value")
 	}
+	// The server checks the pair again; a bad value is a usage error here.
+	if policy.CheckMeta(map[string]string{k: v}) != nil {
+		return errors.New("invalid -meta value (want 1 to 256 printable ASCII bytes)")
+	}
 	if _, dup := (*m)[k]; dup {
 		return errors.New("duplicate -meta key")
 	}
@@ -104,8 +108,8 @@ func (r *renewableFlags) check(fs *flag.FlagSet, header string) string {
 		if !policy.ValidProfileName(r.profile) {
 			return "invalid -profile name"
 		}
-		if header != "Authorization" {
-			return "a refresh secret travels in Authorization only"
+		if header != policy.CredentialHeaders[0] {
+			return "a refresh secret travels in " + policy.CredentialHeaders[0] + " only"
 		}
 	default:
 		return "invalid -type (want " + store.TypeStatic + " or " + store.TypeRefresh + ")"
@@ -138,7 +142,8 @@ func (c *cli) loadRenewable(r *renewableFlags, body map[string]any) error {
 		token = t
 	}
 	if err := service.CheckSecretValue(token); err != nil {
-		return err
+		// Its fixed messages name a secret value; this is a refresh token.
+		return errors.New(strings.Replace(err.Error(), "secret value", "refresh token", 1))
 	}
 	body["type"] = store.TypeRefresh
 	body["refresh_token"] = token
