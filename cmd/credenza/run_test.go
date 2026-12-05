@@ -37,13 +37,14 @@ import (
 // itself, in TestHelperProcess. Its behavior comes from the environment,
 // which run passes on.
 const (
-	helperMode   = "CRZ_RUN_HELPER"  // env, exit7, wait-signal, wait-signal-group or wait-file
-	helperReport = "CRZ_RUN_REPORT"  // file where the child writes what it saw
-	helperGo     = "CRZ_RUN_GO"      // file wait-file waits for
-	helperMain   = "CRZ_RUN_MAIN"    // "1": this process is credenza itself
-	helperFG     = "CRZ_RUN_FG"      // credenza itself: "1" in the terminal's foreground group, "0" not
-	helperHangCA = "CRZ_RUN_HANG_CA" // credenza itself: a file the CA request creates, then it waits until it is cancelled
-	helperProbe  = "CRZ_FG_PROBE"    // "1": print what terminalForeground answers
+	helperMode      = "CRZ_RUN_HELPER"     // env, exit7, wait-signal, wait-signal-group or wait-file
+	helperReport    = "CRZ_RUN_REPORT"     // file where the child writes what it saw
+	helperGo        = "CRZ_RUN_GO"         // file wait-file waits for
+	helperMain      = "CRZ_RUN_MAIN"       // "1": this process is credenza itself
+	helperFG        = "CRZ_RUN_FG"         // credenza itself: "1" in the terminal's foreground group, "0" not
+	helperHangCA    = "CRZ_RUN_HANG_CA"    // credenza itself: a file the CA request creates, then it waits until it is cancelled
+	helperHangLease = "CRZ_RUN_HANG_LEASE" // credenza itself: a file the lease request creates, then it waits until it is cancelled
+	helperProbe     = "CRZ_FG_PROBE"       // "1": print what terminalForeground answers
 )
 
 // childArgv is the command credenza run launches: the helper process.
@@ -80,6 +81,14 @@ func TestHelperProcess(t *testing.T) {
 				os.WriteFile(mark, nil, 0o600)
 				<-ctx.Done()
 				return nil, ctx.Err()
+			}
+		}
+		if mark := os.Getenv(helperHangLease); mark != "" {
+			os.Unsetenv(helperHangLease)
+			askLease = func(ctx context.Context, _ *apiclient.Client, _ any, _ *mintedLease) error {
+				os.WriteFile(mark, nil, 0o600)
+				<-ctx.Done()
+				return ctx.Err()
 			}
 		}
 		i := slices.Index(os.Args, "--")
@@ -565,13 +574,17 @@ func TestRunSignalDuringCARequest(t *testing.T) {
 	if l := f.leases(t); len(l) != 0 {
 		t.Fatalf("leases after the signal: %s", l)
 	}
+	// No lease was asked at all, not one asked and revoked.
+	if n := auditCount(t, f.s.dir, "mint"); n != 0 {
+		t.Fatalf("%d mint events after the signal, want 0", n)
+	}
 	assertNotExist(t, f.report)
 	assertEmptyDir(t, f.tmp)
 }
 
 // TestRunSignalDuringProxyCheck: a SIGTERM while the proxy's TLS
-// handshake hangs ends run within the grace, as during the requests; the
-// lease is revoked and the command never starts.
+// handshake hangs ends run within the grace, as during the requests; no
+// lease is asked and the command never starts.
 func TestRunSignalDuringProxyCheck(t *testing.T) {
 	f := newRunFixture(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -616,8 +629,72 @@ func TestRunSignalDuringProxyCheck(t *testing.T) {
 	if l := f.leases(t); len(l) != 0 {
 		t.Fatalf("leases after the signal: %s", l)
 	}
+	// No lease was asked at all, not one asked and revoked.
+	if n := auditCount(t, f.s.dir, "mint"); n != 0 {
+		t.Fatalf("%d mint events after the signal, want 0", n)
+	}
 	assertNotExist(t, f.report)
 	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunSignalDuringLeaseRequest: a SIGTERM while the lease request
+// hangs ends run within the grace: the lease's own context still ends
+// when the grace does.
+func TestRunSignalDuringLeaseRequest(t *testing.T) {
+	f := newRunFixture(t)
+	mark := filepath.Join(t.TempDir(), "lease-asked")
+	r := f.startRunProcess(t, "env", false, helperHangLease+"="+mark)
+	waitFor(t, "the lease request", func() bool {
+		_, err := os.Stat(mark)
+		return err == nil
+	})
+	start := time.Now()
+	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	code := r.wait(t)
+	if elapsed := time.Since(start); elapsed > signalGrace+5*time.Second {
+		t.Fatalf("run ended %v after the signal", elapsed)
+	}
+	if code != 128+int(syscall.SIGTERM) || r.errb.String() != "credenza: interrupted\n" {
+		t.Fatalf("exit %d, stderr %q", code, r.errb)
+	}
+	assertNotExist(t, f.report)
+	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunLeaseHasItsOwnBudget: the pre-flight (CA request and proxy
+// handshake) runs under its own short deadline, and the lease request
+// gets a fresh requestTimeout, not what the pre-flight left of a shared
+// one.
+func TestRunLeaseHasItsOwnBudget(t *testing.T) {
+	f := newRunFixture(t)
+	oldCA, oldLease := fetchCA, askLease
+	t.Cleanup(func() { fetchCA, askLease = oldCA, oldLease })
+	var caAt, caDL, leaseAt, leaseDL time.Time
+	var caOK, leaseOK bool
+	fetchCA = func(ctx context.Context, api *apiclient.Client) ([]byte, error) {
+		caAt = time.Now()
+		caDL, caOK = ctx.Deadline()
+		return oldCA(ctx, api)
+	}
+	askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+		leaseAt = time.Now()
+		leaseDL, leaseOK = ctx.Deadline()
+		return oldLease(ctx, api, req, l)
+	}
+	if code, io := f.run(t, "env"); code != 0 {
+		t.Fatalf("exit %d stderr %q", code, io.errb)
+	}
+	if !caOK || !leaseOK {
+		t.Fatalf("deadlines: CA %v, lease %v; want both", caOK, leaseOK)
+	}
+	if left := caDL.Sub(caAt); left > preflightTimeout {
+		t.Fatalf("pre-flight has %v, want at most %v", left, preflightTimeout)
+	}
+	if left := leaseDL.Sub(leaseAt); left < requestTimeout-time.Second {
+		t.Fatalf("lease request has %v, want about %v", left, requestTimeout)
+	}
 }
 
 // localhostAddr is addr, a host:port, with the host localhost: run

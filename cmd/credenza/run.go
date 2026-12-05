@@ -36,12 +36,14 @@ import (
 const runSyntax = "credenza run [-config <file>] [-scope <scope>] -- <command> [args...]"
 
 // revokeTimeout bounds the revocation of the lease when the command
-// ends; requestTimeout bounds the lease and CA requests; signalGrace is
-// how long they may still take once a signal is caught.
+// ends; requestTimeout bounds the lease request; preflightTimeout bounds
+// the CA request and the proxy handshake together; signalGrace is how
+// long they may still take once a signal is caught.
 const (
-	revokeTimeout  = 10 * time.Second
-	requestTimeout = 60 * time.Second
-	signalGrace    = 2 * time.Second
+	revokeTimeout    = 10 * time.Second
+	requestTimeout   = 60 * time.Second
+	preflightTimeout = 20 * time.Second
+	signalGrace      = 2 * time.Second
 )
 
 // issued is one token of a lease: the env it is exported as, its value,
@@ -81,6 +83,11 @@ var fetchCA = func(ctx context.Context, api *apiclient.Client) ([]byte, error) {
 	var b []byte
 	err := api.Do(ctx, "GET", "/v1/ca", nil, &b)
 	return b, err
+}
+
+// askLease asks the lease of POST /v1/leases. Tests replace it.
+var askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+	return api.Do(ctx, "POST", "/v1/leases", req, l)
 }
 
 // fixedVars are the variables run sets itself; no token may use them.
@@ -158,15 +165,19 @@ func (c *cli) runAgent(args []string) int {
 
 	// A signal does not cancel the requests at once: a lease the server
 	// created is read, so it can be revoked. Once a signal is caught they
-	// get signalGrace more, then run ends before the command starts.
-	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), requestTimeout)
+	// get signalGrace more (sigCtx ends), then run ends before the command
+	// starts.
+	sigCtx, cancel := context.WithCancel(context.WithoutCancel(c.ctx))
 	defer cancel()
 	w := watchSignals(sigs, cancel, signalGrace)
 	defer w.end()
 
 	// The CAs and the proxy are checked before the lease is asked, so a
-	// proxy that cannot prove its name costs no mint and no revoke.
-	caPEM, err := fetchCA(reqCtx, api)
+	// proxy that cannot prove its name costs no mint and no revoke. They
+	// have their own short deadline: the lease gets its full budget after.
+	preCtx, preCancel := context.WithTimeout(sigCtx, preflightTimeout)
+	defer preCancel()
+	caPEM, err := fetchCA(preCtx, api)
 	if s := w.caught(); s != nil {
 		return c.signaled(s)
 	}
@@ -179,7 +190,8 @@ func (c *cli) runAgent(args []string) int {
 	}
 	// A proxy that cannot prove the name fails here, with a message that
 	// says what to do, not in the command with a client's own error.
-	err = checkProxy(reqCtx, proxyHost, cfg.ProxyPort, proxyRoots)
+	err = checkProxy(preCtx, proxyHost, cfg.ProxyPort, proxyRoots)
+	preCancel()
 	if s := w.caught(); s != nil {
 		return c.signaled(s)
 	}
@@ -187,9 +199,11 @@ func (c *cli) runAgent(args []string) int {
 		return c.fail(err)
 	}
 
+	leaseCtx, leaseCancel := context.WithTimeout(sigCtx, requestTimeout)
+	defer leaseCancel()
 	var l mintedLease
 	req := map[string]any{"scope": *scope, "presenters": []string{}}
-	err = api.Do(reqCtx, "POST", "/v1/leases", req, &l)
+	err = askLease(leaseCtx, api, req, &l)
 	if err == nil && leaseID.MatchString(l.Lease) {
 		defer c.revoke(api, l.Lease)
 	}
@@ -424,7 +438,11 @@ var errNotCovered = errors.New("the proxy certificate does not cover the host")
 func checkProxy(ctx context.Context, host string, port int, roots *x509.CertPool) error {
 	d := tls.Dialer{Config: &tls.Config{
 		ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
-		// Verified in full by VerifyConnection, in two steps.
+		// Only Go's built-in check is off: VerifyConnection runs on every
+		// handshake and does the full verification (chain against the
+		// proxy CA alone, then the name), and the connection carries no
+		// data. Never remove VerifyConnection while this is set;
+		// TestRunProxyOtherServer fails if the verification is gone.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			return verifyProxy(cs.PeerCertificates, host, roots)
