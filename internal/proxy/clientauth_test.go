@@ -392,7 +392,7 @@ func TestChallengeLoopStaysUnauthenticated(t *testing.T) {
 
 func TestChallengePartialHeadCutAtLifetime(t *testing.T) {
 	h := newHarness(t)
-	h.handler.conns.setLifetime(200 * time.Millisecond)
+	h.handler.conns.setLifetime(time.Second)
 	conn, br := h.challenged()
 	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.git")
 	wantClosed(t, conn, br, 2*time.Second, 0)
@@ -427,8 +427,15 @@ func TestChallengeThenHugeHead(t *testing.T) {
 	h := newHarness(t)
 	conn, br := h.challenged()
 	big := strings.Repeat("a", 40<<10)
-	go io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nX-Big: "+big+"\r\n"+h.proxyAuthLine("laptop")+"\r\n")
+	head := "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nX-Big: " + big + "\r\n" + h.proxyAuthLine("laptop") + "\r\n"
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		io.WriteString(conn, head) // fails once the proxy closes: expected
+	}()
 	wantClosed(t, conn, br, 2*time.Second, 0)
+	conn.Close() // unblocks a write still in progress
+	<-written
 }
 
 // TestFirstConnectWithBody: a first CONNECT with a body gets the same
