@@ -4,6 +4,7 @@
 package apiclient
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -94,7 +95,15 @@ func LoadConfig(path string) (*Config, error) {
 	if ffi.Mode().Perm() != 0o600 {
 		return nil, fmt.Errorf("client configuration %s has mode %04o, want 0600", path, ffi.Mode().Perm())
 	}
-	dec := json.NewDecoder(io.LimitReader(f, maxConfig))
+	// One byte past the limit tells a longer file from one that fills it.
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+	if err != nil {
+		return nil, fmt.Errorf("client configuration: %w", err)
+	}
+	if len(raw) > maxConfig {
+		return nil, fmt.Errorf("client configuration %s is larger than %d bytes", path, maxConfig)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var c Config
 	// A json error names the member and the offset, never a value.

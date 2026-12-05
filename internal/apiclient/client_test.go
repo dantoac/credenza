@@ -4,6 +4,7 @@
 package apiclient
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -902,4 +903,42 @@ func assertNoFile(t *testing.T, path string) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("%s exists (%v)", path, err)
 	}
+}
+
+// TestConfigTooLarge: a file longer than maxConfig is refused, even when
+// its object ends before the limit and only padding and data follow.
+func TestConfigTooLarge(t *testing.T) {
+	path := filepath.Join(privateTestDir(t), "client.json")
+	cfg, _ := testConfig(t, "https://credenza-host:8443", pubOf(newKey(t)))
+	cfg.Name, cfg.ProxySecret, cfg.ProxyPort = "laptop", proxySecret, 8888
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padded := append(raw, bytes.Repeat([]byte(" "), maxConfig-len(raw))...)
+	if err := os.WriteFile(path, padded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatalf("LoadConfig of a %d-byte file = %v", len(padded), err)
+	}
+	if err := os.WriteFile(path, append(padded, "trailing"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("LoadConfig with data past %d bytes = %v, want a refusal", maxConfig, err)
+	}
+}
+
+// privateTestDir returns a new directory with mode 0700.
+func privateTestDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "credenza")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
