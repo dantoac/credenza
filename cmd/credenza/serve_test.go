@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -20,8 +21,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -647,4 +650,92 @@ func TestServeUnlockHint(t *testing.T) {
 			t.Fatalf("stop: exit %d", code)
 		}
 	}
+}
+
+// inStateApply reports whether the caller runs inside state.State.Apply.
+func inStateApply() bool {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "/internal/state.(*State).Apply") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// An owner write in flight when serve is told to stop is saved and
+// audited before the audit log closes.
+func TestServeStopWaitsForAdminWrite(t *testing.T) {
+	dir := setupDir(t)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	// Apply reads the clock after its save, to name the backup: the
+	// write is held there, saved and not yet audited.
+	now := func() time.Time {
+		if inStateApply() {
+			once.Do(func() {
+				close(held)
+				<-release
+			})
+		}
+		return time.Now()
+	}
+	s := launch(t, dir, newServeIO(pass, now))
+
+	type result struct {
+		code int
+		err  error
+	}
+	wrote := make(chan result, 1)
+	go func() {
+		tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", s.adminSk)
+		}}
+		defer tr.CloseIdleConnections()
+		raw, _ := json.Marshal(staticSecret)
+		r, err := http.NewRequest("PUT", "http://credenza-host/v1/admin/secrets/example-token", bytes.NewReader(raw))
+		if err != nil {
+			wrote <- result{err: err}
+			return
+		}
+		resp, err := (&http.Client{Transport: tr}).Do(r)
+		if err != nil {
+			wrote <- result{err: err}
+			return
+		}
+		resp.Body.Close()
+		wrote <- result{code: resp.StatusCode}
+	}()
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the admin write did not reach Apply")
+	}
+
+	stopped := make(chan int, 1)
+	go func() { stopped <- s.stop() }()
+	// Closing the admin listener removes the socket file: serve is
+	// stopping while the write is still held.
+	waitFor(t, "admin socket removed", func() bool {
+		_, err := os.Lstat(s.adminSk)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	close(release)
+	if code := <-stopped; code != 0 {
+		t.Fatalf("stop: exit %d, stderr %q", code, s.io.errb)
+	}
+	if r := <-wrote; r.err != nil || r.code/100 != 2 {
+		t.Fatalf("admin write: status %d, error %v", r.code, r.err)
+	}
+	for _, line := range strings.Split(readFile(t, filepath.Join(dir, "audit.log")), "\n") {
+		if strings.Contains(line, `"event":"secret"`) && strings.Contains(line, `"secret":"example-token"`) && strings.Contains(line, `"decision":"allow"`) {
+			return
+		}
+	}
+	t.Fatalf("audit log lacks the held write; stderr %q", s.io.errb)
 }

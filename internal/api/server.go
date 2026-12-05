@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/dantoac/credenza/internal/service"
@@ -156,6 +157,18 @@ func (s *Server) ServeAdmin(ln net.Listener) error {
 // came from the client name.
 func (s *Server) CloseClient(name string) {
 	s.conns.closeClient(name)
+}
+
+// Shutdown closes both listeners and idle connections, then waits for the
+// requests in progress on both servers until they end or ctx does (see
+// http.Server.Shutdown). Close after it ends the connections that are left.
+func (s *Server) Shutdown(ctx context.Context) error {
+	var wg sync.WaitGroup
+	var networkErr, adminErr error
+	wg.Go(func() { networkErr = s.network.Shutdown(ctx) })
+	wg.Go(func() { adminErr = s.admin.Shutdown(ctx) })
+	wg.Wait()
+	return errors.Join(networkErr, adminErr)
 }
 
 // Close closes both listeners and every connection.

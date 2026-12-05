@@ -43,7 +43,10 @@ const (
 	// WebSocket, outlives its token's lease when nobody renews it.
 	pruneEvery = 5 * time.Second
 	// spaceEvery is the free-space check's interval (runbook R15).
-	spaceEvery        = time.Minute
+	spaceEvery = time.Minute
+	// drainTimeout bounds how long a stopping serve waits for the API
+	// requests in progress; a store save takes one key derivation.
+	drainTimeout      = 10 * time.Second
 	minLeaseLimit     = time.Minute
 	maxLeaseLimit     = 720 * time.Hour
 	defaultBackupKeep = 30
@@ -285,11 +288,19 @@ wait:
 	// are not tracked by Close; their audit writes fail closed once the
 	// log is closed, and process exit ends them.
 	cancel()
-	apiSrv.Close()
 	srv.Close()
+	// An owner or client change saves the store, then writes its audit
+	// line: the API requests in progress get drainTimeout to finish both
+	// before the log closes. Close then ends what is left.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+	apiSrv.Shutdown(drainCtx)
+	drainCancel()
+	apiSrv.Close()
 	wg.Wait()
-	// The API servers and the renewer have returned, so only hijacked
-	// tunnels may still write to the log.
+	// The API requests have returned, unless drainTimeout cut them, and
+	// the renewer loop has returned. Hijacked tunnels, proxy requests and
+	// renewals the refresh Manager started in its own goroutines may
+	// still write to the log; those writes fail once it is closed.
 	if err := auditLog.Close(); err != nil && serveErr == nil {
 		serveErr = fmt.Errorf("close audit log: %w", err)
 	}
