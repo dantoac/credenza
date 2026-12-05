@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1227,5 +1228,78 @@ func TestAwaitObsoleteHonorsCancel(t *testing.T) {
 		if again || tok != "" || !errors.Is(err, context.Canceled) {
 			t.Fatalf("await = %q, %v, again=%v; want context.Canceled and no retry", tok, err, again)
 		}
+	}
+}
+
+// A caller that cancels while its retry after an obsolete renewal waits
+// for the store lookup does not start another Exchange.
+func TestRetryAdmissionHonorsCancel(t *testing.T) {
+	e := newEnv()
+	cfg := e.config()
+	secrets := cfg.Secrets
+	var armed atomic.Bool
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	cfg.Secret = func(name string) (Entry, bool) {
+		if armed.CompareAndSwap(true, false) {
+			close(paused)
+			<-resume
+		}
+		en, ok := secrets()[name]
+		return en, ok
+	}
+	started := make(chan struct{})
+	answer := make(chan struct{})
+	var first atomic.Bool
+	first.Store(true)
+	exchange := cfg.Exchange
+	cfg.Exchange = func(ctx context.Context, p policy.Profile, refreshToken string, now time.Time) (Result, error) {
+		res, err := exchange(ctx, p, refreshToken, now)
+		if first.CompareAndSwap(true, false) {
+			close(started)
+			<-answer
+		}
+		return res, err
+	}
+	m := New(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := m.Token(ctx, secretName)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exchange never called")
+	}
+	e.setRefresh("EXAMPLE-REFRESH-9")
+	m.Forget(secretName)
+	armed.Store(true)
+	close(answer)
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry never looked up the secret")
+	}
+	cancel()
+	close(resume)
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Token = %v, want context.Canceled", err)
+	}
+	// start sets the flight under the lock before Token returns, so a
+	// renewal started by the cancelled caller is visible here.
+	m.mu.Lock()
+	var f *flight
+	if st := m.states[secretName]; st != nil {
+		f = st.flight
+	}
+	m.mu.Unlock()
+	if f != nil {
+		<-f.done
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1: a cancelled caller started a renewal", n)
 	}
 }

@@ -235,7 +235,8 @@ func New(cfg Config) *Manager {
 // Token returns the access token of name, renewing it first when there
 // is none, it is within the profile's margin of its expiry or it was
 // marked stale. Callers that arrive during a renewal wait for it, or
-// until ctx ends; the renewal itself runs with its own timeout. A renewal
+// until ctx ends; the renewal itself runs with its own timeout, and a
+// caller whose ctx has ended does not start one. A renewal
 // made obsolete by a Forget meanwhile is followed by another, a few times
 // at most.
 func (m *Manager) Token(ctx context.Context, name string) (string, error) {
@@ -280,6 +281,12 @@ func (m *Manager) token(ctx context.Context, name string) (string, error, bool) 
 	case st.spent():
 		m.mu.Unlock()
 		return "", ErrUnavailable, false
+	}
+	// A caller that left, possibly while this attempt waited for the
+	// lock or the store, does not start a renewal.
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return "", err, false
 	}
 	trigger := "request"
 	if st.stale {
@@ -340,8 +347,9 @@ func (m *Manager) Stale(name, used string) {
 // is replaced or removed, or its profile changes. A renewal in flight
 // finishes on the dropped state and does not touch the new one; it ends
 // obsolete, so its waiters ask again and never get its access token. A
-// state is dropped only when the store holds another refresh token or
-// none: the one its renewal rotated to, already written, or a new login.
+// state is dropped when it has no renewal in flight, held rotation or
+// spent token, or when the store holds another refresh token or none: the
+// one its renewal rotated to, already written, or a new login.
 //
 // When the store still holds the refresh token the state sends and the
 // state has a renewal in flight, a held rotation or a spent token, only
