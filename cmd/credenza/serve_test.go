@@ -627,24 +627,17 @@ func TestServeDurationFlags(t *testing.T) {
 
 func TestServeUnlockHint(t *testing.T) {
 	dir := setupDir(t)
-	// A state dir with a space: the default hint quotes it, so the line
-	// can be pasted into a shell.
-	spaced := filepath.Join(tempStateDir(t), "state dir")
-	if err := os.Mkdir(spaced, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	credenza(t, 0, []string{pass, pass}, "init", "-dir", spaced)
-	credenza(t, 0, []string{pass}, "ca", "init", "-dir", spaced, "-domains", "example.com")
+	// The default hint is the fixed text "credenza serve": no state dir,
+	// no flag values, whatever the command line held.
 	for i, c := range []struct {
-		dir   string
 		extra []string
 		want  string
 	}{
-		{dir, nil, "credenza " + strings.Join(serveArgs(dir), " ")},
-		{dir, []string{"-unlock-hint", "ssh credenza-host"}, "ssh credenza-host"},
-		{spaced, nil, "credenza serve -dir '" + spaced + "' -proxy-listen 127.0.0.1:0 -api-listen 127.0.0.1:0"},
+		{nil, "credenza serve"},
+		{[]string{"-max-self", "12h", "-backup-keep", "5"}, "credenza serve"},
+		{[]string{"-unlock-hint", "ssh credenza-host"}, "ssh credenza-host"},
 	} {
-		s := launchArgs(t, append(serveArgs(c.dir), c.extra...), newServeIO(pass, time.Now))
+		s := launchArgs(t, append(serveArgs(dir), c.extra...), newServeIO(pass, time.Now))
 		laptop := s.enroll(t, "laptop-"+strconv.Itoa(i), map[string]any{"perms": []string{"proxy"}})
 		_, out := laptop.do(t, "GET", "/v1/self", nil)
 		var self struct {
@@ -658,25 +651,11 @@ func TestServeUnlockHint(t *testing.T) {
 		if self.UnlockHint != c.want || strconv.Itoa(self.ProxyPort) != port {
 			t.Fatalf("self %s, want unlock hint %q and proxy port %s", out, c.want, port)
 		}
+		if strings.Contains(string(out), dir) {
+			t.Fatalf("self %s holds the state dir", out)
+		}
 		if code := s.stop(); code != 0 {
 			t.Fatalf("stop: exit %d", code)
-		}
-	}
-}
-
-func TestShellQuote(t *testing.T) {
-	for _, c := range []struct{ in, want string }{
-		{"serve", "serve"},
-		{"/srv/credenza", "/srv/credenza"},
-		{"127.0.0.1:0", "127.0.0.1:0"},
-		{"-max-self=12h", "-max-self=12h"},
-		{"", "''"},
-		{"/mnt/state dir", "'/mnt/state dir'"},
-		{"it's", `'it'\''s'`},
-		{"$HOME", "'$HOME'"},
-	} {
-		if got := shellQuote(c.in); got != c.want {
-			t.Errorf("shellQuote(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }

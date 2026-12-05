@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -63,6 +62,10 @@ var (
 	resolverForTest func(ctx context.Context, host string) ([]netip.Addr, error)
 )
 
+// defaultUnlockHint is what a client is told when -unlock-hint is not
+// set: fixed text, so no state dir or flag value reaches the clients.
+const defaultUnlockHint = "credenza serve"
+
 const serveSyntax = "credenza serve [-dir <dir>] [-proxy-listen <addr>] [-api-listen <addr>] [-max-session <dur>] [-max-self <dur>] [-backup-keep <n>] [-unlock-hint <text>]"
 
 // serveFlags is a parsed serve command line.
@@ -81,7 +84,7 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 	maxSession := cmd.fs.String("max-session", service.DefaultMaxSession.String(), "absolute limit of a renewed lease, 1m to 720h")
 	maxSelf := cmd.fs.String("max-self", service.DefaultMaxSelf.String(), "lifetime of a lease for its own client, 1m to 720h")
 	backupKeep := cmd.fs.Int("backup-keep", defaultBackupKeep, "store backups to keep")
-	unlockHint := cmd.fs.String("unlock-hint", "", "how a client is told to unlock this serve; default its command line")
+	unlockHint := cmd.fs.String("unlock-hint", "", "how a client is told to unlock this serve; default \""+defaultUnlockHint+"\"")
 	if code, ok := c.parse(cmd, args, 0); !ok {
 		return serveFlags{}, code, false
 	}
@@ -106,11 +109,7 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 		}
 	}
 	if f.unlockHint == "" {
-		words := []string{"credenza", "serve"}
-		for _, a := range args {
-			words = append(words, shellQuote(a))
-		}
-		f.unlockHint = strings.Join(words, " ")
+		f.unlockHint = defaultUnlockHint
 	}
 	return f, exitOK, true
 }
@@ -471,13 +470,4 @@ func serving(path string) bool {
 	}
 	conn.Close()
 	return true
-}
-
-// shellQuote returns s as one POSIX shell word: unchanged when it holds
-// only characters no shell treats specially, else in single quotes.
-func shellQuote(s string) string {
-	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
