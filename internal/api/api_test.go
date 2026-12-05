@@ -609,6 +609,7 @@ func TestStatusOf(t *testing.T) {
 		{sign.ErrUnknownKey, 401},
 		{fmt.Errorf("%w: x", sign.ErrMalformed), 401},
 		{sign.ErrBusy, 503},
+		{fmt.Errorf("x: %w", store.ErrLocked), 503},
 		{errors.New("disk"), 500},
 	} {
 		if got := statusOf(c.err); got != c.want {

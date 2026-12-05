@@ -315,8 +315,8 @@ func TestLockExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Lock(path); err == nil {
-		t.Fatal("second Lock succeeded while the first is held")
+	if _, err := Lock(path); !errors.Is(err, ErrLocked) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("second Lock while the first is held: %v, want ErrLocked naming the store", err)
 	}
 	unlock()
 	unlock2, err := Lock(path)

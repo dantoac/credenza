@@ -98,6 +98,19 @@ var DefaultIterations = 600_000
 // wrong passphrase and a modified file look the same.
 var ErrWrongPassphrase = errors.New("wrong passphrase or corrupted store")
 
+// ErrLocked is matched (errors.Is) by the error of Lock when another
+// process holds the lock. Lock does not wait, so the caller may retry.
+var ErrLocked = errors.New("store is locked by another credenza process")
+
+// lockedError is Lock's error for a held lock; its text names the store.
+type lockedError struct{ path string }
+
+func (e *lockedError) Error() string {
+	return fmt.Sprintf("store %s is locked by another credenza process", e.path)
+}
+
+func (e *lockedError) Is(target error) bool { return target == ErrLocked }
+
 // ErrLegacy is returned by Open for a store written by credenza 2.
 var ErrLegacy = errors.New("store is from credenza 2; run credenza migrate")
 
@@ -506,7 +519,7 @@ func Lock(path string) (unlock func(), err error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("store %s is locked by another credenza process", path)
+			return nil, &lockedError{path: path}
 		}
 		return nil, fmt.Errorf("lock %s: %w", path+".lock", err)
 	}

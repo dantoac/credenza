@@ -16,6 +16,7 @@ import (
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/service"
 	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/internal/store"
 )
 
 // testHookMarked, when set by a test, runs right after a connection is
@@ -152,7 +153,7 @@ func decodeRequired(body []byte, v any) error {
 func statusOf(err error) int {
 	var skew *sign.SkewError
 	switch {
-	case errors.Is(err, sign.ErrBusy):
+	case errors.Is(err, sign.ErrBusy), errors.Is(err, store.ErrLocked):
 		return http.StatusServiceUnavailable
 	case errors.As(err, &skew), errors.Is(err, sign.ErrReplay), errors.Is(err, sign.ErrBadSignature),
 		errors.Is(err, sign.ErrUnknownKey), errors.Is(err, sign.ErrMalformed):
@@ -193,8 +194,14 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 }
 
 // adminFail answers an admin request with the status and message of err;
-// the owner sees the detail of unexpected errors too.
+// the owner sees the detail of unexpected errors too. A store held by
+// another credenza process (store.Lock does not wait) is a fixed retry
+// message.
 func adminFail(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrLocked) {
+		writeError(w, http.StatusServiceUnavailable, store.ErrLocked.Error()+"; retry")
+		return
+	}
 	writeError(w, statusOf(err), err.Error())
 }
 
