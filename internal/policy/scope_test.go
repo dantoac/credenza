@@ -172,13 +172,13 @@ func TestDefaultTokenPrefix(t *testing.T) {
 
 func TestLocalLoginRejectsDotAndEmpty(t *testing.T) {
 	for _, p := range []string{"~/a//b", "~/./a", "~/a/.", "~/a/", "~//a", "~/a/../b"} {
-		if validLocalLogin(p) {
-			t.Errorf("validLocalLogin(%q) = true, want false", p)
+		if ValidLocalLogin(p) {
+			t.Errorf("ValidLocalLogin(%q) = true, want false", p)
 		}
 	}
 	for _, p := range []string{"~/.config/gh/hosts.yml", "~/.netrc", "~/a/b"} {
-		if !validLocalLogin(p) {
-			t.Errorf("validLocalLogin(%q) = false, want true", p)
+		if !ValidLocalLogin(p) {
+			t.Errorf("ValidLocalLogin(%q) = false, want true", p)
 		}
 	}
 }

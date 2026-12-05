@@ -98,9 +98,9 @@ func (s *Scope) Validate(secrets func(name string) (Binding, bool)) error {
 	return nil
 }
 
-// validLocalLogin reports whether p is a path under the home directory:
+// ValidLocalLogin reports whether p is a path under the home directory:
 // "~/" followed by one or more segments, none of them empty, "." or "..".
-func validLocalLogin(p string) bool {
+func ValidLocalLogin(p string) bool {
 	rest, ok := strings.CutPrefix(p, "~/")
 	if !ok {
 		return false

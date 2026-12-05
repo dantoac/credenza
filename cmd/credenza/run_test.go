@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ const (
 	helperReport = "CRZ_RUN_REPORT" // file where the child writes what it saw
 	helperGo     = "CRZ_RUN_GO"     // file wait-file waits for
 	helperMain   = "CRZ_RUN_MAIN"   // "1": this process is credenza itself
+	helperFG     = "CRZ_RUN_FG"     // credenza itself: "1" in the terminal's foreground group, "0" not
 )
 
 // childArgv is the command credenza run launches: the helper process.
@@ -57,6 +59,9 @@ type childReport struct {
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv(helperMain) == "1" {
 		os.Unsetenv(helperMain)
+		fg := os.Getenv(helperFG) == "1"
+		os.Unsetenv(helperFG)
+		inForeground = func() bool { return fg }
 		i := slices.Index(os.Args, "--")
 		os.Args = append([]string{"credenza"}, os.Args[i+1:]...)
 		main()
@@ -106,15 +111,21 @@ func TestHelperProcess(t *testing.T) {
 			}
 		}
 	case "wait-signal":
+		caught := []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
 		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGTERM)
+		signal.Notify(sigs, caught...)
 		write()
 		s := <-sigs
 		rep.Signal = s.String()
 		write()
+		if s == syscall.SIGQUIT {
+			// Go's own SIGQUIT action exits 2 with a stack dump; exit as
+			// a shell reports a process killed by it.
+			os.Exit(128 + int(syscall.SIGQUIT))
+		}
 		// Die by the signal, as a program without a handler would.
-		signal.Reset(syscall.SIGTERM)
-		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		signal.Reset(caught...)
+		syscall.Kill(os.Getpid(), s.(syscall.Signal))
 		select {}
 	}
 	os.Exit(3)
@@ -144,10 +155,20 @@ var runScope = map[string]any{"grants": []map[string]any{{
 
 func newRunFixture(t *testing.T) *runFixture {
 	t.Helper()
+	return newRunFixtureWith(t, laptopSpec, nil)
+}
+
+// newRunFixtureWith is newRunFixture with the client spec given and
+// setup run on serve before the client is approved.
+func newRunFixtureWith(t *testing.T, spec map[string]any, setup func(s *served)) *runFixture {
+	t.Helper()
 	s := startServe(t, setupDir(t))
 	s.adminOK(t, "PUT", "/v1/admin/secrets/example-token", staticSecret)
 	s.adminOK(t, "PUT", "/v1/admin/scopes/laptop-dev", runScope)
-	c := s.enroll(t, "laptop", laptopSpec)
+	if setup != nil {
+		setup(s)
+	}
+	c := s.enroll(t, "laptop", spec)
 	_, port, _ := net.SplitHostPort(s.proxyAddr)
 	p, _ := strconv.Atoi(port)
 	cfg := &apiclient.Config{
@@ -226,7 +247,9 @@ func TestRunEnvApplied(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "EXAMPLE-NOT-A-SECRET-2")
 	t.Setenv("HTTPS_PROXY", "http://192.0.2.1:3128")
 	t.Setenv("http_proxy", "http://192.0.2.1:3128")
+	t.Setenv("HTTP_PROXY", "http://192.0.2.1:3128")
 	t.Setenv("ALL_PROXY", "http://192.0.2.1:3128")
+	t.Setenv("all_proxy", "http://192.0.2.1:3128")
 	t.Setenv("no_proxy", "example.com")
 	login := filepath.Join(f.home, ".config", "example", "login.json")
 	if err := os.MkdirAll(filepath.Dir(login), 0o700); err != nil {
@@ -278,13 +301,29 @@ func TestRunRevokesOnExit(t *testing.T) {
 	assertEmptyDir(t, f.tmp)
 }
 
-func TestRunRevokesOnSignal(t *testing.T) {
-	f := newRunFixture(t)
+// signalRun is credenza run in a process of its own, the test binary
+// calling main, with the helper waiting for a signal as its child.
+type signalRun struct {
+	cmd  *exec.Cmd
+	errb *lockedBuffer
+	dir  string // run's temporary directory
+}
+
+// startSignalRun starts run as a process and waits until its child runs.
+// fg is what run's foreground check answers.
+func (f *runFixture) startSignalRun(t *testing.T, fg bool) *signalRun {
+	t.Helper()
 	args := append([]string{"-test.run=^TestHelperProcess$", "--"}, f.argvRun...)
 	cmd := exec.Command(os.Args[0], append(args, childArgv()...)...)
-	cmd.Env = append(os.Environ(), helperMain+"=1", helperMode+"=wait-signal")
-	errb := &lockedBuffer{}
-	cmd.Stderr = errb
+	fgv := "0"
+	if fg {
+		fgv = "1"
+	}
+	cmd.Env = append(os.Environ(), helperMain+"=1", helperMode+"=wait-signal", helperFG+"="+fgv)
+	r := &signalRun{cmd: cmd, errb: &lockedBuffer{}}
+	cmd.Stderr = r.errb
+	// A child left behind holds the stderr pipe; do not wait for it.
+	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -296,25 +335,130 @@ func TestRunRevokesOnSignal(t *testing.T) {
 	if l := f.leases(t); len(l) != 1 {
 		t.Fatalf("leases while the child runs: %s", l)
 	}
-	dir := filepath.Dir(f.readReport(t).Env["NODE_EXTRA_CA_CERTS"])
-	if filepath.Dir(dir) != f.tmp {
-		t.Fatalf("temporary directory %s is not under %s", dir, f.tmp)
+	r.dir = filepath.Dir(f.readReport(t).Env["NODE_EXTRA_CA_CERTS"])
+	if filepath.Dir(r.dir) != f.tmp {
+		t.Fatalf("temporary directory %s is not under %s", r.dir, f.tmp)
 	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	err := cmd.Wait()
+	return r
+}
+
+// wait returns run's exit code.
+func (r *signalRun) wait(t *testing.T) int {
+	t.Helper()
+	err := r.cmd.Wait()
 	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 143 {
-		t.Fatalf("run ended with %v, want exit 143; stderr %q", err, errb)
+	if err == nil {
+		return 0
 	}
-	if got := f.readReport(t).Signal; got != syscall.SIGTERM.String() {
-		t.Fatalf("the child got signal %q", got)
+	if !errors.As(err, &exit) {
+		t.Fatalf("run: %v", err)
 	}
+	return exit.ExitCode()
+}
+
+// TestRunRevokesOnSignal: each caught signal reaches the child when run
+// is not in a terminal's foreground group; run exits 128 plus the
+// signal, revokes the lease and removes its directory.
+func TestRunRevokesOnSignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			f := newRunFixture(t)
+			r := f.startSignalRun(t, false)
+			if err := r.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if code := r.wait(t); code != 128+int(sig) {
+				t.Fatalf("exit %d, want %d; stderr %q", code, 128+int(sig), r.errb)
+			}
+			if got := f.readReport(t).Signal; got != sig.String() {
+				t.Fatalf("the child got signal %q", got)
+			}
+			if l := f.leases(t); len(l) != 0 {
+				t.Fatalf("leases after the signal: %s", l)
+			}
+			assertNotExist(t, r.dir)
+			assertEmptyDir(t, f.tmp)
+		})
+	}
+}
+
+// TestForwardSignalRule: SIGINT and SIGQUIT, which a terminal sends to
+// its whole foreground group, are forwarded only when run is not in that
+// group; SIGTERM and SIGHUP always.
+func TestForwardSignalRule(t *testing.T) {
+	yes := func() bool { return true }
+	no := func() bool { return false }
+	for _, c := range []struct {
+		sig  os.Signal
+		fg   func() bool
+		want bool
+	}{
+		{syscall.SIGINT, yes, false}, {syscall.SIGQUIT, yes, false},
+		{syscall.SIGTERM, yes, true}, {syscall.SIGHUP, yes, true},
+		{syscall.SIGINT, no, true}, {syscall.SIGQUIT, no, true},
+		{syscall.SIGTERM, no, true}, {syscall.SIGHUP, no, true},
+	} {
+		if got := forwardSignal(c.sig, c.fg); got != c.want {
+			t.Errorf("forwardSignal(%v, foreground %v) = %v", c.sig, c.fg(), got)
+		}
+	}
+	if !slices.Contains(forwardedSignals, os.Signal(syscall.SIGQUIT)) {
+		t.Error("SIGQUIT is not caught")
+	}
+}
+
+// TestForwardLoopForeground: in the foreground group the loop passes on
+// only SIGTERM and SIGHUP.
+func TestForwardLoopForeground(t *testing.T) {
+	sigs := make(chan os.Signal, 4)
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	var sent []os.Signal
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		forwardLoop(sigs, stop, func() bool { return true }, func(s os.Signal) {
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, s)
+		})
+	}()
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP} {
+		sigs <- s
+	}
+	waitFor(t, "two forwarded signals", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(sent) == 2
+	})
+	close(stop)
+	<-done
+	if !slices.Equal(sent, []os.Signal{syscall.SIGTERM, syscall.SIGHUP}) {
+		t.Fatalf("forwarded %v", sent)
+	}
+}
+
+// TestRunSignalBeforeLaunch: a signal caught after the lease, before the
+// command starts, ends run with 128 plus the signal; the lease is revoked
+// and no command runs. run's context is already cancelled, as a signal
+// cancels it in main: the lease request does not depend on it.
+func TestRunSignalBeforeLaunch(t *testing.T) {
+	f := newRunFixture(t)
+	old := beforeLaunch
+	beforeLaunch = func(sigs chan<- os.Signal) { sigs <- syscall.SIGINT }
+	t.Cleanup(func() { beforeLaunch = old })
+	t.Setenv(helperMode, "env")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	io := newServeIO("", time.Now)
+	code := run(ctx, append(slices.Clone(f.argvRun), childArgv()...), io.env)
+	if code != 130 || io.errb.String() != "credenza: interrupted\n" {
+		t.Fatalf("exit %d, stderr %q", code, io.errb)
+	}
+	assertNotExist(t, f.report)
 	if l := f.leases(t); len(l) != 0 {
 		t.Fatalf("leases after the signal: %s", l)
 	}
-	assertNotExist(t, dir)
 	assertEmptyDir(t, f.tmp)
 }
 
@@ -454,6 +598,13 @@ func TestRunRevokeFailureReported(t *testing.T) {
 	if code != 0 || !strings.Contains(io.errb.String(), "could not revoke lease") {
 		t.Fatalf("exit %d, stderr %q", code, io.errb)
 	}
+	env := f.readReport(t).Env
+	out := io.out.String() + io.errb.String()
+	for _, secret := range []string{env["EXAMPLE_TOKEN"], f.cfg.ProxySecret, env["HTTPS_PROXY"]} {
+		if secret == "" || strings.Contains(out, secret) {
+			t.Fatalf("output shows a secret, or the child lacks one")
+		}
+	}
 	assertEmptyDir(t, f.tmp)
 }
 
@@ -463,4 +614,141 @@ func TestRunUsage(t *testing.T) {
 	}
 	f := credenza(t, 1, nil, "run", "-config", filepath.Join(t.TempDir(), "missing.json"), "--", "true")
 	assertOneLine(t, f.errb.String())
+}
+
+// TestRunInheritedCertFile: an inherited SSL_CERT_FILE naming a file is
+// the system roots bundle.pem starts with.
+func TestRunInheritedCertFile(t *testing.T) {
+	f := newRunFixture(t)
+	roots := filepath.Join(t.TempDir(), "roots.pem")
+	const content = "EXAMPLE-ROOTS-NOT-A-CERTIFICATE\n"
+	if err := os.WriteFile(roots, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", roots)
+	if code, io := f.run(t, "env"); code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	if got := f.readReport(t).Bundle; got != content+f.caPEM {
+		t.Fatalf("bundle.pem does not hold the inherited roots then the CA")
+	}
+}
+
+// TestRunNoSystemRoots: without a system bundle run says so, once.
+func TestRunNoSystemRoots(t *testing.T) {
+	f := newRunFixture(t)
+	old := systemRoots
+	systemRoots = []string{filepath.Join(t.TempDir(), "missing.pem")}
+	t.Cleanup(func() { systemRoots = old })
+	t.Setenv("SSL_CERT_FILE", filepath.Join(t.TempDir(), "missing-too.pem"))
+	code, io := f.run(t, "env")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	if want := "credenza: note: no system CA bundle found; bundle.pem holds only the credenza CA\n"; io.errb.String() != want {
+		t.Fatalf("stderr %q, want %q", io.errb, want)
+	}
+	if got := f.readReport(t).Bundle; got != f.caPEM {
+		t.Fatal("bundle.pem is not the credenza CA alone")
+	}
+}
+
+// TestAgentEnvRefusesCollisions: a token env set twice, or equal to a
+// variable run sets, is refused with its name and never its value.
+func TestAgentEnvRefusesCollisions(t *testing.T) {
+	cfg := &apiclient.Config{URL: "https://credenza-host:8443", Name: "laptop", ProxySecret: "EXAMPLE-NOT-A-SECRET-4", ProxyPort: 3128}
+	const value = "EXAMPLE-NOT-A-SECRET-5"
+	for _, tc := range []struct {
+		name   string
+		tokens []issued
+	}{
+		{"HTTPS_PROXY", []issued{{Env: "HTTPS_PROXY", Token: value}}},
+		{"SSL_CERT_FILE", []issued{{Env: "SSL_CERT_FILE", Token: value}}},
+		{"EXAMPLE_TOKEN", []issued{{Env: "EXAMPLE_TOKEN", Token: value}, {Env: "EXAMPLE_TOKEN", Token: value}}},
+	} {
+		_, err := agentEnv(nil, cfg, mintedLease{Tokens: tc.tokens}, "/ca.pem", "/bundle.pem")
+		if err == nil || !strings.Contains(err.Error(), tc.name) || strings.Contains(err.Error(), value) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	if _, err := agentEnv(nil, cfg, mintedLease{Tokens: []issued{{Env: "EXAMPLE_TOKEN", Token: value}}}, "/ca.pem", "/bundle.pem"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestNoteLocalLoginsChecksPath: a path the scope grammar refuses, or one
+// with a character that does not print, gets no note even if it exists.
+func TestNoteLocalLoginsChecksPath(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	for _, p := range []string{filepath.Join(base, "outside"), filepath.Join(home, "ok"), filepath.Join(home, "a‮b")} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	errb := &lockedBuffer{}
+	c := &cli{ctx: context.Background(), e: env{stderr: errb}}
+	c.noteLocalLogins([]string{"~/../outside", "~/a‮b", "~/ok"})
+	want := "credenza: note: " + filepath.Join(home, "ok") + " holds a local login; an agent started without credenza run would use it\n"
+	if errb.String() != want {
+		t.Fatalf("stderr %q, want %q", errb, want)
+	}
+}
+
+// TestRunExplicitScope: -scope asks the named scope, not the default.
+func TestRunExplicitScope(t *testing.T) {
+	spec := map[string]any{"perms": []string{"mint", "proxy"}, "mint": []string{"laptop-dev", "laptop-ops"}, "default_scope": "laptop-dev"}
+	f := newRunFixtureWith(t, spec, func(s *served) {
+		s.adminOK(t, "PUT", "/v1/admin/scopes/laptop-ops", map[string]any{"grants": []map[string]any{{
+			"env": "OTHER_TOKEN", "secret": "example-token", "ttl": "1h",
+			"allow": []map[string]any{{"host": "api.example.com", "methods": []string{"GET"}, "paths": []string{"/v1/"}}},
+		}}})
+	})
+	f.argvRun = []string{"run", "-config", f.path, "-scope", "laptop-ops", "--"}
+	if code, io := f.run(t, "env"); code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	env := f.readReport(t).Env
+	if !strings.HasPrefix(env["OTHER_TOKEN"], "crz_") || env["EXAMPLE_TOKEN"] != "" {
+		t.Fatal("the child does not hold exactly the token of laptop-ops")
+	}
+}
+
+// TestRunCommandNotStarted: a missing command exits 127, one that cannot
+// be executed 126, as a shell does; the lease is revoked.
+func TestRunCommandNotStarted(t *testing.T) {
+	f := newRunFixture(t)
+	plain := filepath.Join(t.TempDir(), "plain")
+	if err := os.WriteFile(plain, []byte("EXAMPLE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cmd  string
+		code int
+		msg  string
+	}{
+		{filepath.Join(t.TempDir(), "missing"), 127, "credenza: command not found\n"},
+		{"credenza-test-no-such-command", 127, "credenza: command not found\n"},
+		{plain, 126, "credenza: command is not executable\n"},
+	} {
+		io := newServeIO("", time.Now)
+		code := run(context.Background(), append(slices.Clone(f.argvRun), tc.cmd), io.env)
+		if code != tc.code || io.errb.String() != tc.msg {
+			t.Errorf("%s: exit %d, stderr %q", tc.cmd, code, io.errb)
+		}
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases left: %s", l)
+	}
+	assertEmptyDir(t, f.tmp)
+}
+
+func TestExitCodeWithoutState(t *testing.T) {
+	if got := exitCode(nil); got != 1 {
+		t.Fatalf("exitCode(nil) = %d", got)
+	}
 }

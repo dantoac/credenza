@@ -80,8 +80,7 @@ func (c *cli) parse(cmd *command, args []string, nargs int) (code int, ok bool) 
 
 // fail prints err as one line and returns exitErr.
 func (c *cli) fail(err error) int {
-	msg := strings.NewReplacer("\r", " ", "\n", " ").Replace(err.Error())
-	fmt.Fprintf(c.e.stderr, "credenza: %s\n", msg)
+	fmt.Fprintf(c.e.stderr, "credenza: %s\n", oneLine(err))
 	return exitErr
 }
 
