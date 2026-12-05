@@ -163,17 +163,23 @@ func TestSecretNeverLeaks(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
 	conn, _, resp := rawConnect(t, s.proxyAddr, "auth.example.com:443", laptop.proxyAuth())
-	if resp.StatusCode == http.StatusOK {
-		tc := tls.Client(conn, &tls.Config{ServerName: "auth.example.com", RootCAs: pool})
-		body := `{"refresh_token":"` + oauth1 + `"}`
-		io.WriteString(tc, "POST /oauth/token HTTP/1.1\r\nHost: auth.example.com\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
-		if r, err := http.ReadResponse(bufio.NewReader(tc), nil); err == nil {
-			b, _ := io.ReadAll(r.Body)
-			responses = append(responses, string(b))
-			r.Body.Close()
-		}
-		tc.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT to the token host: status %d", resp.StatusCode)
 	}
+	tc := tls.Client(conn, &tls.Config{ServerName: "auth.example.com", RootCAs: pool})
+	body := `{"refresh_token":"` + oauth1 + `"}`
+	io.WriteString(tc, "POST /oauth/token HTTP/1.1\r\nHost: auth.example.com\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
+	r, err := http.ReadResponse(bufio.NewReader(tc), nil)
+	if err != nil {
+		t.Fatalf("agent refresh stub: read response: %v", err)
+	}
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatalf("agent refresh stub: read body: %v", err)
+	}
+	responses = append(responses, string(b))
+	r.Body.Close()
+	tc.Close()
 
 	// Owner changes on admin.sock: a refused value, a replacement, and
 	// the lists.
