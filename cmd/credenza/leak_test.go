@@ -11,8 +11,10 @@ import (
 	"encoding/pem"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -93,15 +95,11 @@ func TestSecretNeverLeaks(t *testing.T) {
 	laptop := s.enroll(t, "laptop", map[string]any{"perms": []string{"mint", "proxy"}, "mint": []string{"both"}})
 	secrets = append(secrets, laptop.proxySecret)
 	secrets = append(secrets, caKeyNeedles(t, dir, s.io.pass)...)
-	// A handshake the proxy refuses, with peer text in its ALPN list.
-	if c, err := tls.Dial("tcp", s.proxyAddr, &tls.Config{ServerName: "localhost", RootCAs: s.proxyPool(t), NextProtos: []string{"canary-alpn"}}); err == nil {
-		c.Close()
-		t.Fatal("a handshake with an unknown ALPN protocol succeeded")
-	}
-	waitFor(t, "the failed handshake counted", func() bool { return strings.Contains(s.io.errb.String(), "tls-handshake 1)") })
-	if strings.Contains(s.io.errb.String(), "canary-alpn") {
-		t.Fatal("serve logged the peer's ALPN text")
-	}
+	// A handshake the proxy refuses, with peer text in its ALPN list. The
+	// server closes the connection only after it logged, and so counted,
+	// the failure; serve's stop writes the counts held back, so the final
+	// log has it whatever other denials came before or after.
+	refusedHandshake(t, s.proxyAddr, s.proxyPool(t), "canary-alpn")
 	for _, args := range [][]string{
 		{"client", "list", "-dir", dir},
 		{"scope", "show", "-dir", dir, "both"},
@@ -247,6 +245,12 @@ func TestSecretNeverLeaks(t *testing.T) {
 	if out := s.io.out.String(); out != "" {
 		t.Errorf("serve wrote to stdout: %q", out)
 	}
+	if n := handshakeCount(s.io.errb.String()); n < 1 {
+		t.Fatalf("serve's log counts %d failed handshakes, want at least 1", n)
+	}
+	if strings.Contains(s.io.errb.String(), "canary-alpn") {
+		t.Fatal("serve logged the peer's ALPN text")
+	}
 	logs = append(logs, s.io.errb.String(), auditText, s.io.out.String())
 	for i, text := range logs {
 		for _, v := range append(secrets, tokens...) {
@@ -287,4 +291,38 @@ func caKeyNeedles(t *testing.T, dir, passphrase string) []string {
 		out = append(out, keyPEM, base64.StdEncoding.EncodeToString(b.Bytes)[:64], string(b.Bytes))
 	}
 	return out
+}
+
+// refusedHandshake makes a TLS handshake to addr with alpn as its only
+// ALPN protocol, which the proxy refuses, and returns once the server
+// closed the connection: net/http logs a handshake error before it closes.
+func refusedHandshake(t *testing.T, addr string, roots *x509.CertPool, alpn string) {
+	t.Helper()
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	c := tls.Client(raw, &tls.Config{ServerName: "localhost", RootCAs: roots, NextProtos: []string{alpn}})
+	if err := c.Handshake(); err == nil {
+		t.Fatal("a handshake with an unknown ALPN protocol succeeded")
+	}
+	raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, raw); err != nil {
+		t.Fatalf("the proxy did not close the connection: %v", err)
+	}
+}
+
+// handshakeCountRE is the failed-handshake count of a summary line.
+var handshakeCountRE = regexp.MustCompile(`, tls-handshake ([0-9]+)\) since `)
+
+// handshakeCount is the sum of the failed-handshake counts of the
+// unaudited summary lines in log.
+func handshakeCount(log string) int {
+	n := 0
+	for _, m := range handshakeCountRE.FindAllStringSubmatch(log, -1) {
+		v, _ := strconv.Atoi(m[1])
+		n += v
+	}
+	return n
 }

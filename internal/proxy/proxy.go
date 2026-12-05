@@ -191,11 +191,14 @@ type Handler struct {
 }
 
 // certLog bounds the log of a failing listener certificate to one line a
-// minute, which says how many failures it did not log.
+// minute, which says how many failures it did not log. The failures held
+// back are written with the next unaudited summary a minute on, or at
+// Close, so their count is not lost when the failures stop.
 type certLog struct {
 	mu      sync.Mutex
 	last    time.Time
 	skipped int
+	lastErr string // the text of the last failure held back
 }
 
 // certFailed logs err unless a line was logged less than a minute ago.
@@ -206,6 +209,7 @@ func (h *Handler) certFailed(err error) {
 	defer l.mu.Unlock()
 	if !l.last.IsZero() && now.Sub(l.last) < unauditedReportEvery {
 		l.skipped++
+		l.lastErr = err.Error()
 		return
 	}
 	if l.skipped > 0 {
@@ -213,7 +217,34 @@ func (h *Handler) certFailed(err error) {
 	} else {
 		h.cfg.ErrorLog.Printf("credenza: proxy: listener certificate: %v", err)
 	}
-	l.last, l.skipped = now, 0
+	l.last, l.skipped, l.lastErr = now, 0, ""
+}
+
+// flushCertLog writes the failures held back, if any, with the text of
+// the last one. Unless force, only once a minute has passed since the
+// last line, so the log keeps its bound.
+func (h *Handler) flushCertLog(now time.Time, force bool) {
+	l := &h.certLog
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.skipped == 0 || (!force && now.Sub(l.last) < unauditedReportEvery) {
+		return
+	}
+	h.cfg.ErrorLog.Printf("credenza: proxy: listener certificate: %s (%d more since the last line)", l.lastErr, l.skipped)
+	l.last, l.skipped, l.lastErr = now, 0, ""
+}
+
+// Close writes what the bounded logs still hold back: the unaudited
+// denials counted since the last summary line and the listener
+// certificate failures not logged yet. Call it once the server is closed.
+func (h *Handler) Close() {
+	now := h.cfg.Now()
+	h.mu.Lock()
+	if h.unaudited.total() > 0 {
+		h.reportUnaudited(now)
+	}
+	h.mu.Unlock()
+	h.flushCertLog(now, true)
 }
 
 // unaudited counts the denies that write no audit event.
@@ -973,11 +1004,24 @@ func (h *Handler) count(reason string) {
 		u.since = now
 	}
 	if !u.reported || now.Sub(u.since) >= unauditedReportEvery {
-		h.cfg.ErrorLog.Printf("credenza: proxy: %d unaudited denials (client %d, not-connect %d, conn-limit %d, rate-limited %d, tls-handshake %d) since %s",
-			u.client+u.notConnect+u.connLimit+u.rateLimited+u.handshake, u.client, u.notConnect, u.connLimit, u.rateLimited, u.handshake,
-			u.since.UTC().Format(time.RFC3339))
-		*u = unaudited{since: now, reported: true}
+		h.reportUnaudited(now)
+		h.flushCertLog(now, false)
 	}
+}
+
+// reportUnaudited writes the summary line of the unaudited denials and
+// starts a new count. h.mu is held.
+func (h *Handler) reportUnaudited(now time.Time) {
+	u := &h.unaudited
+	h.cfg.ErrorLog.Printf("credenza: proxy: %d unaudited denials (client %d, not-connect %d, conn-limit %d, rate-limited %d, tls-handshake %d) since %s",
+		u.total(), u.client, u.notConnect, u.connLimit, u.rateLimited, u.handshake,
+		u.since.UTC().Format(time.RFC3339))
+	*u = unaudited{since: now, reported: true}
+}
+
+// total is the number of denials counted since the last summary line.
+func (u *unaudited) total() int {
+	return u.client + u.notConnect + u.connLimit + u.rateLimited + u.handshake
 }
 
 // upgradeKind reports whether h asks for a protocol upgrade (an Upgrade

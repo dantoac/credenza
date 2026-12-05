@@ -359,6 +359,7 @@ wait:
 	// log is closed, and process exit ends them.
 	cancel()
 	srv.Close()
+	handler.Close()
 	// An owner or client change saves the store, then writes its audit
 	// line: the API requests in progress get drainTimeout to finish both
 	// before the log closes. Close then ends what is left.
