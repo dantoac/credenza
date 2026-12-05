@@ -29,7 +29,7 @@ import (
 // Event has no field that can carry a secret or a token value.
 type Event struct {
 	Time     time.Time `json:"time"`             // UTC, RFC 3339 with nanoseconds (encoding/json default)
-	Event    string    `json:"event"`            // "mint" | "renew" | "revoke" | "proxy" | "direct" | "secret" | "scope" | "client" | "ca" | "enroll" | "refresh"
+	Event    string    `json:"event"`            // "mint" | "renew" | "revoke" | "proxy" | "direct" | "secret" | "scope" | "client" | "ca" | "enroll" | "refresh" | "profile"
 	Actor    string    `json:"actor,omitempty"`  // client that asked, or "owner"
 	Lease    string    `json:"lease,omitempty"`  // lease id, never the token
 	Scope    string    `json:"scope,omitempty"`  // scope name
@@ -40,7 +40,7 @@ type Event struct {
 	Client   string    `json:"client,omitempty"` // proxy client name
 	Addr     string    `json:"addr,omitempty"`   // remote IP
 	Decision string    `json:"decision"`         // "allow" | "deny"
-	Reason   string    `json:"reason,omitempty"` // short code, see Task 8 and Task 9; renew: "live=<n>" on allow, "gone", "max-session" or "project" on deny; secret: "add", "replace" or "rm"; policy: "sha256=<hex>" on allow, "invalid sha256=<hex>" or "failed sha256=<hex>" on deny; refresh: "trigger=<request|background|maintenance|stale> rotated=<yes|no> expires=<RFC 3339>" on allow, "needs-login <code>", "transient" or "rotate-write" on deny
+	Reason   string    `json:"reason,omitempty"` // short code, see Task 8 and Task 9; renew: "live=<n>" on allow, "gone", "max-session" or "project" on deny; secret: "add", "replace revoked=<n>" or "rm revoked=<n>"; profile: "add", "replace revoked=<n>" or "rm"; mint: "perm", "scope", "env", "presenter" or "needs-login" on deny; policy: "sha256=<hex>" on allow, "invalid sha256=<hex>" or "failed sha256=<hex>" on deny; refresh: "trigger=<request|background|maintenance|stale> rotated=<yes|no> expires=<RFC 3339>" on allow, "needs-login <code>", "transient" or "rotate-write" on deny
 	Diff     string    `json:"diff,omitempty"`   // change lines joined with "\n", cut to MaxDiff bytes
 }
 

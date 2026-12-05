@@ -18,7 +18,7 @@ import (
 // audit file or in any returned error.
 func TestNoValueInAuditOrErrors(t *testing.T) {
 	e := newEnv(t)
-	values := []string{"canary-1", "canary-2", "canary-3", "canary-4"}
+	values := []string{"canary-1", "canary-2", "canary-3", "canary-4", "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
 	for _, c := range e.svc.State.View().Clients {
 		values = append(values, c.ProxySecret)
 	}
@@ -28,11 +28,23 @@ func TestNoValueInAuditOrErrors(t *testing.T) {
 			errs = append(errs, err)
 		}
 	}
-	keep(e.svc.SecretSet(OwnerPrincipal, "example-token", "canary-3", bind, true))
-	keep(e.svc.SecretSet(OwnerPrincipal, "example-token", "canary-4", bind, false))
-	keep(e.svc.SecretSet(OwnerPrincipal, "new-token", " canary-4", bind, false))
-	keep(e.svc.SecretSet(OwnerPrincipal, "new-token", "canary-4\n", bind, false))
-	keep(e.svc.SecretSet(OwnerPrincipal, "new-token", "canary-4", policy.Binding{Header: "Cookie"}, false))
+	keep(e.svc.SecretSet(OwnerPrincipal, "example-token", static("canary-3", bind), true))
+	keep(e.svc.SecretSet(OwnerPrincipal, "example-token", static("canary-4", bind), false))
+	keep(e.svc.SecretSet(OwnerPrincipal, "new-token", static(" canary-4", bind), false))
+	keep(e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-4\n", bind), false))
+	keep(e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-4", policy.Binding{Header: "Cookie"}), false))
+	keep(e.svc.SecretSet(OwnerPrincipal, "codex", codexInput(), false))
+	keep(e.svc.SecretSet(OwnerPrincipal, "codex", codexInput(), false))
+	bad := codexInput()
+	bad.RefreshToken, bad.Meta = "EXAMPLE-REFRESH-2", nil
+	keep(e.svc.SecretSet(OwnerPrincipal, "codex", bad, true))
+	bad = codexInput()
+	bad.RefreshToken, bad.Value = "EXAMPLE-REFRESH-2", "canary-4"
+	keep(e.svc.SecretSet(OwnerPrincipal, "codex", bad, true))
+	repl := codexInput()
+	repl.RefreshToken = "EXAMPLE-REFRESH-2"
+	keep(e.svc.SecretSet(OwnerPrincipal, "codex", repl, true))
+	keep(e.svc.ProfilePut(OwnerPrincipal, "example-profile", exampleProfile(), false))
 	_, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
 	keep(err)
 	_, err = e.svc.Mint(as("laptop"), MintRequest{Scope: "shared"})

@@ -49,6 +49,10 @@ func (s *Server) adminRoutes() http.Handler {
 	mux.Handle("PUT /v1/admin/secrets/{name}", admin(s.secretSet))
 	mux.Handle("DELETE /v1/admin/secrets/{name}", admin(s.secretRemove))
 	mux.Handle("GET /v1/admin/secrets", admin(s.secretList))
+	mux.Handle("GET /v1/admin/secrets/status", admin(s.secretStatus))
+	mux.Handle("PUT /v1/admin/profiles/{name}", admin(s.profilePut))
+	mux.Handle("DELETE /v1/admin/profiles/{name}", admin(s.profileRemove))
+	mux.Handle("GET /v1/admin/profiles", admin(s.profileList))
 	mux.Handle("PUT /v1/admin/scopes/{name...}", admin(s.scopePut))
 	mux.Handle("DELETE /v1/admin/scopes/{name...}", admin(s.scopeRemove))
 	mux.Handle("GET /v1/admin/scopes", admin(s.scopeList))
@@ -141,9 +145,14 @@ func writePEM(w http.ResponseWriter, pem []byte) {
 	w.Write(pem)
 }
 
+// issuedJSON is a minted token with the public description of its
+// secret: type, and profile and meta for a renewable one. Never a value.
 type issuedJSON struct {
-	Env   string `json:"env"`
-	Token string `json:"token"`
+	Env     string            `json:"env"`
+	Token   string            `json:"token"`
+	Type    string            `json:"type"`
+	Profile string            `json:"profile,omitempty"`
+	Meta    map[string]string `json:"meta,omitempty"`
 }
 
 func (s *Server) mint(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
@@ -163,7 +172,8 @@ func (s *Server) mint(w http.ResponseWriter, _ *http.Request, p service.Principa
 	}
 	tokens := make([]issuedJSON, 0, len(res.Tokens))
 	for _, t := range res.Tokens {
-		tokens = append(tokens, issuedJSON{Env: t.Env, Token: t.Token})
+		m := res.Secrets[t.Env]
+		tokens = append(tokens, issuedJSON{Env: t.Env, Token: t.Token, Type: m.Type, Profile: m.Profile, Meta: m.Meta})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lease":       res.Lease,
@@ -206,17 +216,23 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, p service.Princi
 }
 
 type secretJSON struct {
-	Name   string   `json:"name"`
-	Hosts  []string `json:"hosts"`
-	Header string   `json:"header"`
+	Name    string            `json:"name"`
+	Hosts   []string          `json:"hosts"`
+	Header  string            `json:"header"`
+	Type    string            `json:"type"`
+	Profile string            `json:"profile,omitempty"`
+	Meta    map[string]string `json:"meta,omitempty"`
 }
 
-// secretsJSON lists secrets by name, hosts and header: there is no field
-// for a value.
+// secretsJSON lists secrets by name, hosts, header, type, profile and
+// meta: there is no field for a value or a refresh token.
 func secretsJSON(infos []service.SecretInfo) []secretJSON {
 	out := make([]secretJSON, 0, len(infos))
 	for _, i := range infos {
-		out = append(out, secretJSON{Name: i.Name, Hosts: nonNil(i.Hosts), Header: i.Header})
+		out = append(out, secretJSON{
+			Name: i.Name, Hosts: nonNil(i.Hosts), Header: i.Header,
+			Type: i.Type, Profile: i.Profile, Meta: i.Meta,
+		})
 	}
 	return out
 }
@@ -328,17 +344,24 @@ func (s *Server) rekeyHost(w http.ResponseWriter, r *http.Request, p service.Pri
 
 func (s *Server) secretSet(w http.ResponseWriter, r *http.Request, body []byte) error {
 	var req struct {
-		Value     string   `json:"value"`
-		Hosts     []string `json:"hosts"`
-		Header    string   `json:"header"`
-		DenyPaths []string `json:"deny_paths"`
-		Replace   bool     `json:"replace"`
+		Type         string            `json:"type"`
+		Value        string            `json:"value"`
+		RefreshToken string            `json:"refresh_token"`
+		Profile      string            `json:"profile"`
+		Meta         map[string]string `json:"meta"`
+		Hosts        []string          `json:"hosts"`
+		Header       string            `json:"header"`
+		DenyPaths    []string          `json:"deny_paths"`
+		Replace      bool              `json:"replace"`
 	}
 	if err := decode(body, &req); err != nil {
 		return err
 	}
-	b := policy.Binding{Hosts: req.Hosts, Header: req.Header, DenyPaths: req.DenyPaths}
-	if err := s.svc.SecretSet(service.OwnerPrincipal, r.PathValue("name"), req.Value, b, req.Replace); err != nil {
+	in := service.SecretInput{
+		Type: req.Type, Value: req.Value, RefreshToken: req.RefreshToken, Profile: req.Profile, Meta: req.Meta,
+		Binding: policy.Binding{Hosts: req.Hosts, Header: req.Header, DenyPaths: req.DenyPaths},
+	}
+	if err := s.svc.SecretSet(service.OwnerPrincipal, r.PathValue("name"), in, req.Replace); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -355,6 +378,75 @@ func (s *Server) secretRemove(w http.ResponseWriter, r *http.Request, _ []byte) 
 
 func (s *Server) secretList(w http.ResponseWriter, _ *http.Request, _ []byte) error {
 	writeJSON(w, http.StatusOK, secretsJSON(s.svc.SecretList(service.OwnerPrincipal)))
+	return nil
+}
+
+// secretStatus lists the renewer state of every renewable secret, without
+// values; a time the renewer does not know is left out.
+func (s *Server) secretStatus(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	type stateJSON struct {
+		Name        string    `json:"name"`
+		Profile     string    `json:"profile"`
+		State       string    `json:"state"`
+		Expires     time.Time `json:"expires,omitzero"`
+		LastRefresh time.Time `json:"last_refresh,omitzero"`
+		LastError   string    `json:"last_error,omitempty"`
+	}
+	out := []stateJSON{}
+	for _, st := range s.svc.SecretStatus(service.OwnerPrincipal) {
+		out = append(out, stateJSON{
+			Name: st.Name, Profile: st.Profile, State: st.State,
+			Expires: st.Expires.UTC(), LastRefresh: st.LastRefresh.UTC(), LastError: st.LastError,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// profilePut takes {"profile":{...},"replace":bool}; the profile is
+// decoded strictly (policy.ParseProfile).
+func (s *Server) profilePut(w http.ResponseWriter, r *http.Request, body []byte) error {
+	name := r.PathValue("name")
+	var req struct {
+		Profile json.RawMessage `json:"profile"`
+		Replace bool            `json:"replace"`
+	}
+	if err := decodeRequired(body, &req); err != nil {
+		return err
+	}
+	if len(req.Profile) == 0 {
+		return fmt.Errorf(`%w: request body needs a "profile" object`, service.ErrUsage)
+	}
+	pr, err := policy.ParseProfile(req.Profile)
+	if err != nil {
+		return fmt.Errorf("%w: profile %q: %v", service.ErrUsage, name, err)
+	}
+	if err := s.svc.ProfilePut(service.OwnerPrincipal, name, pr, req.Replace); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) profileRemove(w http.ResponseWriter, r *http.Request, _ []byte) error {
+	if err := s.svc.ProfileRemove(service.OwnerPrincipal, r.PathValue("name")); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) profileList(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	type profileJSON struct {
+		Name    string         `json:"name"`
+		Builtin bool           `json:"builtin"`
+		Profile policy.Profile `json:"profile"`
+	}
+	out := []profileJSON{}
+	for _, p := range s.svc.ProfileList(service.OwnerPrincipal) {
+		out = append(out, profileJSON{Name: p.Name, Builtin: p.Builtin, Profile: p.Profile})
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 

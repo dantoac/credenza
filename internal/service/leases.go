@@ -6,6 +6,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -30,14 +31,57 @@ type MintRequest struct {
 }
 
 // MintResult is a minted lease: its id, the earliest expiry of its
-// tokens, the tokens sorted by env, and the union of the Unset and
-// LocalLogin lists of the grants minted.
+// tokens, the tokens sorted by env, the public description of the secret
+// behind each env, and the union of the Unset and LocalLogin lists of
+// the grants minted.
 type MintResult struct {
 	Lease      string
 	Expires    time.Time
 	Tokens     []token.Issued
+	Secrets    map[string]SecretMeta // by env
 	Unset      []string
 	LocalLogin []string
+}
+
+// SecretMeta is what a client may know of the secret behind a token so
+// it can prepare the tool that uses it: its type and, for a renewable
+// secret, its profile and public metadata. Never a value.
+type SecretMeta struct {
+	Type    string // store.TypeStatic or store.TypeRefresh
+	Profile string
+	Meta    map[string]string
+}
+
+// metaOf returns the public description of sec, sharing no memory with it.
+func metaOf(sec store.Secret) SecretMeta {
+	if !sec.Renewable() {
+		return SecretMeta{Type: store.TypeStatic}
+	}
+	return SecretMeta{Type: store.TypeRefresh, Profile: sec.Profile, Meta: maps.Clone(sec.Meta)}
+}
+
+// secretMetas returns the description of the secret of every grant, by env.
+func secretMetas(d *store.Data, grants []policy.Grant) map[string]SecretMeta {
+	out := make(map[string]SecretMeta, len(grants))
+	for _, g := range grants {
+		out[g.Env] = metaOf(d.Secrets[g.Secret])
+	}
+	return out
+}
+
+// needsLogin returns the first renewable secret of grants that waits for
+// a new login and its refusal: ErrConflict with the same line the proxy
+// answers, written to the audit log as a deny "needs-login".
+func (s *Service) needsLogin(d *store.Data, grants []policy.Grant) (string, error) {
+	for _, g := range grants {
+		if !d.Secrets[g.Secret].Renewable() || s.refreshStatus(g.Secret).State != "needs-login" {
+			continue
+		}
+		return g.Secret, &deniedError{reason: "needs-login", err: &kindError{
+			kind: ErrConflict, msg: fmt.Sprintf("secret %s needs a new login", g.Secret),
+		}}
+	}
+	return "", nil
 }
 
 // Mint opens a lease for p. p needs the mint permission and the scope in
@@ -45,10 +89,13 @@ type MintResult struct {
 // the proxy permission and lasts MaxSelf; otherwise p may not be among
 // the presenters (ErrUsage), each presenter must exist, hold proxy and
 // accept p, and the lease follows the grants' TTL.
-// Every rule host must pass the CA. Refusals are written to the audit
-// log as "mint" denies with reason "perm", "scope", "env" or
-// "presenter"; a mint writes one allow per grant, with the lease id,
-// after the registry insert, and a failed write revokes the lease.
+// Every rule host must pass the CA. A grant whose renewable secret waits
+// for a new login refuses the mint with ErrConflict. Refusals are
+// written to the audit log as "mint" denies with reason "perm", "scope",
+// "env", "presenter" or "needs-login" (naming the secret); a mint writes
+// one allow per grant, with the lease id, after the registry insert, and
+// a failed write revokes the lease. The result describes the secret of
+// each env (SecretMeta).
 func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	ev := audit.Event{Event: "mint", Actor: p.Name, Scope: r.Scope}
 	d := s.State.View()
@@ -85,7 +132,12 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	if err != nil {
 		return MintResult{}, s.refused(ev, err)
 	}
+	if secret, err := s.needsLogin(d, grants); err != nil {
+		ev.Secret = secret
+		return MintResult{}, s.refused(ev, err)
+	}
 	bindings := bindingsFor(d, grants)
+	metas := secretMetas(d, grants)
 	if err := s.checkHosts(grants); err != nil {
 		return MintResult{}, err
 	}
@@ -103,7 +155,7 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	// or secret binding changed or removed) revoked its leases before this
 	// one existed: check again against the view now, which a later change
 	// cannot miss, since it revokes after it publishes.
-	if err := recheckMint(s.State.View(), p, name, sc, grants, bindings, presenters, self); err != nil {
+	if err := recheckMint(s.State.View(), p, name, sc, grants, bindings, metas, presenters, self); err != nil {
 		s.Tokens.Revoke(id, p.Name)
 		return MintResult{}, s.refused(ev, err)
 	}
@@ -114,7 +166,7 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 			return MintResult{}, err
 		}
 	}
-	res := MintResult{Lease: id, Expires: exp, Tokens: issued}
+	res := MintResult{Lease: id, Expires: exp, Tokens: issued, Secrets: metas}
 	for _, g := range grants {
 		res.Unset = appendNew(res.Unset, g.Unset)
 		res.LocalLogin = appendNew(res.LocalLogin, g.LocalLogin)
@@ -206,10 +258,10 @@ func (s *Service) Leases(p Principal) []token.LeaseInfo {
 }
 
 // recheckMint repeats the checks of Mint on d for a lease of p on scope,
-// minted from content sc, with grants and their bindings, for presenters.
-// A scope or binding that changed meanwhile is ErrConflict: the request
-// may be retried.
-func recheckMint(d *store.Data, p Principal, scope string, sc policy.Scope, grants []policy.Grant, bindings map[string]policy.Binding, presenters []string, self bool) error {
+// minted from content sc, with grants, their bindings and the secret
+// descriptions, for presenters. A scope, binding or secret description
+// that changed meanwhile is ErrConflict: the request may be retried.
+func recheckMint(d *store.Data, p Principal, scope string, sc policy.Scope, grants []policy.Grant, bindings map[string]policy.Binding, metas map[string]SecretMeta, presenters []string, self bool) error {
 	c, err := caller(d, p, client.Mint)
 	if err != nil {
 		return err
@@ -218,7 +270,8 @@ func recheckMint(d *store.Data, p Principal, scope string, sc policy.Scope, gran
 	if !ok || !slices.Contains(c.Mint, scope) {
 		return deny("scope", "client %q may not mint scope %q", p.Name, scope)
 	}
-	if !reflect.DeepEqual(now, sc) || !reflect.DeepEqual(bindingsFor(d, grants), bindings) {
+	if !reflect.DeepEqual(now, sc) || !reflect.DeepEqual(bindingsFor(d, grants), bindings) ||
+		!reflect.DeepEqual(secretMetas(d, grants), metas) {
 		return conflict("scope %q or one of its secrets changed during the mint; retry", scope)
 	}
 	asked := presenters

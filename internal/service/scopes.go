@@ -15,11 +15,16 @@ import (
 	"github.com/dantoac/credenza/internal/store"
 )
 
-// SecretInfo describes a secret without its value.
+// SecretInfo describes a secret without its value or refresh token.
+// Type is store.TypeStatic or store.TypeRefresh; Profile and Meta are
+// set for a renewable secret only.
 type SecretInfo struct {
-	Name   string
-	Hosts  []string
-	Header string
+	Name    string
+	Hosts   []string
+	Header  string
+	Type    string
+	Profile string
+	Meta    map[string]string
 }
 
 // SecretInfos returns the secrets the owner assigned to p for its scopes
@@ -42,7 +47,11 @@ func secretInfos(d *store.Data, keep func(name string) bool) []SecretInfo {
 			continue
 		}
 		sec := d.Secrets[name]
-		out = append(out, SecretInfo{Name: name, Hosts: slices.Clone(sec.Hosts), Header: sec.Header})
+		m := metaOf(sec)
+		out = append(out, SecretInfo{
+			Name: name, Hosts: slices.Clone(sec.Hosts), Header: sec.Header,
+			Type: m.Type, Profile: m.Profile, Meta: m.Meta,
+		})
 	}
 	return out
 }

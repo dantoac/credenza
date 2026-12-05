@@ -29,29 +29,58 @@ func ownerOnly(p Principal) error {
 	return nil
 }
 
-// SecretSet stores value under name with binding b. Without replace an
-// existing name is ErrConflict, and so is a binding that a scope using
-// the secret no longer fits. A replace revokes every lease holding a
-// token for the secret, since tokens keep the binding they were minted
-// with. The audit event names the secret and "add" or "replace
-// revoked=<n>", never the value.
-func (s *Service) SecretSet(p Principal, name, value string, b policy.Binding, replace bool) error {
+// SecretInput is a secret as the owner loads it. An empty Type is
+// store.TypeStatic, which uses Value; a store.TypeRefresh secret uses
+// RefreshToken, Profile and Meta instead.
+type SecretInput struct {
+	Type, Value, RefreshToken, Profile string
+	Meta                               map[string]string
+	Binding                            policy.Binding
+}
+
+// SecretSet stores in under name. The value of a static secret, or the
+// refresh token of a renewable one, must pass CheckSecretValue; a
+// renewable secret travels in Authorization, its profile must exist and
+// its Meta must hold every key the profile requires. Every binding host,
+// and the token URL host of a profile with agent refresh, must be
+// covered by the CA, else the error is an *UncoveredError; the CA is
+// never changed here. Without replace an existing name is ErrConflict,
+// and so is a binding that a scope using the secret no longer fits. A
+// replace revokes every lease holding a token for the secret, since
+// tokens keep the binding they were minted with, and drops the renewer
+// state of the secret, needs-login included. The audit event names the
+// secret and "add" or "replace revoked=<n>", never a value.
+func (s *Service) SecretSet(p Principal, name string, in SecretInput, replace bool) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
 	if !store.ValidSecretName(name) {
 		return usage("invalid secret name %q", name)
 	}
-	if err := CheckSecretValue(value); err != nil {
-		return usage("%v", err)
+	sec, err := checkSecretInput(in)
+	if err != nil {
+		return err
 	}
-	if err := b.Validate(); err != nil {
-		return usage("%v", err)
-	}
-	b.Hosts = slices.Clone(b.Hosts)
-	b.DenyPaths = slices.Clone(b.DenyPaths)
 	ev := audit.Event{Event: "secret", Actor: p.Name, Secret: name}
-	_, err := s.change(&ev, func(d *store.Data) error {
+	_, err = s.change(&ev, func(d *store.Data) error {
+		hosts := sec.Hosts
+		if sec.Renewable() {
+			pr, ok := d.ProfileOf(sec.Profile)
+			if !ok {
+				return usage("profile %q does not exist", sec.Profile)
+			}
+			for _, k := range pr.Meta {
+				if _, ok := sec.Meta[k]; !ok {
+					return usage("meta %q is required by profile %q", k, sec.Profile)
+				}
+			}
+			if pr.AgentRefresh != "" {
+				hosts = append(slices.Clone(hosts), pr.TokenHost())
+			}
+		}
+		if err := s.checkCovered(hosts...); err != nil {
+			return err
+		}
 		ev.Reason = "add"
 		if _, ok := d.Secrets[name]; ok {
 			if !replace {
@@ -59,14 +88,58 @@ func (s *Service) SecretSet(p Principal, name, value string, b policy.Binding, r
 			}
 			ev.Reason = "replace"
 		}
-		d.Secrets[name] = store.Secret{Value: value, Binding: b}
+		d.Secrets[name] = sec
 		return nil
 	}, func() {
 		if ev.Reason == "replace" {
 			ev.Reason += " " + revoked(s.Tokens.RevokeSecret(name))
+			s.forget(name)
 		}
 	})
 	return err
+}
+
+// checkSecretInput checks what in says without the store and returns the
+// secret to save, sharing no memory with in. Errors are ErrUsage and
+// never quote a value.
+func checkSecretInput(in SecretInput) (store.Secret, error) {
+	sec := store.Secret{Type: in.Type, Binding: in.Binding}
+	switch in.Type {
+	case "", store.TypeStatic:
+		sec.Type = ""
+		if in.RefreshToken != "" || in.Profile != "" || len(in.Meta) > 0 {
+			return store.Secret{}, usage("a static secret has no refresh_token, profile or meta")
+		}
+		if err := CheckSecretValue(in.Value); err != nil {
+			return store.Secret{}, usage("%v", err)
+		}
+		sec.Value = in.Value
+	case store.TypeRefresh:
+		if in.Value != "" {
+			return store.Secret{}, usage("a renewable secret has no value; it takes a refresh_token")
+		}
+		if err := CheckSecretValue(in.RefreshToken); err != nil {
+			return store.Secret{}, usage("refresh token: %v", strings.TrimPrefix(err.Error(), "secret "))
+		}
+		if !policy.ValidProfileName(in.Profile) {
+			return store.Secret{}, usage("invalid profile name %q", in.Profile)
+		}
+		if err := policy.CheckMeta(in.Meta); err != nil {
+			return store.Secret{}, usage("%v", err)
+		}
+		if in.Binding.Header != "Authorization" {
+			return store.Secret{}, usage("a renewable secret travels in header Authorization, not %q", in.Binding.Header)
+		}
+		sec.RefreshToken, sec.Profile, sec.Meta = in.RefreshToken, in.Profile, maps.Clone(in.Meta)
+	default:
+		return store.Secret{}, usage("secret type %q must be %q or %q", in.Type, store.TypeStatic, store.TypeRefresh)
+	}
+	if err := sec.Binding.Validate(); err != nil {
+		return store.Secret{}, usage("%v", err)
+	}
+	sec.Hosts = slices.Clone(sec.Hosts)
+	sec.DenyPaths = slices.Clone(sec.DenyPaths)
+	return sec, nil
 }
 
 // CheckSecretValue refuses an empty value, any control byte, outer spaces
@@ -94,8 +167,9 @@ func CheckSecretValue(v string) error {
 }
 
 // SecretRemove deletes the secret name, drops it from every client's
-// ScopeSecrets and revokes every lease holding a token for it; the audit
-// reason is "rm revoked=<n>". A secret a scope uses is ErrConflict.
+// ScopeSecrets, revokes every lease holding a token for it and drops its
+// renewer state; the audit reason is "rm revoked=<n>". A secret a scope
+// uses is ErrConflict.
 func (s *Service) SecretRemove(p Principal, name string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -118,7 +192,10 @@ func (s *Service) SecretRemove(p Principal, name string) error {
 			}
 		}
 		return nil
-	}, func() { ev.Reason += " " + revoked(s.Tokens.RevokeSecret(name)) })
+	}, func() {
+		ev.Reason += " " + revoked(s.Tokens.RevokeSecret(name))
+		s.forget(name)
+	})
 	return err
 }
 

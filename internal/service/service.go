@@ -26,6 +26,7 @@ import (
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/state"
 	"github.com/dantoac/credenza/internal/store"
 	"github.com/dantoac/credenza/internal/token"
@@ -68,15 +69,27 @@ type CA interface {
 	AddDomain(domain string) error
 }
 
+// Refresher is what the service needs from the renewer of renewable
+// secrets; *refresh.Manager implements it.
+type Refresher interface {
+	// Forget drops what the renewer knows of name: its access token and a
+	// needs-login state.
+	Forget(name string)
+	// Status returns the state of the renewable secret name, false when
+	// the renewer has none.
+	Status(name string) (refresh.Status, bool)
+}
+
 // Service applies the permission rules. Every exported field is required
-// except MaxSession, MaxSelf (zero means the defaults) and Now (nil
-// means time.Now).
+// except MaxSession, MaxSelf (zero means the defaults), Refresh (nil
+// means no renewer state) and Now (nil means time.Now).
 type Service struct {
 	State      *state.State
 	Tokens     *token.Registry
 	Audit      *audit.Log
 	CA         CA
 	Closers    []ConnCloser
+	Refresh    Refresher
 	MaxSession time.Duration
 	MaxSelf    time.Duration
 	Now        func() time.Time
@@ -94,6 +107,24 @@ func (s *Service) now() time.Time {
 		return time.Now()
 	}
 	return s.Now()
+}
+
+// forget drops the renewer state of name, when there is a renewer.
+func (s *Service) forget(name string) {
+	if s.Refresh != nil {
+		s.Refresh.Forget(name)
+	}
+}
+
+// refreshStatus returns the renewer state of name; "idle" when there is
+// no renewer or it has no state for name.
+func (s *Service) refreshStatus(name string) refresh.Status {
+	if s.Refresh != nil {
+		if st, ok := s.Refresh.Status(name); ok {
+			return st
+		}
+	}
+	return refresh.Status{State: "idle"}
 }
 
 func (s *Service) maxSession() time.Duration {
@@ -123,6 +154,38 @@ func (e *deniedError) Unwrap() error { return e.err }
 // as a deny with reason.
 func deny(reason, format string, args ...any) error {
 	return &deniedError{reason: reason, err: fmt.Errorf("%w: "+format, append([]any{ErrForbidden}, args...)...)}
+}
+
+// kindError is an error whose text is msg alone, without the prefix of
+// the kind it wraps: the API shows msg as it is.
+type kindError struct {
+	kind error
+	msg  string
+}
+
+func (e *kindError) Error() string { return e.msg }
+func (e *kindError) Unwrap() error { return e.kind }
+
+// UncoveredError is a host the CA's name constraints do not cover. It
+// wraps ErrUsage. The service never widens the CA by itself: the owner
+// runs the command the text names.
+type UncoveredError struct{ Host string }
+
+func (e *UncoveredError) Error() string {
+	return fmt.Sprintf("host %s is not covered by the CA; run: credenza ca add-domain %s", e.Host, e.Host)
+}
+
+func (e *UncoveredError) Unwrap() error { return ErrUsage }
+
+// checkCovered returns an *UncoveredError for the first of hosts the CA
+// cannot serve.
+func (s *Service) checkCovered(hosts ...string) error {
+	for _, h := range hosts {
+		if err := s.CA.CheckHost(h); err != nil {
+			return &UncoveredError{Host: h}
+		}
+	}
+	return nil
 }
 
 func usage(format string, args ...any) error {

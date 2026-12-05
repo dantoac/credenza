@@ -5,6 +5,7 @@ package service
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/store"
 )
 
@@ -304,7 +306,7 @@ func TestMintRacesScopeAndSecretChange(t *testing.T) {
 	changes := map[string]func(s *Service) error{
 		"scope": func(s *Service) error { return s.ScopePut(OwnerPrincipal, "laptop-dev", narrower) },
 		"secret": func(s *Service) error {
-			return s.SecretSet(OwnerPrincipal, "example-token", "canary-3", denyAdmin, true)
+			return s.SecretSet(OwnerPrincipal, "example-token", static("canary-3", denyAdmin), true)
 		},
 	}
 	for name, change := range changes {
@@ -342,5 +344,60 @@ func TestMintRacesSetScopes(t *testing.T) {
 	}
 	if got := e.svc.Tokens.Leases("backend"); len(got) != 0 {
 		t.Fatalf("%d leases minted under the old scope survived", len(got))
+	}
+}
+
+func TestMintCarriesSecretMeta(t *testing.T) {
+	e := newEnvWith(t, withCodex)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]SecretMeta{
+		"CODEX_TOKEN":   {Type: store.TypeRefresh, Profile: "chatgpt-codex", Meta: map[string]string{"account_id": "acct-example"}},
+		"EXAMPLE_TOKEN": {Type: store.TypeStatic},
+	}
+	if !reflect.DeepEqual(res.Secrets, want) {
+		t.Fatalf("Secrets = %+v, want %+v", res.Secrets, want)
+	}
+	// The metadata is a copy.
+	res.Secrets["CODEX_TOKEN"].Meta["account_id"] = "changed"
+	if e.svc.State.View().Secrets["codex"].Meta["account_id"] != "acct-example" {
+		t.Fatal("MintResult shares the stored meta map")
+	}
+	// Envs narrow Secrets too.
+	res, err = e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev", Envs: []string{"EXAMPLE_TOKEN"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Secrets) != 1 || res.Secrets["EXAMPLE_TOKEN"].Type != store.TypeStatic {
+		t.Fatalf("Secrets with envs = %+v", res.Secrets)
+	}
+}
+
+func TestMintNeedsLoginRefused(t *testing.T) {
+	e := newEnvWith(t, withCodex)
+	e.refresher.set("codex", refresh.Status{State: "needs-login", LastError: "invalid_grant"})
+	_, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev"})
+	if !errors.Is(err, ErrConflict) || err.Error() != "secret codex needs a new login" {
+		t.Fatalf("Mint with codex in needs-login: %v, want ErrConflict \"secret codex needs a new login\"", err)
+	}
+	if got := e.svc.Tokens.Leases("laptop"); len(got) != 0 {
+		t.Fatalf("%d leases minted", len(got))
+	}
+	ev := e.lastEvent(t, "mint")
+	if ev.Decision != "deny" || ev.Reason != "needs-login" || ev.Secret != "codex" || ev.Scope != "codex-dev" {
+		t.Fatalf("audit %+v, want mint deny needs-login for codex", ev)
+	}
+	// A mint narrowed to grants without codex goes through.
+	if _, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev", Envs: []string{"EXAMPLE_TOKEN"}}); err != nil {
+		t.Fatalf("Mint without the codex grant: %v", err)
+	}
+	// Other states mint.
+	for _, st := range []string{"idle", "ok", "retrying"} {
+		e.refresher.set("codex", refresh.Status{State: st})
+		if _, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev"}); err != nil {
+			t.Fatalf("Mint in state %s: %v", st, err)
+		}
 	}
 }

@@ -9,8 +9,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/state"
 	"github.com/dantoac/credenza/internal/store"
 	"github.com/dantoac/credenza/internal/token"
@@ -51,20 +54,73 @@ func (c *testClock) Add(d time.Duration) {
 type fakeCA struct {
 	mu      sync.Mutex
 	domains []string
+	// covered, when not nil, lists the domains the CA serves: a host
+	// equal to one or under one passes CheckHost, any other fails. Nil
+	// serves every host.
+	covered []string
 	// onCheck, when set, runs once in the next CheckHost: inside Mint,
 	// after the view was read and before the registry insert.
 	onCheck func()
 }
 
-func (f *fakeCA) CheckHost(string) error {
+func (f *fakeCA) CheckHost(host string) error {
 	f.mu.Lock()
 	fn := f.onCheck
 	f.onCheck = nil
+	covered := f.covered
 	f.mu.Unlock()
 	if fn != nil {
 		fn()
 	}
-	return nil
+	if covered == nil {
+		return nil
+	}
+	for _, d := range covered {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return nil
+		}
+	}
+	return fmt.Errorf("CA cannot serve %s", host)
+}
+
+// cover makes the CA of e serve only domains.
+func (e *env) cover(domains ...string) {
+	ca := e.svc.CA.(*fakeCA)
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	ca.covered = domains
+}
+
+// fakeRefresher records Forget and answers Status from a fixed map.
+type fakeRefresher struct {
+	mu     sync.Mutex
+	forgot []string
+	status map[string]refresh.Status
+}
+
+func (f *fakeRefresher) Forget(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgot = append(f.forgot, name)
+}
+
+func (f *fakeRefresher) Status(name string) (refresh.Status, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.status[name]
+	return st, ok
+}
+
+func (f *fakeRefresher) set(name string, st refresh.Status) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status[name] = st
+}
+
+func (f *fakeRefresher) forgotten() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.forgot...)
 }
 func (f *fakeCA) CertPEM() []byte { return nil }
 func (f *fakeCA) AddDomain(d string) error {
@@ -95,6 +151,7 @@ type env struct {
 	svc       *Service
 	clock     *testClock
 	closer    *fakeCloser
+	refresher *fakeRefresher
 	auditPath string
 }
 
@@ -163,6 +220,40 @@ func baseData(t *testing.T) *store.Data {
 	}
 }
 
+// static is the input of a static secret.
+func static(value string, b policy.Binding) SecretInput {
+	return SecretInput{Value: value, Binding: b}
+}
+
+var codexBind = policy.Binding{Hosts: []string{"chatgpt.com"}, Header: "Authorization"}
+
+// codexInput is the input of the renewable secret codex.
+func codexInput() SecretInput {
+	return SecretInput{
+		Type: store.TypeRefresh, RefreshToken: "EXAMPLE-REFRESH-1", Profile: "chatgpt-codex",
+		Meta: map[string]string{"account_id": "acct-example"}, Binding: codexBind,
+	}
+}
+
+// withCodex adds the renewable secret codex, the scope codex-dev with
+// the grants CODEX_TOKEN (codex) and EXAMPLE_TOKEN (example-token), and
+// codex-dev to laptop's Mint.
+func withCodex(d *store.Data) {
+	d.Secrets["codex"] = store.Secret{
+		Type: store.TypeRefresh, RefreshToken: "EXAMPLE-REFRESH-1", Profile: "chatgpt-codex",
+		Meta: map[string]string{"account_id": "acct-example"}, Binding: codexBind,
+	}
+	sc := exampleScope("example-token")
+	sc.Grants = append([]policy.Grant{{
+		Env: "CODEX_TOKEN", Secret: "codex", TTLText: "1h",
+		Allow: []policy.Rule{{Host: "chatgpt.com", Methods: []string{"GET", "POST"}, Paths: []string{"/"}}},
+	}}, sc.Grants...)
+	d.Scopes["codex-dev"] = sc
+	l := d.Clients["laptop"]
+	l.Mint = append(l.Mint, "codex-dev")
+	d.Clients["laptop"] = l
+}
+
 func newEnv(t *testing.T) *env {
 	return newEnvWith(t, func(*store.Data) {})
 }
@@ -188,6 +279,7 @@ func newEnvWith(t *testing.T, edit func(d *store.Data)) *env {
 	}
 	t.Cleanup(func() { log.Close() })
 	closer := &fakeCloser{}
+	refresher := &fakeRefresher{status: map[string]refresh.Status{}}
 	svc := &Service{
 		State:  state.New(path, []byte(testPass), d, filepath.Join(dir, "backup"), 30, clock.Now),
 		Tokens: token.NewRegistry(clock.Now),
@@ -195,9 +287,10 @@ func newEnvWith(t *testing.T, edit func(d *store.Data)) *env {
 		CA:     &fakeCA{},
 		// The test service has one closer.
 		Closers: []ConnCloser{closer},
+		Refresh: refresher,
 		Now:     clock.Now,
 	}
-	return &env{svc: svc, clock: clock, closer: closer, auditPath: auditPath}
+	return &env{svc: svc, clock: clock, closer: closer, refresher: refresher, auditPath: auditPath}
 }
 
 func (e *env) events(t *testing.T) []audit.Event {

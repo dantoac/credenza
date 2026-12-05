@@ -5,6 +5,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/sign"
 	"github.com/dantoac/credenza/internal/store"
 )
@@ -26,18 +28,21 @@ func TestOwnerOnlyVerbs(t *testing.T) {
 		"ClientSet":     e.svc.ClientSet(p, "laptop", client.Spec{}),
 		"ClientRemove":  e.svc.ClientRemove(p, "laptop"),
 		"ClientRekey":   e.svc.ClientRekey(p, "laptop", "AAAA-AAAA-AAAA-AAAA"),
-		"SecretSet":     e.svc.SecretSet(p, "new-token", "canary-3", bind, false),
+		"SecretSet":     e.svc.SecretSet(p, "new-token", static("canary-3", bind), false),
 		"SecretRemove":  e.svc.SecretRemove(p, "other-token"),
 		"ScopePut":      e.svc.ScopePut(p, "x", exampleScope("example-token")),
 		"ScopeRemove":   e.svc.ScopeRemove(p, "shared"),
 		"AddDomain":     e.svc.AddDomain(p, "example.com"),
+		"ProfilePut":    e.svc.ProfilePut(p, "example-profile", exampleProfile(), false),
+		"ProfileRemove": e.svc.ProfileRemove(p, "example-profile"),
 	}
 	for name, err := range checks {
 		if !errors.Is(err, ErrForbidden) {
 			t.Errorf("%s by backend: %v, want ErrForbidden", name, err)
 		}
 	}
-	if e.svc.ClientList(p) != nil || e.svc.SecretList(p) != nil || e.svc.ScopeList(p) != nil {
+	if e.svc.ClientList(p) != nil || e.svc.SecretList(p) != nil || e.svc.ScopeList(p) != nil ||
+		e.svc.ProfileList(p) != nil || e.svc.SecretStatus(p) != nil {
 		t.Error("owner lists answered a non-owner")
 	}
 	if _, ok := e.svc.State.View().Clients["laptop"]; !ok {
@@ -170,16 +175,16 @@ func TestClientRekeyKeepsLeases(t *testing.T) {
 
 func TestSecretVerbs(t *testing.T) {
 	e := newEnv(t)
-	if err := e.svc.SecretSet(OwnerPrincipal, "example-token", "canary-3", bind, false); !errors.Is(err, ErrConflict) {
+	if err := e.svc.SecretSet(OwnerPrincipal, "example-token", static("canary-3", bind), false); !errors.Is(err, ErrConflict) {
 		t.Fatalf("existing secret without replace: %v, want ErrConflict", err)
 	}
-	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", "bad\nvalue", bind, false); !errors.Is(err, ErrUsage) {
+	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", static("bad\nvalue", bind), false); !errors.Is(err, ErrUsage) {
 		t.Fatalf("value with a newline: %v, want ErrUsage", err)
 	}
-	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", "canary-3", policy.Binding{Header: "Cookie"}, false); !errors.Is(err, ErrUsage) {
+	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-3", policy.Binding{Header: "Cookie"}), false); !errors.Is(err, ErrUsage) {
 		t.Fatalf("bad header: %v, want ErrUsage", err)
 	}
-	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", "canary-3", bind, false); err != nil {
+	if err := e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-3", bind), false); err != nil {
 		t.Fatal(err)
 	}
 	ev := e.lastEvent(t, "secret")
@@ -307,7 +312,7 @@ func TestSecretReplaceRevokes(t *testing.T) {
 	tok := selfLease(t, e)
 	b := bind
 	b.DenyPaths = []string{"/admin/"}
-	if err := e.svc.SecretSet(OwnerPrincipal, "example-token", "canary-3", b, true); err != nil {
+	if err := e.svc.SecretSet(OwnerPrincipal, "example-token", static("canary-3", b), true); err != nil {
 		t.Fatal(err)
 	}
 	checkRevoked(t, e, tok, "secret", "replace revoked=1")
@@ -337,4 +342,203 @@ func TestSecretRemoveRevokes(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRevoked(t, e, res.Tokens[0].Token, "secret", "rm revoked=1")
+}
+
+func TestSecretSetRefresh(t *testing.T) {
+	e := newEnv(t)
+	if err := e.svc.SecretSet(OwnerPrincipal, "codex", codexInput(), false); err != nil {
+		t.Fatal(err)
+	}
+	sec := e.svc.State.View().Secrets["codex"]
+	if sec.Type != store.TypeRefresh || sec.Profile != "chatgpt-codex" || sec.Meta["account_id"] != "acct-example" ||
+		sec.RefreshToken != "EXAMPLE-REFRESH-1" || sec.Value != "" {
+		t.Fatalf("stored secret: type %q profile %q meta %v", sec.Type, sec.Profile, sec.Meta)
+	}
+	var got SecretInfo
+	for _, i := range e.svc.SecretList(OwnerPrincipal) {
+		if i.Name == "codex" {
+			got = i
+		}
+	}
+	if got.Type != store.TypeRefresh || got.Profile != "chatgpt-codex" || got.Meta["account_id"] != "acct-example" {
+		t.Fatalf("SecretList codex = %+v", got)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", e.svc.SecretList(OwnerPrincipal)), "EXAMPLE-REFRESH-1") {
+		t.Fatal("SecretList carries the refresh token")
+	}
+	if ev := e.lastEvent(t, "secret"); ev.Reason != "add" || strings.Contains(ev.Diff, "EXAMPLE-REFRESH-1") {
+		t.Fatalf("audit %+v, want add without the refresh token", ev)
+	}
+	// The listed metadata is a copy.
+	got.Meta["account_id"] = "changed"
+	if e.svc.State.View().Secrets["codex"].Meta["account_id"] != "acct-example" {
+		t.Fatal("SecretList shares the stored meta map")
+	}
+}
+
+func TestSecretSetRefreshUnknownProfile(t *testing.T) {
+	e := newEnv(t)
+	in := codexInput()
+	in.Profile = "no-such-profile"
+	if err := e.svc.SecretSet(OwnerPrincipal, "codex", in, false); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unknown profile: %v, want ErrUsage", err)
+	}
+}
+
+func TestSecretSetRefreshMissingMeta(t *testing.T) {
+	e := newEnv(t)
+	in := codexInput()
+	in.Meta = nil
+	err := e.svc.SecretSet(OwnerPrincipal, "codex", in, false)
+	if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), `meta "account_id"`) {
+		t.Fatalf("missing account_id: %v, want ErrUsage naming meta \"account_id\"", err)
+	}
+	// Other malformed inputs are usage errors too, never a stored secret.
+	bad := map[string]func(*SecretInput){
+		"refresh with a value":      func(in *SecretInput) { in.Value = "canary-3" },
+		"refresh without a token":   func(in *SecretInput) { in.RefreshToken = "" },
+		"refresh token with a LF":   func(in *SecretInput) { in.RefreshToken = "EXAMPLE\nREFRESH" },
+		"refresh in X-Api-Key":      func(in *SecretInput) { in.Binding.Header = "X-Api-Key" },
+		"unknown type":              func(in *SecretInput) { in.Type = "oauth" },
+		"static with a profile":     func(in *SecretInput) { *in = static("canary-3", codexBind); in.Profile = "chatgpt-codex" },
+		"static with refresh token": func(in *SecretInput) { *in = static("canary-3", codexBind); in.RefreshToken = "EXAMPLE-REFRESH-1" },
+		"bad meta key":              func(in *SecretInput) { in.Meta = map[string]string{"account_id": "acct-example", "Bad-Key": "x"} },
+	}
+	for name, edit := range bad {
+		in := codexInput()
+		edit(&in)
+		if err := e.svc.SecretSet(OwnerPrincipal, "codex", in, false); !errors.Is(err, ErrUsage) {
+			t.Errorf("%s: %v, want ErrUsage", name, err)
+		}
+	}
+	if _, ok := e.svc.State.View().Secrets["codex"]; ok {
+		t.Fatal("a refused input was stored")
+	}
+}
+
+func TestSecretSetUncoveredHost(t *testing.T) {
+	e := newEnv(t)
+	e.cover("example.com", "openai.com")
+	err := e.svc.SecretSet(OwnerPrincipal, "codex", codexInput(), false)
+	var unc *UncoveredError
+	if !errors.As(err, &unc) || unc.Host != "chatgpt.com" || !errors.Is(err, ErrUsage) {
+		t.Fatalf("uncovered host: %v, want *UncoveredError for chatgpt.com wrapping ErrUsage", err)
+	}
+	if want := "host chatgpt.com is not covered by the CA; run: credenza ca add-domain chatgpt.com"; err.Error() != want {
+		t.Fatalf("error text %q, want %q", err, want)
+	}
+	if _, ok := e.svc.State.View().Secrets["codex"]; ok {
+		t.Fatal("secret stored although its host is not covered")
+	}
+	// A static secret is checked the same way.
+	err = e.svc.SecretSet(OwnerPrincipal, "new-token", static("canary-3", codexBind), false)
+	if !errors.As(err, &unc) || unc.Host != "chatgpt.com" {
+		t.Fatalf("uncovered static host: %v, want *UncoveredError", err)
+	}
+	if d := e.svc.CA.(*fakeCA).domains; len(d) != 0 {
+		t.Fatalf("SecretSet changed the CA: %v", d)
+	}
+}
+
+func TestSecretSetRefreshUncoveredTokenHost(t *testing.T) {
+	e := newEnv(t)
+	e.cover("example.com", "chatgpt.com")
+	err := e.svc.SecretSet(OwnerPrincipal, "codex", codexInput(), false)
+	var unc *UncoveredError
+	if !errors.As(err, &unc) || unc.Host != "auth.openai.com" ||
+		!strings.Contains(err.Error(), "run: credenza ca add-domain auth.openai.com") {
+		t.Fatalf("uncovered token host: %v, want *UncoveredError naming auth.openai.com", err)
+	}
+	if _, ok := e.svc.State.View().Secrets["codex"]; ok {
+		t.Fatal("secret stored although its token host is not covered")
+	}
+}
+
+func TestReplaceClearsNeedsLogin(t *testing.T) {
+	e := newEnvWith(t, withCodex)
+	e.refresher.set("codex", refresh.Status{State: "needs-login", LastError: "invalid_grant"})
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "laptop-dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexLease := issueCodexLease(t, e)
+	in := codexInput()
+	in.RefreshToken = "EXAMPLE-REFRESH-2"
+	if err := e.svc.SecretSet(OwnerPrincipal, "codex", in, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.refresher.forgotten(); !slices.Equal(got, []string{"codex"}) {
+		t.Fatalf("Forget calls %v, want [codex]", got)
+	}
+	if _, ok := e.svc.Tokens.Lookup(codexLease); ok {
+		t.Fatal("lease holding the replaced secret is still live")
+	}
+	if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); !ok {
+		t.Fatal("lease of another secret was revoked")
+	}
+	// The codex-dev lease held two tokens, CODEX_TOKEN and EXAMPLE_TOKEN.
+	if ev := e.lastEvent(t, "secret"); ev.Reason != "replace revoked=2" {
+		t.Fatalf("audit %+v, want replace revoked=2", ev)
+	}
+}
+
+// issueCodexLease mints a lease of laptop on codex-dev, with the Refresher
+// answering ok for the time of the mint, and returns the CODEX_TOKEN token.
+func issueCodexLease(t *testing.T, e *env) string {
+	t.Helper()
+	old, had := e.refresher.Status("codex")
+	e.refresher.set("codex", refresh.Status{State: "ok"})
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev"})
+	if had {
+		e.refresher.set("codex", old)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range res.Tokens {
+		if tok.Env == "CODEX_TOKEN" {
+			return tok.Token
+		}
+	}
+	t.Fatalf("no CODEX_TOKEN in %+v", res.Tokens)
+	return ""
+}
+
+func TestSecretRemoveForgets(t *testing.T) {
+	e := newEnvWith(t, withCodex)
+	tok := issueCodexLease(t, e)
+	if err := e.svc.ScopeRemove(OwnerPrincipal, "codex-dev"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.svc.Tokens.Lookup(tok); ok {
+		t.Fatal("ScopeRemove left the lease live")
+	}
+	if err := e.svc.SecretRemove(OwnerPrincipal, "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.refresher.forgotten(); !slices.Equal(got, []string{"codex"}) {
+		t.Fatalf("Forget calls %v, want [codex]", got)
+	}
+	// A refused remove forgets nothing.
+	if err := e.svc.SecretRemove(OwnerPrincipal, "codex"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second remove: %v, want ErrNotFound", err)
+	}
+	if got := e.refresher.forgotten(); len(got) != 1 {
+		t.Fatalf("Forget calls %v after a refused remove", got)
+	}
+}
+
+// A nil Refresher is no state: replace and remove still work.
+func TestNilRefresher(t *testing.T) {
+	e := newEnvWith(t, withCodex)
+	e.svc.Refresh = nil
+	if err := e.svc.SecretSet(OwnerPrincipal, "codex", codexInput(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "codex-dev"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.svc.SecretStatus(OwnerPrincipal); len(got) != 1 || got[0].State != "idle" {
+		t.Fatalf("SecretStatus with no Refresher = %+v, want codex idle", got)
+	}
 }

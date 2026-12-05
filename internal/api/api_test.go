@@ -31,6 +31,7 @@ import (
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/service"
 	"github.com/dantoac/credenza/internal/sign"
 	"github.com/dantoac/credenza/internal/state"
@@ -1144,5 +1145,176 @@ func TestPendingPollAcrossLifetime(t *testing.T) {
 func TestUnauthLifetimeIs10s(t *testing.T) {
 	if unauthLifetime != 10*time.Second {
 		t.Fatalf("unauthLifetime %v, want 10s", unauthLifetime)
+	}
+}
+
+// putCodex loads the renewable secret codex and the scope codex-dev
+// through the admin socket.
+func (e *testEnv) putCodex(t *testing.T) {
+	t.Helper()
+	put := map[string]any{
+		"type": "refresh", "refresh_token": "EXAMPLE-REFRESH-1", "profile": "chatgpt-codex",
+		"meta": map[string]string{"account_id": "acct-example"}, "hosts": []string{"chatgpt.com"}, "header": "Authorization",
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/secrets/codex", put); code != http.StatusNoContent {
+		t.Fatalf("secret put: %d %s", code, out)
+	}
+	scope := `{"grants":[{"env":"CODEX_TOKEN","secret":"codex","ttl":"1h","allow":[{"host":"chatgpt.com","methods":["GET","POST"],"paths":["/"]}]},` +
+		`{"env":"EXAMPLE_TOKEN","secret":"example-token","ttl":"1h","allow":[{"host":"api.example.com","methods":["GET"],"paths":["/"]}]}]}`
+	if code, out := e.admin(t, "PUT", "/v1/admin/scopes/codex-dev", scope); code != http.StatusNoContent {
+		t.Fatalf("scope put: %d %s", code, out)
+	}
+}
+
+var codexSpec = client.Spec{
+	Perms: []client.Perm{client.Mint, client.Proxy}, Mint: []string{"codex-dev"}, DefaultScope: "codex-dev",
+}
+
+func TestMintResponseTypeAndMeta(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.putCodex(t)
+	key := e.approve(t, "laptop", codexSpec)
+	code, out := e.do(t, key, "POST", "/v1/leases", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("mint: %d %s", code, out)
+	}
+	var minted struct {
+		Tokens []map[string]json.RawMessage `json:"tokens"`
+	}
+	if err := json.Unmarshal(out, &minted); err != nil || len(minted.Tokens) != 2 {
+		t.Fatalf("mint body %s (%v)", out, err)
+	}
+	byEnv := map[string]map[string]json.RawMessage{}
+	for _, tok := range minted.Tokens {
+		var env string
+		json.Unmarshal(tok["env"], &env)
+		byEnv[env] = tok
+	}
+	codex := byEnv["CODEX_TOKEN"]
+	if string(codex["type"]) != `"refresh"` || string(codex["profile"]) != `"chatgpt-codex"` ||
+		string(codex["meta"]) != `{"account_id":"acct-example"}` {
+		t.Fatalf("CODEX_TOKEN = %s", out)
+	}
+	static := byEnv["EXAMPLE_TOKEN"]
+	if string(static["type"]) != `"static"` {
+		t.Fatalf("EXAMPLE_TOKEN = %s", out)
+	}
+	if _, ok := static["profile"]; ok {
+		t.Fatalf("static token carries a profile: %s", out)
+	}
+	if _, ok := static["meta"]; ok {
+		t.Fatalf("static token carries meta: %s", out)
+	}
+}
+
+// fakeRefresher answers Status from a fixed map and ignores Forget.
+type fakeRefresher map[string]refresh.Status
+
+func (fakeRefresher) Forget(string) {}
+func (f fakeRefresher) Status(name string) (refresh.Status, bool) {
+	st, ok := f[name]
+	return st, ok
+}
+
+func TestNoRefreshTokenInResponses(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.svc.Refresh = fakeRefresher{"codex": {State: "ok", Expires: time.Now().Add(time.Hour), LastRefresh: time.Now()}}
+	e.putCodex(t)
+	laptop := e.approve(t, "laptop", codexSpec)
+	worker := e.approve(t, "worker-1", client.Spec{
+		Perms: []client.Perm{client.Scopes}, ScopePrefix: "pool/", ScopeSecrets: []string{"codex"},
+	})
+	var bodies [][]byte
+	check := func(what string, code int, out []byte) {
+		t.Helper()
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %s", what, code, out)
+		}
+		bodies = append(bodies, out)
+		if bytes.Contains(out, []byte("EXAMPLE-REFRESH-1")) {
+			t.Errorf("%s carries the refresh token: %s", what, out)
+		}
+	}
+	code, out := e.do(t, worker, "GET", "/v1/secrets", nil)
+	check("GET /v1/secrets", code, out)
+	if !strings.Contains(string(out), `"type":"refresh"`) || !strings.Contains(string(out), `"account_id":"acct-example"`) {
+		t.Fatalf("GET /v1/secrets lacks type or meta: %s", out)
+	}
+	code, out = e.admin(t, "GET", "/v1/admin/secrets", nil)
+	check("GET /v1/admin/secrets", code, out)
+	if !strings.Contains(string(out), `"profile":"chatgpt-codex"`) || !strings.Contains(string(out), `"type":"static"`) {
+		t.Fatalf("GET /v1/admin/secrets lacks type or profile: %s", out)
+	}
+	code, out = e.admin(t, "GET", "/v1/admin/secrets/status", nil)
+	check("GET /v1/admin/secrets/status", code, out)
+	var status []map[string]any
+	if err := json.Unmarshal(out, &status); err != nil || len(status) != 1 || status[0]["name"] != "codex" ||
+		status[0]["state"] != "ok" || status[0]["profile"] != "chatgpt-codex" || status[0]["expires"] == nil {
+		t.Fatalf("status body %s (%v)", out, err)
+	}
+	code, out = e.admin(t, "GET", "/v1/admin/profiles", nil)
+	check("GET /v1/admin/profiles", code, out)
+	code, out = e.do(t, laptop, "POST", "/v1/leases", map[string]any{})
+	check("POST /v1/leases", code, out)
+	if len(bodies) != 5 {
+		t.Fatalf("checked %d bodies", len(bodies))
+	}
+}
+
+func TestAdminProfileRoutes(t *testing.T) {
+	e := newTestEnv(t, nil)
+	pr := map[string]any{
+		"token_url": "https://auth.example.com/oauth/token", "client_id": "example-client",
+		"encoding": "form", "scheme": "Bearer", "lifetime": []string{"expires_in"},
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/example-profile", map[string]any{"profile": pr}); code != http.StatusNoContent {
+		t.Fatalf("profile put: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/example-profile", map[string]any{"profile": pr}); code != http.StatusConflict {
+		t.Fatalf("profile put without replace: %d %s, want 409", code, out)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/example-profile", map[string]any{"profile": pr, "replace": true}); code != http.StatusNoContent {
+		t.Fatalf("profile replace: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/chatgpt-codex", map[string]any{"profile": pr, "replace": true}); code != http.StatusConflict {
+		t.Fatalf("profile put of a built-in name: %d %s, want 409", code, out)
+	}
+	bad := map[string]any{"profile": map[string]any{"token_url": "https://auth.example.com/oauth/token", "unknown": 1}}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/other-profile", bad); code != http.StatusBadRequest {
+		t.Fatalf("profile with an unknown member: %d %s, want 400", code, out)
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/other-profile", map[string]any{"replace": true}); code != http.StatusBadRequest {
+		t.Fatalf("put without a profile: %d %s, want 400", code, out)
+	}
+	code, out := e.admin(t, "GET", "/v1/admin/profiles", nil)
+	var list []struct {
+		Name    string         `json:"name"`
+		Builtin bool           `json:"builtin"`
+		Profile policy.Profile `json:"profile"`
+	}
+	if code != http.StatusOK || json.Unmarshal(out, &list) != nil || len(list) != 2 ||
+		list[0].Name != "chatgpt-codex" || !list[0].Builtin || list[1].Name != "example-profile" || list[1].Builtin ||
+		list[1].Profile.ClientID != "example-client" {
+		t.Fatalf("profiles: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "DELETE", "/v1/admin/profiles/example-profile", nil); code != http.StatusNoContent {
+		t.Fatalf("profile rm: %d %s", code, out)
+	}
+	if code, out := e.admin(t, "DELETE", "/v1/admin/profiles/example-profile", nil); code != http.StatusNotFound {
+		t.Fatalf("profile rm again: %d %s, want 404", code, out)
+	}
+}
+
+func TestProfileRoutesNotOnNetwork(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	if code, out := e.do(t, key, "PUT", "/v1/admin/profiles/x", map[string]any{"profile": map[string]any{}}); code != http.StatusNotFound {
+		t.Fatalf("profile put over TLS: %d %s, want 404", code, out)
+	}
+	if code, out := e.do(t, key, "GET", "/v1/admin/secrets/status", nil); code != http.StatusNotFound {
+		t.Fatalf("secret status over TLS: %d %s, want 404", code, out)
+	}
+	if code, out := e.do(t, key, "GET", "/v1/admin/profiles", nil); code != http.StatusNotFound {
+		t.Fatalf("profile list over TLS: %d %s, want 404", code, out)
 	}
 }

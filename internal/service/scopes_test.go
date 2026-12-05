@@ -177,3 +177,22 @@ func TestSetScopesKeepsUnchanged(t *testing.T) {
 		t.Fatalf("audit %+v, want reason revoked=0", ev)
 	}
 }
+
+func TestSetScopesRenewableCannotWiden(t *testing.T) {
+	e := newEnvWith(t, func(d *store.Data) {
+		withCodex(d)
+		b := d.Clients["backend"]
+		b.ScopeSecrets = append(b.ScopeSecrets, "codex")
+		d.Clients["backend"] = b
+	})
+	s := policy.Scope{Grants: []policy.Grant{{
+		Env: "CODEX_TOKEN", Secret: "codex", TTLText: "1h",
+		Allow: []policy.Rule{{Host: "auth.openai.com", Methods: []string{"POST"}, Paths: []string{"/oauth/token"}}},
+	}}}
+	if _, err := e.svc.SetScopes(as("backend"), map[string]policy.Scope{"pool/a": s}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("rule to auth.openai.com for a secret bound to chatgpt.com: %v, want ErrUsage", err)
+	}
+	if _, ok := e.svc.State.View().Scopes["pool/a"]; ok {
+		t.Fatal("scope stored")
+	}
+}
