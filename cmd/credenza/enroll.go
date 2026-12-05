@@ -31,6 +31,9 @@ var (
 	enrollTimeout = service.PendingTTL - 30*time.Second
 )
 
+// saveConfig saves the approved configuration. Tests replace it.
+var saveConfig = func(cfg *apiclient.Config, path string) error { return cfg.Save(path) }
+
 // enroll creates a client key, sends it to the credenza at the URL,
 // prints both fingerprints and waits for the owner's approval; then it
 // saves the client configuration. The key never leaves this machine.
@@ -79,7 +82,11 @@ func (c *cli) enroll(args []string) int {
 	if err := checkConfigTarget(path, *force); err != nil {
 		return c.fail(fmt.Errorf("approved as %s, but %w", cfg.Name, err))
 	}
-	if err := cfg.Save(path); err != nil {
+	// A failed directory sync leaves a working configuration in place.
+	var syncErr *apiclient.DirSyncError
+	if err := saveConfig(cfg, path); errors.As(err, &syncErr) {
+		fmt.Fprintf(c.e.stderr, "credenza: warning: %v\n", syncErr)
+	} else if err != nil {
 		return c.fail(fmt.Errorf("approved as %s, but saving %s failed: %w", cfg.Name, path, err))
 	}
 	return c.done("enrolled as %s; configuration saved to %s", cfg.Name, path)

@@ -942,3 +942,28 @@ func privateTestDir(t *testing.T) string {
 	}
 	return dir
 }
+
+// TestSaveDirSyncFailure: a directory sync that fails after the rename
+// leaves the file in place and is reported as a *DirSyncError, not as a
+// failed save.
+func TestSaveDirSyncFailure(t *testing.T) {
+	old := syncDir
+	syncDir = func(string) error { return errors.New("sync failed") }
+	t.Cleanup(func() { syncDir = old })
+	dir := privateTestDir(t)
+	path := filepath.Join(dir, "client.json")
+	cfg, _ := testConfig(t, "https://credenza-host:8443", pubOf(newKey(t)))
+	cfg.Name, cfg.ProxySecret, cfg.ProxyPort = "laptop", proxySecret, 8888
+	err := cfg.Save(path)
+	var syncErr *DirSyncError
+	if !errors.As(err, &syncErr) || syncErr.Dir != dir {
+		t.Fatalf("Save = %v, want a *DirSyncError for %s", err, dir)
+	}
+	if got, err := LoadConfig(path); err != nil || got.Name != "laptop" {
+		t.Fatalf("LoadConfig after the sync failure = %+v, %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("directory holds %v (%v), want only client.json", entries, err)
+	}
+}

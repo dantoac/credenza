@@ -281,3 +281,54 @@ func TestEnrollTimeout(t *testing.T) {
 		t.Fatalf("notApproved = %q", got)
 	}
 }
+
+// approveEnroll waits for the approve instruction of r and approves its
+// key as laptop on s.
+func approveEnroll(t *testing.T, s *served, r *enrollRun) {
+	t.Helper()
+	var fp string
+	waitFor(t, "the approve instruction", func() bool {
+		m := clientKeyRE.FindStringSubmatch(r.io.out.String())
+		if m != nil && strings.Contains(r.io.out.String(), "on the credenza host run:") {
+			fp = m[1]
+			return true
+		}
+		return false
+	})
+	approve := map[string]any{"fingerprint": fp}
+	for k, v := range laptopSpec {
+		approve[k] = v
+	}
+	s.adminOK(t, "POST", "/v1/admin/clients/laptop/approve", approve)
+}
+
+// TestEnrollDirSyncWarning: a directory sync that fails after the file
+// is in place is a warning; enroll succeeds.
+func TestEnrollDirSyncWarning(t *testing.T) {
+	fastEnroll(t)
+	old := saveConfig
+	saveConfig = func(cfg *apiclient.Config, path string) error {
+		if err := cfg.Save(path); err != nil {
+			return err
+		}
+		return &apiclient.DirSyncError{Dir: filepath.Dir(path), Err: errors.New("sync failed")}
+	}
+	t.Cleanup(func() { saveConfig = old })
+	s := startServe(t, setupDir(t))
+	s.ownerSetup(t)
+	path := filepath.Join(privateDir(t), "client.json")
+
+	r := startEnroll(t, context.Background(), "-config", path, "https://"+s.apiAddr)
+	approveEnroll(t, s, r)
+	if code := r.wait(t); code != 0 {
+		t.Fatalf("enroll exit %d; stderr %q", code, r.io.errb)
+	}
+	errb := r.io.errb.String()
+	if !strings.Contains(errb, "credenza: warning: client configuration saved, but syncing its directory") ||
+		!strings.Contains(errb, "enrolled as laptop") {
+		t.Fatalf("stderr %q", errb)
+	}
+	if _, err := apiclient.LoadConfig(path); err != nil {
+		t.Fatal(err)
+	}
+}

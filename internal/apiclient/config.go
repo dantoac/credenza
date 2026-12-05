@@ -119,10 +119,11 @@ func LoadConfig(path string) (*Config, error) {
 	return &c, nil
 }
 
-// Save writes c to path atomically, mode 0600, and syncs the directory.
-// It refuses a configuration without a name: one not approved yet. The
-// directory is created with mode 0700 when missing; an existing one with
-// another mode is refused, since LoadConfig would refuse it too.
+// Save writes c to path atomically, mode 0600, and syncs the directory;
+// a failure of that last sync returns a *DirSyncError with the file in
+// place. It refuses a configuration without a name: one not approved
+// yet. The directory is created with mode 0700 when missing; an existing
+// one with another mode is refused, since LoadConfig would refuse it too.
 func (c *Config) Save(path string) error {
 	if err := c.check(); err != nil {
 		return err
@@ -169,11 +170,31 @@ func (c *Config) Save(path string) error {
 		return err
 	}
 	ok = true
-	return syncDir(dir)
+	// The file is in place: a failed sync is a *DirSyncError, which
+	// callers report as a warning.
+	if err := syncDir(dir); err != nil {
+		return &DirSyncError{Dir: dir, Err: err}
+	}
+	return nil
 }
 
-// syncDir makes a rename in dir durable.
-func syncDir(dir string) error {
+// DirSyncError reports a Save whose file is in place, but whose
+// directory could not be synced afterwards: the configuration works, and
+// a crash before the system writes the directory may undo the rename.
+// Callers treat it as a warning.
+type DirSyncError struct {
+	Dir string
+	Err error
+}
+
+func (e *DirSyncError) Error() string {
+	return "client configuration saved, but syncing its directory " + e.Dir + " failed: " + e.Err.Error()
+}
+
+func (e *DirSyncError) Unwrap() error { return e.Err }
+
+// syncDir makes a rename in dir durable. Tests replace it.
+var syncDir = func(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
