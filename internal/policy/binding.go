@@ -21,7 +21,7 @@ var CredentialHeaders = []string{"Authorization", "X-Api-Key", "X-Auth-Key"}
 type Binding struct {
 	Hosts     []string `json:"hosts"`                // see ValidHost; may be empty until the secret is bound
 	Header    string   `json:"header"`               // one of CredentialHeaders
-	DenyPaths []string `json:"deny_paths,omitempty"` // ending "/" = prefix, otherwise exact
+	DenyPaths []string `json:"deny_paths,omitempty"` // each covers itself and its subtree, case-folded; see DeniesPath
 }
 
 // Validate checks the binding. An empty host list is valid: a secret with

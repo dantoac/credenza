@@ -41,19 +41,34 @@ func allowsPath(paths []string, cleanPath string) bool {
 
 // DeniesPath reports whether cleanPath (the result of CleanRequestPath)
 // falls under one of denyPaths. A deny path covers itself, its
-// trailing-slash form and its whole subtree, compared case-insensitively,
-// so an upstream that folds case or ignores a trailing slash cannot be
+// trailing-slash form and its whole subtree, segment by segment and
+// case-insensitively with Unicode simple folding (strings.EqualFold), so
+// an upstream that folds case or ignores a trailing slash cannot be
 // reached around it: "/admin" and "/admin/" both deny "/admin",
 // "/admin/", "/admin/x" and "/Admin/X", but not "/administrator".
 func DeniesPath(denyPaths []string, cleanPath string) bool {
-	p := strings.ToLower(cleanPath)
+	p := strings.Split(cleanPath, "/")
 	for _, d := range denyPaths {
-		d = strings.TrimSuffix(strings.ToLower(d), "/")
-		if p == d || strings.HasPrefix(p, d+"/") {
+		if segmentsUnder(p, strings.Split(strings.TrimSuffix(d, "/"), "/")) {
 			return true
 		}
 	}
 	return false
+}
+
+// segmentsUnder reports whether the path segments p start with the deny
+// segments d, each pair equal under case folding. A trailing empty
+// segment of p (a trailing "/") is part of the subtree.
+func segmentsUnder(p, d []string) bool {
+	if len(p) < len(d) {
+		return false
+	}
+	for i := range d {
+		if !strings.EqualFold(p[i], d[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // CleanRequestPath returns u.Path and true when it is safe to match

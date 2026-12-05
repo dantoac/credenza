@@ -88,6 +88,28 @@ func TestBindingDenies(t *testing.T) {
 			t.Errorf("DeniesPath(%q) = %v, want %v", tt.path, got, tt.want)
 		}
 	}
+	// Case folds per segment with Unicode simple folding: final and
+	// ordinary Greek sigma are one letter; boundaries are kept.
+	sigma := Binding{DenyPaths: []string{"/ςx"}} // final sigma
+	for _, tt := range []struct {
+		path string
+		want bool
+	}{
+		{"/σx", true},    // ordinary sigma: same path
+		{"/ΣX", true},    // capital sigma
+		{"/σx/", true},   // trailing slash
+		{"/σx/y", true},  // descendant
+		{"/σxy", false},  // sibling sharing a prefix
+		{"/σ", false},    // parent
+		{"/a/σx", false}, // same segment elsewhere
+	} {
+		if got := sigma.Denies(tt.path); got != tt.want {
+			t.Errorf("deny %q: Denies(%q) = %v, want %v", sigma.DenyPaths[0], tt.path, got, tt.want)
+		}
+	}
+	if got := DeniesPath([]string{"/a/σ/"}, "/A/ς/b"); !got {
+		t.Error("deny /a/σ/: DeniesPath(/A/ς/b) = false, want true")
+	}
 	if (Binding{}).Denies("/anything") {
 		t.Error("empty binding denies a path")
 	}

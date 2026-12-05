@@ -75,25 +75,6 @@ func FindCredential(h http.Header, lookup func(tok string) bool) (Found, error) 
 	return found[0], nil
 }
 
-// presentedTokens returns the token text of every credential header value
-// of h that parses as FindCredential parses it, live or not; the caller
-// checks liveness.
-func presentedTokens(h http.Header) []string {
-	var toks []string
-	for _, name := range policy.CredentialHeaders {
-		for _, v := range h.Values(name) {
-			if name == "Authorization" {
-				if c, ok := ParseAuthorization(v); ok {
-					toks = append(toks, c.Token)
-				}
-			} else if printable(v) {
-				toks = append(toks, v)
-			}
-		}
-	}
-	return toks
-}
-
 // ParseAuthorization accepts "token T", "Bearer T" (scheme case-insensitive)
 // and "Basic base64(user:T)" with a non-empty user; anything else returns false.
 // The scheme and the credential are separated by exactly one space, stricter

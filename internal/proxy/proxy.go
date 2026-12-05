@@ -407,7 +407,11 @@ type tunnel struct {
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	path, liveInPath := h.auditPath(r)
+	found, err := FindCredential(r.Header, func(tok string) bool {
+		_, ok := h.cfg.Tokens.Lookup(tok)
+		return ok
+	})
+	path, liveInPath := h.auditPath(r, found, err == nil)
 	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: path, Client: t.client, Addr: t.addr.String()}
 	rec, ok := h.checkClient(t.client, t.secret, t.addr)
 	if !ok {
@@ -424,10 +428,6 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonUpgrade)
 		return
 	}
-	found, err := FindCredential(r.Header, func(tok string) bool {
-		_, ok := h.cfg.Tokens.Lookup(tok)
-		return ok
-	})
 	if errors.Is(err, errNoCredential) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="credenza"`)
 		t.denyStatus(w, ev, reasonNoToken, http.StatusUnauthorized)
@@ -536,30 +536,62 @@ func (t *tunnel) denyStatus(w http.ResponseWriter, ev audit.Event, reason string
 const redactedPath = "<redacted>"
 
 // auditPath returns the path of r to audit, and true when it holds a live
-// token: the text of a live token presented in a credential header, or a
-// path segment that is a live token. Such a path is audited as
-// redactedPath, and the request is denied (token-elsewhere) before it can
-// be forwarded, so an allowed request always audits its real path.
-// Only live tokens count: a short non-token value in a credential header
-// must not hide the path. Every audit event of a tunnel request uses it,
-// whatever check denies the request.
-func (h *Handler) auditPath(r *http.Request) (string, bool) {
+// token. Every audit event of a tunnel request uses it, whatever check
+// denies the request, and it is computed before any check runs.
+//
+// With an identified credential (FindCredential succeeded), only that
+// token counts, so another credential header value cannot hide the path:
+// the path is redactedPath when it holds that token or when one of its
+// segments is a live token, and the request is then denied
+// (token-elsewhere) before it can be forwarded. An allowed request thus
+// always audits its real path.
+//
+// Without one (no credential header, an unparsable value, no live token,
+// ambiguity), the token in play is unknown: the path is redactedPath
+// unless it provably holds no token (see hasTokenRun).
+func (h *Handler) auditPath(r *http.Request, found Found, identified bool) (string, bool) {
 	p := r.URL.Path
-	live := func(tok string) bool {
-		_, ok := h.cfg.Tokens.Lookup(tok)
-		return ok
-	}
-	for _, tok := range presentedTokens(r.Header) {
-		if strings.Contains(p, tok) && live(tok) {
-			return redactedPath, true
+	if !identified {
+		if hasTokenRun(p) {
+			return redactedPath, false
 		}
+		return p, false
+	}
+	if strings.Contains(p, found.Cred.Token) {
+		return redactedPath, true
 	}
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg != "" && live(seg) {
+		if seg == "" {
+			continue
+		}
+		if _, ok := h.cfg.Tokens.Lookup(seg); ok {
 			return redactedPath, true
 		}
 	}
 	return p, false
+}
+
+// tokenRunLen is the shortest run of base64url characters a token holds:
+// every token is a prefix in that alphabet followed by 32 random bytes in
+// base64.RawURLEncoding (43 characters). TestTokenRunLen ties it to Mint.
+const tokenRunLen = 43
+
+// hasTokenRun reports whether s holds tokenRunLen or more consecutive
+// base64url characters, so it may contain a token. Without such a run, s
+// provably holds none.
+func hasTokenRun(s string) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			if run++; run >= tokenRunLen {
+				return true
+			}
+			continue
+		}
+		run = 0
+	}
+	return false
 }
 
 // tokenInPath reports whether tok appears in the path of u, decoded or as

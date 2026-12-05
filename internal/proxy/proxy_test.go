@@ -1406,6 +1406,17 @@ func TestAuditPathRedacted(t *testing.T) {
 		{"unparsable authorization", func(h *harness, tok string) {
 			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/"+tok, "Digest "+tok))
 		}, "token"},
+		// A malformed credential holding the token, and the token inside a
+		// path segment: no credential is identified, the path is redacted.
+		{"malformed credential and token inside a segment", func(h *harness, tok string) {
+			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/x"+tok+"y", "Digest "+tok))
+		}, "token"},
+		{"no credential, token inside a segment", func(h *harness, tok string) {
+			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/x"+tok+"y", ""))
+		}, "no-token"},
+		{"no credential, long token-like run", func(h *harness, tok string) {
+			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/"+strings.Repeat("a", 43), ""))
+		}, "no-token"},
 		{"token elsewhere", func(h *harness, tok string) {
 			h.do(newRequest(h.t, "GET", "https://api.example.com/v1/x"+tok+"y", "Bearer "+tok))
 		}, "token-elsewhere"},
@@ -1443,23 +1454,54 @@ func TestAuditPathRedacted(t *testing.T) {
 			t.Errorf("audit path %q, want <redacted>", e.Path)
 		}
 	})
-	// An allowed request always audits its path: a short non-token value
-	// in another credential header must not hide it.
-	for _, extra := range []string{"", "a", "/", "v1"} {
-		t.Run("allow with X-Api-Key "+strconv.Quote(extra), func(t *testing.T) {
+	// An allowed request always audits its path: a non-live value in
+	// another credential header, even one that is a path segment, must
+	// not hide it.
+	fake := "crz_" + strings.Repeat("A", 43)
+	for _, c := range []struct{ extra, path string }{
+		{"", "/v1/items"}, {"a", "/v1/items"}, {"/", "/v1/items"}, {"v1", "/v1/items"},
+		{fake, "/v1/" + fake}, {"items", "/v1/items"},
+	} {
+		t.Run("allow with X-Api-Key "+strconv.Quote(c.extra), func(t *testing.T) {
 			h := newHarness(t)
 			tok := h.mintBound(policy.Binding{Header: "Authorization"})
-			req := newRequest(t, "GET", "https://api.example.com/v1/items", "Bearer "+tok)
-			if extra != "" {
-				req.Header.Set("X-Api-Key", extra)
+			req := newRequest(t, "GET", "https://api.example.com"+c.path, "Bearer "+tok)
+			if c.extra != "" {
+				req.Header.Set("X-Api-Key", c.extra)
 			}
 			resp, body := h.do(req)
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status %d, body %q", resp.StatusCode, body)
 			}
-			if e := h.lastAudit(); e.Decision != "allow" || e.Path != "/v1/items" {
-				t.Errorf("allow audit %+v, want path /v1/items", e)
+			if got, hits := h.upstream(); hits != 1 || got.Path != c.path || got.Authorization != "Bearer "+keySecret {
+				t.Errorf("upstream %d hits, path %q, Authorization %q", hits, got.Path, got.Authorization)
+			}
+			if e := h.lastAudit(); e.Decision != "allow" || e.Path != c.path {
+				t.Errorf("allow audit %+v, want path %s", e, c.path)
 			}
 		})
+	}
+	// A failed identification keeps a path that cannot hold a token.
+	t.Run("no credential, short path kept", func(t *testing.T) {
+		h := newHarness(t)
+		h.mintBound(policy.Binding{Header: "Authorization"}) // a lease for the host, so CONNECT passes
+		h.do(newRequest(t, "GET", "https://api.example.com/v1/items", ""))
+		if e := h.lastAudit(); e.Reason != "no-token" || e.Path != "/v1/items" {
+			t.Errorf("audit %+v, want no-token /v1/items", e)
+		}
+	})
+}
+
+// TestTokenRunLen ties tokenRunLen to the tokens the registry mints: each
+// holds a run of at least tokenRunLen base64url characters.
+func TestTokenRunLen(t *testing.T) {
+	h := newHarness(t)
+	for _, tok := range []string{h.ghTok, h.clTok, h.mintBound(policy.Binding{Header: "Authorization"})} {
+		if !hasTokenRun(tok) {
+			t.Errorf("minted token of length %d has no run of %d base64url characters", len(tok), tokenRunLen)
+		}
+	}
+	if hasTokenRun("/v1/" + strings.Repeat("a", tokenRunLen-1) + "/" + strings.Repeat("b", tokenRunLen-1)) {
+		t.Error("hasTokenRun: true for runs shorter than tokenRunLen")
 	}
 }
