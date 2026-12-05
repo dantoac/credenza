@@ -46,6 +46,9 @@ type Data struct {
 	Secrets  map[string]Secret        `json:"secrets"`
 	Scopes   map[string]policy.Scope  `json:"scopes"`
 	Clients  map[string]client.Client `json:"clients"`
+	// Profiles are the owner's refresh profiles; built-in profiles are
+	// not stored. See ProfileOf.
+	Profiles map[string]policy.Profile `json:"profiles,omitempty"`
 }
 
 // Identity holds the server's Ed25519 private key as PKCS#8 PEM.
@@ -53,10 +56,28 @@ type Identity struct {
 	KeyPEM string `json:"key_pem"`
 }
 
-// Secret is a secret value and the binding that says where it may be sent.
+// Secret types. An empty Type reads as TypeStatic.
+const (
+	TypeStatic  = "static"
+	TypeRefresh = "refresh"
+)
+
+// Secret is a credential and the binding that says where it may be sent.
+// A static secret holds its value. A renewable one holds an OAuth refresh
+// token, the name of the profile that renews it and the public metadata
+// that profile requires; its access token lives only in serve's memory.
 type Secret struct {
-	Value string `json:"value"`
+	Type         string            `json:"type,omitempty"`          // TypeStatic (or empty) or TypeRefresh
+	Value        string            `json:"value,omitempty"`         // static only
+	RefreshToken string            `json:"refresh_token,omitempty"` // renewable only
+	Profile      string            `json:"profile,omitempty"`       // renewable only; see Data.ProfileOf
+	Meta         map[string]string `json:"meta,omitempty"`          // renewable only; see policy.CheckMeta
 	policy.Binding
+}
+
+// Renewable reports whether s is renewed with a refresh token.
+func (s Secret) Renewable() bool {
+	return s.Type == TypeRefresh
 }
 
 // CA holds the CA certificate and private key in PEM form.
@@ -197,19 +218,41 @@ func open(blob []byte, magic string, version byte, passphrase string) ([]byte, e
 	return plain, nil
 }
 
-// Validate checks names, secret bindings, scopes against the secrets,
-// client records, and that every scope, secret and client a client names
-// exists. Validating a scope also sets its grants' TTL.
+// ProfileOf returns the refresh profile called name: a built-in one
+// first, then one of d.Profiles.
+func (d *Data) ProfileOf(name string) (policy.Profile, bool) {
+	if p, ok := policy.BuiltinProfile(name); ok {
+		return p, true
+	}
+	p, ok := d.Profiles[name]
+	return p, ok
+}
+
+// Validate checks names, stored profiles, secrets with their bindings and
+// profiles, scopes against the secrets, client records, and that every
+// scope, secret and client a client names exists. Validating a scope also
+// sets its grants' TTL.
 func (d *Data) Validate() error {
 	if d.Version != dataVersion {
 		return fmt.Errorf("store data must have version %d", dataVersion)
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Profiles)) {
+		if !policy.ValidProfileName(name) {
+			return fmt.Errorf("invalid profile name %q", name)
+		}
+		if _, ok := policy.BuiltinProfile(name); ok {
+			return fmt.Errorf("profile %q: name is reserved for a built-in profile", name)
+		}
+		if err := d.Profiles[name].Validate(); err != nil {
+			return fmt.Errorf("profile %q: %w", name, err)
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(d.Secrets)) {
 		if !ValidSecretName(name) {
 			return fmt.Errorf("invalid secret name %q", name)
 		}
-		if err := d.Secrets[name].Binding.Validate(); err != nil {
-			return fmt.Errorf("secret %q: %w", name, err)
+		if err := d.validateSecret(name, d.Secrets[name]); err != nil {
+			return err
 		}
 	}
 	binding := func(name string) (policy.Binding, bool) {
@@ -257,6 +300,49 @@ func (d *Data) Validate() error {
 	return nil
 }
 
+// validateSecret checks one secret's type, the fields its type allows,
+// its binding and, for a renewable secret, its profile and metadata.
+// Errors name fields, never their values.
+func (d *Data) validateSecret(name string, s Secret) error {
+	switch s.Type {
+	case "", TypeStatic:
+		if s.RefreshToken != "" || s.Profile != "" || len(s.Meta) > 0 {
+			return fmt.Errorf("secret %q: a static secret has no refresh_token, profile or meta", name)
+		}
+	case TypeRefresh:
+		if s.Value != "" {
+			return fmt.Errorf("secret %q: a renewable secret has no value", name)
+		}
+		if s.RefreshToken == "" {
+			return fmt.Errorf("secret %q: a renewable secret needs a refresh_token", name)
+		}
+	default:
+		return fmt.Errorf("secret %q: type %q must be %q or %q", name, s.Type, TypeStatic, TypeRefresh)
+	}
+	if err := s.Binding.Validate(); err != nil {
+		return fmt.Errorf("secret %q: %w", name, err)
+	}
+	if !s.Renewable() {
+		return nil
+	}
+	if s.Header != "Authorization" {
+		return fmt.Errorf("secret %q: a renewable secret travels in header Authorization, not %q", name, s.Header)
+	}
+	p, ok := d.ProfileOf(s.Profile)
+	if !ok {
+		return fmt.Errorf("secret %q: profile %q does not exist", name, s.Profile)
+	}
+	if err := policy.CheckMeta(s.Meta); err != nil {
+		return fmt.Errorf("secret %q: %w", name, err)
+	}
+	for _, k := range p.Meta {
+		if _, ok := s.Meta[k]; !ok {
+			return fmt.Errorf("secret %q: meta %q is required by profile %q", name, k, s.Profile)
+		}
+	}
+	return nil
+}
+
 // Clone returns a deep copy of d; nothing in the copy shares memory with d.
 func (d *Data) Clone() *Data {
 	if d == nil {
@@ -276,6 +362,7 @@ func (d *Data) Clone() *Data {
 		for k, s := range d.Secrets {
 			s.Hosts = slices.Clone(s.Hosts)
 			s.DenyPaths = slices.Clone(s.DenyPaths)
+			s.Meta = maps.Clone(s.Meta)
 			c.Secrets[k] = s
 		}
 	}
@@ -294,6 +381,15 @@ func (d *Data) Clone() *Data {
 			cl.Accept = slices.Clone(cl.Accept)
 			cl.ScopeSecrets = slices.Clone(cl.ScopeSecrets)
 			c.Clients[k] = cl
+		}
+	}
+	if d.Profiles != nil {
+		c.Profiles = make(map[string]policy.Profile, len(d.Profiles))
+		for k, p := range d.Profiles {
+			p.Extra = maps.Clone(p.Extra)
+			p.Lifetime = slices.Clone(p.Lifetime)
+			p.Meta = slices.Clone(p.Meta)
+			c.Profiles[k] = p
 		}
 	}
 	return c

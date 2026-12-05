@@ -31,7 +31,7 @@ type State struct {
 	keep      int
 	now       func() time.Time
 
-	mu   sync.Mutex // serializes Apply
+	mu   sync.Mutex // serializes Apply and Rotate
 	view atomic.Pointer[store.Data]
 }
 
@@ -73,10 +73,7 @@ func (s *State) Apply(fn func(d *store.Data) error) (diff []string, err error) {
 	}
 	defer unlock()
 
-	before, err := store.Load(s.path, string(s.pass))
-	if errors.Is(err, store.ErrWrongPassphrase) {
-		return nil, errors.New("the store no longer opens with serve's passphrase (changed with credenza passwd?); restart serve")
-	}
+	before, err := s.loadDisk()
 	if err != nil {
 		return nil, err
 	}
@@ -97,4 +94,14 @@ func (s *State) Apply(fn func(d *store.Data) error) (diff []string, err error) {
 		return diff, fmt.Errorf("%w: %w", ErrBackup, berr)
 	}
 	return diff, nil
+}
+
+// loadDisk loads the store as it is on disk with serve's passphrase. The
+// caller holds s.mu and the store lock.
+func (s *State) loadDisk() (*store.Data, error) {
+	d, err := store.Load(s.path, string(s.pass))
+	if errors.Is(err, store.ErrWrongPassphrase) {
+		return nil, errors.New("the store no longer opens with serve's passphrase (changed with credenza passwd?); restart serve")
+	}
+	return d, err
 }

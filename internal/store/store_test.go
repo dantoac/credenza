@@ -463,3 +463,185 @@ func TestOpenRejectsInvalidData(t *testing.T) {
 		t.Fatal("secret value in error")
 	}
 }
+
+// refreshData is sampleData plus a renewable secret that uses a stored
+// profile and one that uses the built-in chatgpt-codex profile.
+func refreshData() *Data {
+	d := sampleData()
+	d.Profiles = map[string]policy.Profile{
+		"example-oauth": {
+			TokenURL:   "https://auth.example.com/oauth/token",
+			ClientID:   "example-client",
+			Encoding:   "form",
+			Extra:      map[string]string{"audience": "example"},
+			Scheme:     "Bearer",
+			Lifetime:   []string{"expires_in", "1h"},
+			MarginText: "2m",
+			Meta:       []string{"tenant"},
+		},
+	}
+	d.Secrets["example-refresh"] = Secret{
+		Type:         TypeRefresh,
+		RefreshToken: "EXAMPLE-REFRESH-1",
+		Profile:      "example-oauth",
+		Meta:         map[string]string{"tenant": "example"},
+		Binding:      policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"},
+	}
+	d.Secrets["example-codex"] = Secret{
+		Type:         TypeRefresh,
+		RefreshToken: "EXAMPLE-REFRESH-2",
+		Profile:      "chatgpt-codex",
+		Meta:         map[string]string{"account_id": "acct-example-1"},
+		Binding:      policy.Binding{Hosts: []string{"example.com"}, Header: "Authorization"},
+	}
+	return d
+}
+
+func TestSealOpenRefreshSecret(t *testing.T) {
+	want := refreshData()
+	if err := want.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := Seal(want, "right passphrase", MinIterations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(blob, "right passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if !got.Secrets["example-refresh"].Renewable() {
+		t.Fatal("renewable secret not Renewable after Open")
+	}
+}
+
+func TestValidateRefreshSecret(t *testing.T) {
+	edit := func(f func(s *Secret)) func(d *Data) {
+		return func(d *Data) {
+			s := d.Secrets["example-codex"]
+			f(&s)
+			d.Secrets["example-codex"] = s
+		}
+	}
+	tests := []struct {
+		name      string
+		edit      func(d *Data)
+		errSubstr string
+	}{
+		{"no refresh token", edit(func(s *Secret) { s.RefreshToken = "" }), "refresh_token"},
+		{"value", edit(func(s *Secret) { s.Value = "EXAMPLE-NOT-A-SECRET" }), "value"},
+		{"header", edit(func(s *Secret) { s.Header = "X-Api-Key" }), "Authorization"},
+		{"profile", edit(func(s *Secret) { s.Profile = "nope" }), `secret "example-codex": profile "nope" does not exist`},
+		{"no meta", edit(func(s *Secret) { s.Meta = nil }), `secret "example-codex": meta "account_id" is required by profile "chatgpt-codex"`},
+		{"bad meta", edit(func(s *Secret) { s.Meta["Bad"] = "x" }), "meta"},
+		{"type", edit(func(s *Secret) { s.Type = "oauth" }), "type"},
+		{"stored profile meta", func(d *Data) {
+			s := d.Secrets["example-refresh"]
+			s.Meta = map[string]string{"other": "x"}
+			d.Secrets["example-refresh"] = s
+		}, `meta "tenant" is required by profile "example-oauth"`},
+		{"invalid stored profile", func(d *Data) {
+			p := d.Profiles["example-oauth"]
+			p.Encoding = "xml"
+			d.Profiles["example-oauth"] = p
+		}, `profile "example-oauth"`},
+		{"profile name", func(d *Data) { d.Profiles["Bad"] = d.Profiles["example-oauth"] }, `profile name "Bad"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := refreshData()
+			tt.edit(d)
+			err := d.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.errSubstr) {
+				t.Fatalf("got %v, want an error containing %q", err, tt.errSubstr)
+			}
+			if strings.Contains(err.Error(), "EXAMPLE-REFRESH") {
+				t.Fatal("refresh token in error")
+			}
+		})
+	}
+}
+
+func TestValidateStaticRejectsRefreshFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(s *Secret)
+	}{
+		{"refresh token", func(s *Secret) { s.RefreshToken = "EXAMPLE-REFRESH-1" }},
+		{"profile", func(s *Secret) { s.Profile = "chatgpt-codex" }},
+		{"meta", func(s *Secret) { s.Meta = map[string]string{"account_id": "acct-example-1"} }},
+	} {
+		for _, typ := range []string{"", TypeStatic} {
+			t.Run(tc.name+"/"+typ, func(t *testing.T) {
+				d := sampleData()
+				s := d.Secrets["example"]
+				s.Type = typ
+				tc.edit(&s)
+				d.Secrets["example"] = s
+				if err := d.Validate(); err == nil {
+					t.Fatal("static secret with refresh fields validated")
+				}
+			})
+		}
+	}
+}
+
+func TestValidateBuiltinProfileNameReserved(t *testing.T) {
+	d := refreshData()
+	d.Profiles["chatgpt-codex"] = d.Profiles["example-oauth"]
+	err := d.Validate()
+	if err == nil || !strings.Contains(err.Error(), `"chatgpt-codex"`) {
+		t.Fatalf("got %v, want an error naming the built-in profile", err)
+	}
+}
+
+func TestEmptyTypeIsStatic(t *testing.T) {
+	s := Secret{Value: "EXAMPLE-NOT-A-SECRET", Binding: policy.Binding{Header: "Authorization"}}
+	d := &Data{Version: 3, Secrets: map[string]Secret{"example": s}}
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Renewable() {
+		t.Fatal("empty type is renewable")
+	}
+	s.Type = TypeStatic
+	if s.Renewable() {
+		t.Fatal("static type is renewable")
+	}
+}
+
+func TestProfileOf(t *testing.T) {
+	d := refreshData()
+	if p, ok := d.ProfileOf("chatgpt-codex"); !ok || p.TokenHost() != "auth.openai.com" {
+		t.Fatalf("ProfileOf(chatgpt-codex) = %+v, %v", p, ok)
+	}
+	if p, ok := d.ProfileOf("example-oauth"); !ok || p.ClientID != "example-client" {
+		t.Fatalf("ProfileOf(example-oauth) = %+v, %v", p, ok)
+	}
+	if _, ok := d.ProfileOf("nope"); ok {
+		t.Fatal("ProfileOf(nope) found")
+	}
+	if _, ok := (&Data{}).ProfileOf("example-oauth"); ok {
+		t.Fatal("ProfileOf on nil Profiles found")
+	}
+}
+
+func TestCloneCopiesMetaAndProfiles(t *testing.T) {
+	d := refreshData()
+	c := d.Clone()
+	if !reflect.DeepEqual(c, d) {
+		t.Fatalf("clone differs: %+v", c)
+	}
+	c.Secrets["example-refresh"].Meta["tenant"] = "changed"
+	p := c.Profiles["example-oauth"]
+	p.Extra["audience"] = "changed"
+	p.Lifetime[0] = "jwt-exp"
+	p.Meta[0] = "changed"
+	c.Profiles["new"] = policy.Profile{}
+	if !reflect.DeepEqual(d, refreshData()) {
+		t.Fatalf("original changed through the clone: %+v", d)
+	}
+}

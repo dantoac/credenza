@@ -137,3 +137,68 @@ func TestDiffTruncated(t *testing.T) {
 		t.Fatalf("last line %q lacks the truncation marker", last)
 	}
 }
+
+func TestDiffNeverShowsRefreshToken(t *testing.T) {
+	before := baseData()
+	before.Secrets["example-codex"] = store.Secret{
+		Type:         store.TypeRefresh,
+		RefreshToken: "canary-r1",
+		Profile:      "chatgpt-codex",
+		Meta:         map[string]string{"account_id": "acct-example-1"},
+		Binding:      policy.Binding{Hosts: []string{"example.com"}, Header: "Authorization"},
+	}
+	after := before.Clone()
+	sec := after.Secrets["example-codex"]
+	sec.RefreshToken = "canary-r2"
+	sec.Meta["account_id"] = "acct-example-2"
+	after.Secrets["example-codex"] = sec
+	after.Secrets["example-new"] = store.Secret{
+		Type:         store.TypeRefresh,
+		RefreshToken: "canary-r3",
+		Profile:      "chatgpt-codex",
+		Meta:         map[string]string{"account_id": "acct-example-3"},
+		Binding:      policy.Binding{Header: "Authorization"},
+	}
+
+	diff := Diff(before, after)
+	for _, l := range diff {
+		if strings.Contains(l, "canary") {
+			t.Errorf("line %q contains a refresh token", l)
+		}
+	}
+	want := []string{
+		`~ secret example-codex meta={"account_id":"acct-example-2"} refresh_token=changed`,
+		`+ secret example-new {"header":"Authorization","hosts":null,"meta":{"account_id":"acct-example-3"},"profile":"chatgpt-codex","type":"refresh"}`,
+	}
+	if !slices.Equal(diff, want) {
+		t.Fatalf("Diff =\n%s\nwant\n%s", strings.Join(diff, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestDiffProfiles(t *testing.T) {
+	p := policy.Profile{
+		TokenURL: "https://auth.example.com/oauth/token",
+		ClientID: "example-client",
+		Encoding: "form",
+		Scheme:   "Bearer",
+		Lifetime: []string{"expires_in"},
+	}
+	before := baseData()
+	before.Profiles = map[string]policy.Profile{"example-a": p, "example-b": p}
+	after := before.Clone()
+	delete(after.Profiles, "example-a")
+	changed := after.Profiles["example-b"]
+	changed.MarginText = "2m"
+	after.Profiles["example-b"] = changed
+	after.Profiles["example-c"] = p
+
+	got := Diff(before, after)
+	want := []string{
+		"- profile example-a",
+		"~ profile example-b margin=2m",
+		`+ profile example-c {"client_id":"example-client","encoding":"form","lifetime":["expires_in"],"scheme":"Bearer","token_url":"https://auth.example.com/oauth/token"}`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Diff =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

@@ -33,14 +33,15 @@ type element struct {
 
 // Diff describes the change from before to after for the audit log, one
 // line per added, removed or changed element, ordered by kind (identity,
-// ca, secret, scope, client) and then by name, such as
+// ca, profile, secret, scope, client) and then by name, such as
 // `+ client laptop {"accept":null,...}`, `- scope pool/a` or
 // `~ secret example-token hosts=["api.example.com"] value=changed`.
 // An added element shows its fields as canonical JSON (sorted keys); a
 // changed one shows each changed field with its new value. A secret's
-// value and a client's proxy secret are never shown, only
-// "value=changed" or "proxy_secret=changed"; the identity and the CA show
-// no content at all. The whole diff is cut to maxDiffBytes, ending in
+// value or refresh token and a client's proxy secret are never shown,
+// only "value=changed", "refresh_token=changed" or "proxy_secret=changed";
+// a secret's type, profile and meta are shown. The identity and the CA
+// show no content at all. The whole diff is cut to maxDiffBytes, ending in
 // " ...(truncated)".
 func Diff(before, after *store.Data) []string {
 	var lines []string
@@ -48,6 +49,7 @@ func Diff(before, after *store.Data) []string {
 		before.Identity != nil && after.Identity != nil && *before.Identity != *after.Identity)...)
 	lines = append(lines, diffOpaque("ca", before.CA != nil, after.CA != nil,
 		before.CA != nil && after.CA != nil && *before.CA != *after.CA)...)
+	lines = append(lines, diffKind("profile", profiles(before), profiles(after))...)
 	lines = append(lines, diffKind("secret", secrets(before), secrets(after))...)
 	lines = append(lines, diffKind("scope", scopes(before), scopes(after))...)
 	lines = append(lines, diffKind("client", clients(before), clients(after))...)
@@ -133,10 +135,20 @@ func shown(v string) string {
 func secrets(d *store.Data) map[string]element {
 	m := make(map[string]element, len(d.Secrets))
 	for name, s := range d.Secrets {
-		m[name] = element{
-			fields: fields(s.Binding),
-			hidden: map[string]string{"value": s.Value},
-		}
+		hidden := map[string]string{"value": s.Value, "refresh_token": s.RefreshToken}
+		s.Value, s.RefreshToken = "", ""
+		f := fields(s)
+		delete(f, "value")
+		delete(f, "refresh_token")
+		m[name] = element{fields: f, hidden: hidden}
+	}
+	return m
+}
+
+func profiles(d *store.Data) map[string]element {
+	m := make(map[string]element, len(d.Profiles))
+	for name, p := range d.Profiles {
+		m[name] = element{fields: fields(p)}
 	}
 	return m
 }
