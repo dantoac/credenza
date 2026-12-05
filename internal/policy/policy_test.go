@@ -127,7 +127,7 @@ func TestRuleAllows(t *testing.T) {
 		{"api.example.com", "GET", "/repos/example/appx", false},
 		{"api.example.com", "GET", "/graphql/x", false},
 		{"api.example.com", "DELETE", "/repos/example/app/pulls", false},
-		{"github.com", "GET", "/repos/example/app/pulls", false},
+		{"example.com", "GET", "/repos/example/app/pulls", false},
 	}
 	for _, c := range cases {
 		if got := r.Allows(c.host, c.method, c.path); got != c.want {
@@ -187,24 +187,24 @@ func TestValidHost(t *testing.T) {
 		want bool
 	}{
 		{"api.example.com", true},
-		{"github.com", true},
+		{"example.com", true},
 		{"a-b.c9.io", true},
 		{"API.example.com", false},
 		{"api.example.com:443", false},
 		{"localhost", false},
-		{"140.82.112.6", false},
+		{"192.0.2.6", false},
 		{"127.1", false},
 		{"1.2.3", false},
 		{"a.b1", true},
 		{"::1", false},
 		{"[::1]", false},
-		{"github.com.", false},
-		{".github.com", false},
+		{"example.com.", false},
+		{".example.com", false},
 		{"a..b", false},
 		{"-a.com", false},
 		{"a-.com", false},
 		{"a_b.com", false},
-		{"*.github.com", false},
+		{"*.example.com", false},
 		{strings.Repeat("a", 64) + ".com", false},
 		{strings.Repeat("a", 63) + ".com", true},
 		{strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 61), true},  // 253 bytes
