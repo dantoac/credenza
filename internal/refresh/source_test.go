@@ -52,3 +52,43 @@ func TestSourceStaticAndRenewable(t *testing.T) {
 		t.Fatalf("Value after Stale = %q, want EXAMPLE-ACCESS-2", v)
 	}
 }
+
+func TestPerRequestPathSkipsSecrets(t *testing.T) {
+	bind := policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"}
+	d := &store.Data{
+		Secrets: map[string]store.Secret{
+			"example-static": {Value: "EXAMPLE-NOT-A-SECRET-1", Binding: bind},
+			secretName:       {Type: store.TypeRefresh, RefreshToken: "EXAMPLE-REFRESH-1", Profile: "example-profile", Binding: bind},
+		},
+		Profiles: map[string]policy.Profile{"example-profile": testProfile()},
+	}
+	if _, ok := EntryOf(d, "example-static"); ok {
+		t.Fatal("EntryOf(static) = true, want false")
+	}
+	if _, ok := EntryOf(d, "missing"); ok {
+		t.Fatal("EntryOf(missing) = true, want false")
+	}
+	if en, ok := EntryOf(d, secretName); !ok || en.RefreshToken != "EXAMPLE-REFRESH-1" || en.Profile.Scheme != "Bearer" {
+		t.Fatalf("EntryOf(%s) = %+v, %v", secretName, en, ok)
+	}
+
+	e := newEnv()
+	cfg := e.config()
+	cfg.Secrets = func() map[string]Entry {
+		t.Error("Secrets called on the per-request path")
+		return Entries(d)
+	}
+	cfg.Secret = func(name string) (Entry, bool) { return EntryOf(d, name) }
+	src := &Source{View: func() *store.Data { return d }, Manager: New(cfg)}
+	for range 3 {
+		if v, _, _, err := src.Value(context.Background(), secretName); err != nil || v != "EXAMPLE-ACCESS-1" {
+			t.Fatalf("Value = %q, %v", v, err)
+		}
+	}
+	if st, ok := src.Manager.Status(secretName); !ok || st.State != "ok" {
+		t.Fatalf("Status = %+v, %v", st, ok)
+	}
+	if _, ok := src.Manager.Status("missing"); ok {
+		t.Fatal("Status(missing) = true, want false")
+	}
+}

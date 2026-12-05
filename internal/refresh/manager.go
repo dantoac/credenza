@@ -63,20 +63,33 @@ func Entries(d *store.Data) map[string]Entry {
 	if d == nil {
 		return out
 	}
-	for name, s := range d.Secrets {
-		if !s.Renewable() {
-			continue
+	for name := range d.Secrets {
+		if e, ok := EntryOf(d, name); ok {
+			out[name] = e
 		}
-		p, ok := d.ProfileOf(s.Profile)
-		if !ok {
-			continue
-		}
-		p.Extra = maps.Clone(p.Extra)
-		p.Lifetime = slices.Clone(p.Lifetime)
-		p.Meta = slices.Clone(p.Meta)
-		out[name] = Entry{RefreshToken: s.RefreshToken, Profile: p}
 	}
 	return out
+}
+
+// EntryOf returns the renewable secret name of d, false when d has no
+// such renewable secret or its profile is missing. The profile is a copy
+// the caller may keep.
+func EntryOf(d *store.Data, name string) (Entry, bool) {
+	if d == nil {
+		return Entry{}, false
+	}
+	s, ok := d.Secrets[name]
+	if !ok || !s.Renewable() {
+		return Entry{}, false
+	}
+	p, ok := d.ProfileOf(s.Profile)
+	if !ok {
+		return Entry{}, false
+	}
+	p.Extra = maps.Clone(p.Extra)
+	p.Lifetime = slices.Clone(p.Lifetime)
+	p.Meta = slices.Clone(p.Meta)
+	return Entry{RefreshToken: s.RefreshToken, Profile: p}, true
 }
 
 // Config is what a Manager needs from the rest of serve.
@@ -85,6 +98,11 @@ type Config struct {
 	// It is called with the Manager's lock held, so the views it sees
 	// move only forward; it must not call back into the Manager.
 	Secrets func() map[string]Entry
+	// Secret returns one renewable secret of the current store view, with
+	// the same locking rules as Secrets. Token and Status use it when set,
+	// so the per-request path does not build the whole map; nil falls
+	// back to Secrets.
+	Secret func(name string) (Entry, bool)
 	// Rotate stores new as the refresh token of name if old is still the
 	// stored one; it returns state.ErrRotateStale otherwise.
 	Rotate func(name, old, new string) error
@@ -207,7 +225,7 @@ func New(cfg Config) *Manager {
 // until ctx ends; the renewal itself runs with its own timeout.
 func (m *Manager) Token(ctx context.Context, name string) (string, error) {
 	m.mu.Lock()
-	e, ok := m.cfg.Secrets()[name]
+	e, ok := m.entry(name)
 	if !ok {
 		m.mu.Unlock()
 		return "", ErrNoSecret
@@ -241,6 +259,16 @@ func (m *Manager) Token(ctx context.Context, name string) (string, error) {
 	f := m.start(name, st, e, trigger)
 	m.mu.Unlock()
 	return m.await(ctx, f)
+}
+
+// entry returns the renewable secret name of the current store view.
+// m.mu must be held.
+func (m *Manager) entry(name string) (Entry, bool) {
+	if m.cfg.Secret != nil {
+		return m.cfg.Secret(name)
+	}
+	e, ok := m.cfg.Secrets()[name]
+	return e, ok
 }
 
 // await waits for the renewal f, or until ctx ends.
@@ -280,7 +308,7 @@ func (m *Manager) Forget(name string) {
 func (m *Manager) Status(name string) (Status, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.cfg.Secrets()[name]
+	e, ok := m.entry(name)
 	if !ok {
 		return Status{}, false
 	}
@@ -335,7 +363,7 @@ func (m *Manager) pass(ctx context.Context) {
 		m.mu.Lock()
 		// Read the store again: an earlier renewal of this pass may have
 		// taken long enough for this secret to rotate meanwhile.
-		e, ok := m.cfg.Secrets()[name]
+		e, ok := m.entry(name)
 		if !ok {
 			m.mu.Unlock()
 			continue
