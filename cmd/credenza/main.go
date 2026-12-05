@@ -74,9 +74,9 @@ func run(ctx context.Context, args []string, e env) int {
 	}
 	c := &cli{ctx: ctx, e: e}
 	switch args[0] {
-	case "init", "secret", "ca", "ca-cert", "passwd":
-		// They read a passphrase or a secret. serve hardens itself after
-		// parsing its flags.
+	case "init", "secret", "ca", "ca-cert", "passwd", "enroll":
+		// They read a passphrase or a secret, or create a client key.
+		// serve hardens itself after parsing its flags.
 		if code, ok := c.hardened(); !ok {
 			return code
 		}
@@ -94,7 +94,9 @@ func run(ctx context.Context, args []string, e env) int {
 		return c.passwd(rest)
 	case "serve":
 		return c.serve(rest)
-	case "migrate", "client", "scope", "enroll", "run":
+	case "enroll":
+		return c.enroll(rest)
+	case "migrate", "client", "scope", "run":
 		return c.fail(fmt.Errorf("%s is not available in this build", cmd))
 	case "version":
 		return c.version(rest)

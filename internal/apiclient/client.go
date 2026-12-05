@@ -136,7 +136,7 @@ func (c *Client) hint() string {
 // WaitApproved asks GET /v1/self every interval until the owner approves
 // the key, then fills Name, ProxySecret, ProxyPort and UnlockHint of the
 // client's configuration. It returns ctx's error when ctx ends first, and
-// at once any error other than the pending answer.
+// at once any error other than the pending or the busy answer.
 func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 	if every <= 0 {
 		return errors.New("WaitApproved needs a positive interval")
@@ -159,8 +159,9 @@ func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 				self.Name, self.ProxyPort, self.ProxySecret, self.UnlockHint
 			return nil
 		}
+		// A busy server (503) asks for a retry, like the pending answer.
 		var apiErr *APIError
-		if !errors.As(err, &apiErr) || !apiErr.Pending {
+		if !errors.As(err, &apiErr) || !(apiErr.Pending || apiErr.Status == http.StatusServiceUnavailable) {
 			return err
 		}
 		t.Reset(every)

@@ -351,6 +351,7 @@ type enrollServer struct {
 	key      ed25519.PublicKey
 	v        *verifier
 	approved bool
+	busy     int // answers 503 to the next busy polls
 	polls    int
 }
 
@@ -380,6 +381,11 @@ func newEnrollServer(t *testing.T) *enrollServer {
 				return
 			}
 			e.polls++
+			if e.busy > 0 {
+				e.busy--
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "credenza: server busy, retry"})
+				return
+			}
 			if !e.approved {
 				writeJSON(w, http.StatusForbidden, map[string]any{"pending": true, "error": "credenza: enrollment pending the owner's approval"})
 				return
@@ -446,12 +452,19 @@ func TestEnrollAndWaitApproved(t *testing.T) {
 
 	e.mu.Lock()
 	e.approved = true
+	e.busy = 2
 	e.mu.Unlock()
 	if err := c.WaitApproved(context.Background(), time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Name != "laptop" || cfg.ProxySecret != proxySecret || cfg.ProxyPort != 8888 || cfg.UnlockHint != exampleHint {
 		t.Fatalf("config after approval: %+v", cfg)
+	}
+	e.mu.Lock()
+	left := e.busy
+	e.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("WaitApproved returned before the busy answers ended (%d left)", left)
 	}
 }
 
