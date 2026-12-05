@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/sign"
 	"github.com/dantoac/credenza/internal/store"
 )
@@ -746,4 +748,85 @@ func TestServeStopWaitsForAdminWrite(t *testing.T) {
 		}
 	}
 	t.Fatalf("audit log lacks the held write; stderr %q", s.io.errb)
+}
+
+// TestServeStopWaitsForRenewal: a renewal holds a refresh token the
+// endpoint may have seen when serve stops. Serve waits in Manager.Close
+// for its rotation to reach the store and for its audit line, and only
+// then closes the audit log.
+func TestServeStopWaitsForRenewal(t *testing.T) {
+	dir := setupDir(t)
+	newUpstream(t)
+	ex := &fakeExchange{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var once sync.Once
+	sio := newServeIO(pass, time.Now)
+	sio.exchange = func(ctx context.Context, p policy.Profile, refreshToken string, now time.Time) (refresh.Result, error) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return ex.exchange(ctx, p, refreshToken, now)
+	}
+	s := launch(t, dir, sio)
+	// Registered after launch: cleanups run last first, so a failed wait
+	// frees the held exchange before the harness stops serve.
+	t.Cleanup(unblock)
+	s.renewableSetup(t)
+	laptop := s.enroll(t, "laptop", renewableLaptopSpec())
+	tok := laptop.lease(t, "oauth-dev")["OAUTH_TOKEN"]
+
+	// The first use starts the renewal; the request waits for it and its
+	// outcome after the stop does not matter here.
+	c := laptop.proxyHTTP(t, s.caPEM(t))
+	go func() {
+		r, err := http.NewRequest("GET", itemsURL, nil)
+		if err != nil {
+			return
+		}
+		r.Header.Set("Authorization", "Bearer "+tok)
+		if resp, err := c.Do(r); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request did not start a renewal")
+	}
+
+	stopped := make(chan int, 1)
+	go func() { stopped <- s.stop() }()
+	// Serve is stopping with the exchange held: it must be waiting in
+	// Manager.Close, not gone.
+	exited, code := false, 0
+	waitFor(t, "serve waiting in Manager.Close", func() bool {
+		select {
+		case code = <-stopped:
+			exited = true
+			return true
+		default:
+		}
+		buf := make([]byte, 1<<20)
+		return bytes.Contains(buf[:runtime.Stack(buf, true)], []byte("refresh.(*Manager).Close("))
+	})
+	if exited {
+		t.Fatalf("serve exited (code %d) while a renewal was in progress", code)
+	}
+	unblock()
+	if code := <-stopped; code != 0 {
+		t.Fatalf("stop: exit %d, stderr %q", code, s.io.errb)
+	}
+	if got := storedRefresh(t, dir, "example-oauth"); got != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("stored refresh token %q, want the rotated one", got)
+	}
+	for _, line := range strings.Split(readFile(t, filepath.Join(dir, "audit.log")), "\n") {
+		if strings.Contains(line, `"event":"refresh"`) && strings.Contains(line, `"secret":"example-oauth"`) &&
+			strings.Contains(line, `"decision":"allow"`) && strings.Contains(line, "rotated=yes") {
+			return
+		}
+	}
+	t.Fatalf("audit log lacks the renewal; stderr %q", s.io.errb)
 }
