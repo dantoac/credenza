@@ -50,6 +50,7 @@ const testScope = `{"grants": [
    "allow": [
      {"host": "api.github.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
      {"host": "api.github.com", "methods": ["POST"], "paths": ["/graphql"]},
+     {"host": "code.example.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
      {"host": "github.com", "methods": ["GET", "POST"],
       "paths": ["/example/app.git/info/refs", "/example/app.git/git-upload-pack", "/example/app.git/git-receive-pack",
                 "/example/app/info/refs", "/example/app/git-upload-pack", "/example/app/git-receive-pack"]}]},

@@ -46,11 +46,11 @@ func TestParseProxyAuth(t *testing.T) {
 	}
 }
 
-// connectStatus sends a CONNECT for api.github.com:443 with extra header
+// connectStatus sends a CONNECT for code.example.com:443 with extra header
 // lines and returns the response.
 func (h *harness) connectStatus(extra string) *http.Response {
 	h.t.Helper()
-	_, _, resp := h.rawConnectAs("", "api.github.com:443", extra)
+	_, _, resp := h.rawConnectAs("", "code.example.com:443", extra)
 	return resp
 }
 
@@ -140,7 +140,7 @@ func TestProxyAuthIPv6Zone(t *testing.T) {
 
 func TestProxyAuthChallengeThenRetry(t *testing.T) {
 	h := newHarness(t)
-	conn, br, resp := h.rawConnectAs("", "api.github.com:443", "")
+	conn, br, resp := h.rawConnectAs("", "code.example.com:443", "")
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusProxyAuthRequired {
@@ -153,7 +153,7 @@ func TestProxyAuthChallengeThenRetry(t *testing.T) {
 		t.Fatal("407 carries Connection: close")
 	}
 	// git repeats the CONNECT on the same connection.
-	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+"\r\n")
+	io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.example.com:443\r\n"+h.proxyAuthLine("laptop")+"\r\n")
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestProxyAuthChallengeThenRetry(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("repeated CONNECT on the same connection: status %d, want 200", resp.StatusCode)
 	}
-	if _, _, resp := h.rawConnect("api.github.com:443", ""); resp.StatusCode != http.StatusOK {
+	if _, _, resp := h.rawConnect("code.example.com:443", ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT with the header on a new connection: status %d, want 200", resp.StatusCode)
 	}
 }
@@ -169,7 +169,7 @@ func TestProxyAuthChallengeThenRetry(t *testing.T) {
 func TestPresenterMismatch(t *testing.T) {
 	h := newHarness(t)
 	gh, _ := h.mintFor("worker-1", "worker-1")
-	resp, body := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+gh))
+	resp, body := h.do(newRequest(t, "GET", "https://code.example.com/repos/example/app/pulls", "token "+gh))
 	if resp.StatusCode != http.StatusForbidden || body != "credenza: denied (presenter)\n" {
 		t.Fatalf("status %d body %q, want 403 presenter", resp.StatusCode, body)
 	}
@@ -181,7 +181,7 @@ func TestPresenterMismatch(t *testing.T) {
 	}
 	// worker-1 is accepted by laptop and presents laptop's tokens.
 	gh, _ = h.mintFor("worker-1", "laptop")
-	if resp, _ := h.do(newRequest(t, "GET", "https://api.github.com/repos/example/app/pulls", "token "+gh)); resp.StatusCode != http.StatusOK {
+	if resp, _ := h.do(newRequest(t, "GET", "https://code.example.com/repos/example/app/pulls", "token "+gh)); resp.StatusCode != http.StatusOK {
 		t.Fatalf("token of worker-1 presented by laptop: status %d, want 200", resp.StatusCode)
 	}
 	if e := h.lastAudit(); e.Decision != "allow" || e.Client != "laptop" {
@@ -192,7 +192,7 @@ func TestPresenterMismatch(t *testing.T) {
 func TestAcceptNarrowedDeniesNextRequest(t *testing.T) {
 	h := newHarness(t)
 	gh, _ := h.mintFor("laptop", "worker-1")
-	tc, err := h.tunnelAs("worker-1", "api.github.com")
+	tc, err := h.tunnelAs("worker-1", "code.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestAcceptNarrowedDeniesNextRequest(t *testing.T) {
 	br := bufio.NewReader(tc)
 	get := func() *http.Response {
 		t.Helper()
-		io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token "+gh+"\r\n\r\n")
+		io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: code.example.com\r\nAuthorization: token "+gh+"\r\n\r\n")
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -254,7 +254,7 @@ func TestTunnelRechecksClient(t *testing.T) {
 	for name, change := range changes {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
-			tc, err := h.tunnelAs("laptop", "api.github.com")
+			tc, err := h.tunnelAs("laptop", "code.example.com")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -262,7 +262,7 @@ func TestTunnelRechecksClient(t *testing.T) {
 			br := bufio.NewReader(tc)
 			get := func() *http.Response {
 				t.Helper()
-				io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token "+h.ghTok+"\r\n\r\n")
+				io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: code.example.com\r\nAuthorization: token "+h.ghTok+"\r\n\r\n")
 				resp, err := http.ReadResponse(br, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -313,7 +313,7 @@ func TestConnectRechecksAfterPromote(t *testing.T) {
 			return lookup(name)
 		}
 	})
-	_, br, resp := h.rawConnect("api.github.com:443", "")
+	_, br, resp := h.rawConnect("code.example.com:443", "")
 	if resp.StatusCode != http.StatusProxyAuthRequired || !resp.Close {
 		t.Fatalf("status %d close %v, want 407 and close", resp.StatusCode, resp.Close)
 	}
@@ -335,7 +335,7 @@ func (h *harness) unauthCounts() (unauth, laptop int) {
 // with its reader.
 func (h *harness) challenged() (net.Conn, *bufio.Reader) {
 	h.t.Helper()
-	conn, br, resp := h.rawConnectAs("", "api.github.com:443", "")
+	conn, br, resp := h.rawConnectAs("", "code.example.com:443", "")
 	if resp.StatusCode != http.StatusProxyAuthRequired {
 		h.t.Fatalf("status %d, want 407", resp.StatusCode)
 	}
@@ -372,7 +372,7 @@ func TestChallengeLoopStaysUnauthenticated(t *testing.T) {
 	if u, l := h.unauthCounts(); u != 1 || l != 0 {
 		t.Fatalf("after the 407: unauthenticated %d, laptop %d; want 1, 0", u, l)
 	}
-	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")
+	io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.example.com:443\r\n\r\n")
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("second CONNECT without the header: %v %v", resp, err)
@@ -381,7 +381,7 @@ func TestChallengeLoopStaysUnauthenticated(t *testing.T) {
 	if u, l := h.unauthCounts(); u != 1 || l != 0 {
 		t.Fatalf("after the second 407: unauthenticated %d, laptop %d; want 1, 0", u, l)
 	}
-	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+"\r\n")
+	io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.example.com:443\r\n"+h.proxyAuthLine("laptop")+"\r\n")
 	if resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT with the header: %v %v", resp, err)
 	}
@@ -394,7 +394,7 @@ func TestChallengePartialHeadCutAtLifetime(t *testing.T) {
 	h := newHarness(t)
 	h.handler.conns.setLifetime(time.Second)
 	conn, br := h.challenged()
-	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.git")
+	io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.exa")
 	wantClosed(t, conn, br, 2*time.Second, 0)
 	if u, _ := h.unauthCounts(); u != 0 {
 		t.Errorf("unauthenticated %d after the cut, want 0", u)
@@ -404,7 +404,7 @@ func TestChallengePartialHeadCutAtLifetime(t *testing.T) {
 func TestChallengeThenNotConnect(t *testing.T) {
 	h := newHarness(t)
 	conn, br := h.challenged()
-	io.WriteString(conn, "GET http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+	io.WriteString(conn, "GET http://code.example.com/ HTTP/1.1\r\nHost: code.example.com\r\n\r\n")
 	wantClosed(t, conn, br, 2*time.Second, http.StatusForbidden)
 }
 
@@ -417,7 +417,7 @@ func TestChallengeThenConnectWithBody(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			conn, br := h.challenged()
-			io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+rest)
+			io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.example.com:443\r\n"+h.proxyAuthLine("laptop")+rest)
 			wantClosed(t, conn, br, 2*time.Second, 0)
 		})
 	}
@@ -427,7 +427,7 @@ func TestChallengeThenHugeHead(t *testing.T) {
 	h := newHarness(t)
 	conn, br := h.challenged()
 	big := strings.Repeat("a", 40<<10)
-	head := "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nX-Big: " + big + "\r\n" + h.proxyAuthLine("laptop") + "\r\n"
+	head := "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.example.com:443\r\nX-Big: " + big + "\r\n" + h.proxyAuthLine("laptop") + "\r\n"
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
@@ -453,7 +453,7 @@ func TestFirstConnectWithBody(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+rest)
+			io.WriteString(conn, "CONNECT code.example.com:443 HTTP/1.1\r\nHost: code.example.com:443\r\n"+h.proxyAuthLine("laptop")+rest)
 			wantClosed(t, conn, bufio.NewReader(conn), 2*time.Second, 0)
 		})
 	}
