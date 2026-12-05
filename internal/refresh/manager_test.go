@@ -959,16 +959,143 @@ func TestForgetKeepsHeldRotation(t *testing.T) {
 	}
 	// A profile replace forgets the secret; its stored refresh token is
 	// still the one the endpoint already rotated away from.
+	// The held result is from before the Forget: its rotation is still
+	// written, its access token is not served, and the next exchange
+	// sends the rotated refresh token.
 	m.Forget(secretName)
-	if tok := token(t, m); tok != "EXAMPLE-ACCESS-1" {
-		t.Fatalf("Token after Forget = %q, want the held EXAMPLE-ACCESS-1", tok)
-	}
-	if n := e.calls(); n != 1 {
-		t.Fatalf("Exchange calls = %d (sent %v), want 1: the spent token was sent again", n, e.sent)
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token after Forget = %q, want EXAMPLE-ACCESS-2 from a new exchange", tok)
 	}
 	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
-	if len(e.rotations) != 2 || e.rotations[1] != want {
+	if len(e.rotations) < 2 || e.rotations[1] != want {
 		t.Fatalf("rotations = %v, want a second %v", e.rotations, want)
+	}
+	if len(e.sent) != 2 || e.sent[0] != "EXAMPLE-REFRESH-1" || e.sent[1] != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("Exchange sent %v, want EXAMPLE-REFRESH-1 then EXAMPLE-REFRESH-2: the spent token was sent again", e.sent)
+	}
+}
+
+// pendingExchange starts a Token whose first Exchange blocks until the
+// returned release is called with that Exchange's answer; later Exchange
+// calls answer at once with EXAMPLE-ACCESS-<n> and no rotation. It
+// records the client ID of the profile of every Exchange call.
+func pendingExchange(t *testing.T, e *env) (m *Manager, clients func() []string, release func(Result, error), result chan [2]any) {
+	t.Helper()
+	type answer struct {
+		res Result
+		err error
+	}
+	started := make(chan struct{})
+	answers := make(chan answer)
+	var mu sync.Mutex
+	var ids []string
+	cfg := e.config()
+	exchange := cfg.Exchange
+	cfg.Exchange = func(ctx context.Context, p policy.Profile, refreshToken string, now time.Time) (Result, error) {
+		mu.Lock()
+		ids = append(ids, p.ClientID)
+		first := len(ids) == 1
+		mu.Unlock()
+		if first {
+			e.mu.Lock()
+			e.sent = append(e.sent, refreshToken)
+			e.mu.Unlock()
+			close(started)
+			a := <-answers
+			return a.res, a.err
+		}
+		return exchange(ctx, p, refreshToken, now)
+	}
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	m = New(cfg)
+	result = make(chan [2]any, 1)
+	go func() {
+		tok, err := m.Token(context.Background(), secretName)
+		result <- [2]any{tok, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exchange never called")
+	}
+	clients = func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), ids...)
+	}
+	return m, clients, func(r Result, err error) { answers <- answer{r, err} }, result
+}
+
+// changeProfile stores a profile with another client ID for the secret
+// and forgets it, as ProfilePut does.
+func changeProfile(e *env, m *Manager) {
+	e.mu.Lock()
+	en := e.secrets[secretName]
+	en.Profile.ClientID = "example-client-2"
+	e.secrets[secretName] = en
+	e.mu.Unlock()
+	m.Forget(secretName)
+}
+
+func TestProfileChangeDuringExchangeRefused(t *testing.T) {
+	e := newEnv()
+	m, clients, release, result := pendingExchange(t, e)
+	changeProfile(e, m)
+	release(Result{}, &PermanentError{Status: 401, Code: "invalid_client"})
+	r := <-result
+	if r[1] != nil || r[0] != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token = %v, %v; want EXAMPLE-ACCESS-2 from the new profile", r[0], r[1])
+	}
+	if got := clients(); len(got) != 2 || got[0] != "example-client" || got[1] != "example-client-2" {
+		t.Fatalf("Exchange client IDs %v, want the old then the new profile", got)
+	}
+	if st := status(t, m); st.State != "ok" || st.LastError != "" {
+		t.Fatalf("Status = %+v, want ok without an error", st)
+	}
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("next Token = %q, want EXAMPLE-ACCESS-2", tok)
+	}
+}
+
+func TestProfileChangeDuringExchangeTransient(t *testing.T) {
+	e := newEnv()
+	m, clients, release, result := pendingExchange(t, e)
+	changeProfile(e, m)
+	release(Result{}, errors.New("connection reset"))
+	if r := <-result; r[1] != nil || r[0] != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token = %v, %v; want EXAMPLE-ACCESS-2 without a backoff", r[0], r[1])
+	}
+	if got := clients(); len(got) != 2 || got[1] != "example-client-2" {
+		t.Fatalf("Exchange client IDs %v, want a second call with the new profile", got)
+	}
+}
+
+func TestProfileChangeDuringExchangeRotated(t *testing.T) {
+	e := newEnv()
+	m, clients, release, result := pendingExchange(t, e)
+	changeProfile(e, m)
+	release(Result{AccessToken: "EXAMPLE-ACCESS-OLD", RefreshToken: "EXAMPLE-REFRESH-2", Expires: e.Now().Add(time.Hour)}, nil)
+	r := <-result
+	if r[1] != nil || r[0] != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token = %v, %v; want EXAMPLE-ACCESS-2, never the old result", r[0], r[1])
+	}
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	e.mu.Lock()
+	rotations, sent := append([][3]string(nil), e.rotations...), append([]string(nil), e.sent...)
+	e.mu.Unlock()
+	if len(rotations) != 1 || rotations[0] != want {
+		t.Fatalf("rotations = %v, want %v", rotations, want)
+	}
+	if len(sent) != 2 || sent[1] != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("Exchange sent %v, want the rotated EXAMPLE-REFRESH-2 second", sent)
+	}
+	if got := clients(); len(got) != 2 || got[1] != "example-client-2" {
+		t.Fatalf("Exchange client IDs %v, want a second call with the new profile", got)
+	}
+	if tok := token(t, m); tok == "EXAMPLE-ACCESS-OLD" {
+		t.Fatal("the old access token is served")
 	}
 }
 

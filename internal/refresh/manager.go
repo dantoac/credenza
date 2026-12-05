@@ -170,6 +170,11 @@ type secretState struct {
 	retryAt    time.Time
 	held       *renewal // renewed, but its rotated refresh token is not stored yet
 
+	// gen counts the Forgets that kept this state. A renewal, or a held
+	// result, of an earlier gen predates a profile change: its rotation is
+	// still stored, but its access token and its errors are not used.
+	gen int
+
 	flight *flight
 }
 
@@ -178,6 +183,9 @@ type flight struct {
 	done chan struct{}
 	tok  string
 	err  error
+	// obsolete marks a renewal whose outcome was dropped by a Forget
+	// meanwhile: waiters ask again.
+	obsolete bool
 }
 
 func (f *flight) wait(ctx context.Context) (string, error) {
@@ -193,6 +201,7 @@ func (f *flight) wait(ctx context.Context) (string, error) {
 type renewal struct {
 	res Result
 	at  time.Time
+	gen int // the state's gen when the Exchange started
 }
 
 // job is what one renewal works from, read under the lock when it starts.
@@ -200,6 +209,7 @@ type job struct {
 	name, refresh, trigger string
 	profile                policy.Profile
 	held                   *renewal
+	gen                    int
 }
 
 // New returns a Manager. Its maintenance clock starts now.
@@ -222,13 +232,29 @@ func New(cfg Config) *Manager {
 // Token returns the access token of name, renewing it first when there
 // is none, it is within the profile's margin of its expiry or it was
 // marked stale. Callers that arrive during a renewal wait for it, or
-// until ctx ends; the renewal itself runs with its own timeout.
+// until ctx ends; the renewal itself runs with its own timeout. A renewal
+// made obsolete by a Forget meanwhile is followed by another, a few times
+// at most.
 func (m *Manager) Token(ctx context.Context, name string) (string, error) {
+	for range maxObsolete {
+		tok, err, again := m.token(ctx, name)
+		if !again {
+			return tok, err
+		}
+	}
+	return "", ErrUnavailable
+}
+
+// maxObsolete bounds the renewals one Token call starts or waits for.
+const maxObsolete = 3
+
+// token is one attempt of Token; again reports an obsolete renewal.
+func (m *Manager) token(ctx context.Context, name string) (string, error, bool) {
 	m.mu.Lock()
 	e, ok := m.entry(name)
 	if !ok {
 		m.mu.Unlock()
-		return "", ErrNoSecret
+		return "", ErrNoSecret, false
 	}
 	st := m.stateFor(name, e)
 	if f := st.flight; f != nil {
@@ -239,18 +265,18 @@ func (m *Manager) Token(ctx context.Context, name string) (string, error) {
 	switch {
 	case st.needsLogin:
 		m.mu.Unlock()
-		return "", ErrNeedsLogin
+		return "", ErrNeedsLogin, false
 	case st.fresh(now, e.Profile.Margin()):
 		tok := st.access
 		m.mu.Unlock()
-		return tok, nil
+		return tok, nil, false
 	case now.Before(st.retryAt):
 		tok, err := st.current(now)
 		m.mu.Unlock()
-		return tok, err
+		return tok, err, false
 	case st.spent():
 		m.mu.Unlock()
-		return "", ErrUnavailable
+		return "", ErrUnavailable, false
 	}
 	trigger := "request"
 	if st.stale {
@@ -271,10 +297,19 @@ func (m *Manager) entry(name string) (Entry, bool) {
 	return e, ok
 }
 
-// await waits for the renewal f, or until ctx ends.
-func (m *Manager) await(ctx context.Context, f *flight) (string, error) {
+// await waits for the renewal f, or until ctx ends; again reports that
+// f ended obsolete.
+func (m *Manager) await(ctx context.Context, f *flight) (string, error, bool) {
 	m.waits.Add(1)
-	return f.wait(ctx)
+	tok, err := f.wait(ctx)
+	select {
+	case <-f.done:
+		if f.obsolete {
+			return "", nil, true
+		}
+	default:
+	}
+	return tok, err, false
 }
 
 // Stale marks the access token of name as expired when used is the
@@ -302,7 +337,11 @@ func (m *Manager) Stale(name, used string) {
 // state has a renewal in flight, a held rotation or a spent token, only
 // the access token, the backoff and the needs-login state are dropped: the
 // endpoint has already seen that refresh token, so the flight, the held
-// result (still written, then published) and the spent mark stay.
+// result and the spent mark stay. The state's gen moves on: when that
+// flight or held result completes, a rotated refresh token is still
+// stored, but its access token is not published and its errors set
+// neither needs-login nor a backoff, so the next Token exchanges with the
+// current profile and the current stored refresh token.
 func (m *Manager) Forget(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -318,6 +357,7 @@ func (m *Manager) Forget(name string) {
 	st.access, st.expires, st.stale = "", time.Time{}, false
 	st.needsLogin, st.lastError = false, ""
 	st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
+	st.gen++
 }
 
 // Status returns the state of the renewable secret name, false when the
@@ -469,7 +509,7 @@ func (st *secretState) spent() bool {
 func (m *Manager) start(name string, st *secretState, e Entry, trigger string) *flight {
 	f := &flight{done: make(chan struct{})}
 	st.flight = f
-	go m.renew(st, f, job{name: name, refresh: st.refresh, trigger: trigger, profile: e.Profile, held: st.held})
+	go m.renew(st, f, job{name: name, refresh: st.refresh, trigger: trigger, profile: e.Profile, held: st.held, gen: st.gen})
 	return f
 }
 
@@ -487,7 +527,7 @@ func (m *Manager) renew(st *secretState, f *flight, j job) {
 		if xerr != nil {
 			err = xerr
 		} else {
-			got = &renewal{res: r, at: at}
+			got = &renewal{res: r, at: at, gen: j.gen}
 		}
 	}
 	rotateFailed := false
@@ -521,7 +561,30 @@ func (m *Manager) apply(st *secretState, j job, got *renewal, err error, rotateF
 	now := m.cfg.Now()
 	ev := &audit.Event{Event: "refresh", Secret: j.name}
 	var perm *PermanentError
+	// A renewal from before a Forget that kept st: its result or error
+	// belongs to a replaced profile. A failed rotation write is about the
+	// store, not the profile: it is held (still obsolete) and retried as
+	// usual, and a stale write drops the result as usual.
+	obsolete := j.gen != st.gen || (got != nil && got.gen != st.gen)
 	switch {
+	case obsolete && err == nil:
+		rotated := "no"
+		if got.res.RefreshToken != "" {
+			// Stored by Rotate: the state sends it from now on.
+			rotated = "yes"
+			st.rotatedFrom, st.refresh = j.refresh, got.res.RefreshToken
+		}
+		st.held, st.burned = nil, ""
+		f.obsolete = true
+		ev.Decision = "allow"
+		ev.Reason = fmt.Sprintf("trigger=%s rotated=%s result=discarded", j.trigger, rotated)
+		return ev, fmt.Sprintf("credenza: refresh: secret %s changed during a renewal; access token discarded, rotated=%s", j.name, rotated)
+
+	case obsolete && !rotateFailed:
+		// An error of the exchange: not the current profile's.
+		f.obsolete = true
+		return nil, fmt.Sprintf("credenza: refresh: secret %s changed during a renewal; its failure is ignored", j.name)
+
 	case err == nil:
 		rotated := "no"
 		if got.res.RefreshToken != "" {
