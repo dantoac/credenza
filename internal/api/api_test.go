@@ -1352,3 +1352,26 @@ func TestProfileRoutesNotOnNetwork(t *testing.T) {
 		t.Fatalf("profile rm over TLS: %d %s, want 404", code, out)
 	}
 }
+
+// TestAdminServerKey: the admin socket answers the server's own
+// fingerprint, which client approve and rekey show the owner; the
+// network API has no such route.
+func TestAdminServerKey(t *testing.T) {
+	e := newTestEnv(t, nil)
+	code, out := e.admin(t, "GET", "/v1/admin/server", nil)
+	if code != http.StatusOK {
+		t.Fatalf("admin: %d %s", code, out)
+	}
+	var got struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := sign.Fingerprint(e.serverPub); got.Key != want {
+		t.Fatalf("key %q, want %q", got.Key, want)
+	}
+	if code, out := e.do(t, nil, "GET", "/v1/admin/server", nil); code != http.StatusNotFound {
+		t.Fatalf("network: %d %s, want 404", code, out)
+	}
+}

@@ -65,6 +65,7 @@ func (s *Server) adminRoutes() http.Handler {
 	mux.Handle("POST /v1/admin/clients/{name}/rekey", admin(s.clientRekey))
 	mux.Handle("POST /v1/admin/ca/domains", admin(s.addDomain))
 	mux.Handle("GET /v1/admin/ca", admin(s.adminCA))
+	mux.Handle("GET /v1/admin/server", admin(s.adminServer))
 	return mux
 }
 
@@ -598,6 +599,13 @@ func (s *Server) addDomain(w http.ResponseWriter, _ *http.Request, body []byte) 
 
 func (s *Server) adminCA(w http.ResponseWriter, _ *http.Request, _ []byte) error {
 	writePEM(w, s.svc.CA.CertPEM())
+	return nil
+}
+
+// adminServer answers the server's own fingerprint, which the owner
+// compares with the one a client saw at enrollment.
+func (s *Server) adminServer(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	writeJSON(w, http.StatusOK, map[string]string{"key": s.fp})
 	return nil
 }
 
