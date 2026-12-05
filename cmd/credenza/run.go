@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -230,7 +231,14 @@ func (c *cli) runAgent(args []string) int {
 	if !roots {
 		fmt.Fprintf(c.e.stderr, "credenza: note: no system CA bundle found; bundle.pem holds only the credenza and proxy CAs\n")
 	}
-	childEnv, err := agentEnv(os.Environ(), cfg, proxyHost, l, caFile, bundleFile)
+	// An unknown home only means no Codex configuration is linked.
+	home, _ := os.UserHomeDir()
+	note := func(msg string) { fmt.Fprintf(c.e.stderr, "credenza: note: %s\n", msg) }
+	ad, err := prepareAdapters(dir, l.Tokens, argv[0], time.Now(), os.Getenv, home, note)
+	if err != nil {
+		return c.fail(err)
+	}
+	childEnv, err := agentEnv(os.Environ(), cfg, proxyHost, l, caFile, bundleFile, ad)
 	if err != nil {
 		return c.fail(err)
 	}
@@ -521,11 +529,11 @@ func writeCA(dir string, caPEM []byte, inherited string) (caFile, bundleFile str
 }
 
 // agentEnv is the command's environment: base without the proxy
-// variables, the lease's unset names and every name run sets, then the
-// proxy at proxyHost (the host run checked) with the client's credentials,
-// the CA files and one variable per
-// token. Its errors never carry a value.
-func agentEnv(base []string, cfg *apiclient.Config, proxyHost string, l mintedLease, caFile, bundleFile string) ([]string, error) {
+// variables, the lease's and the adapters' unset names and every name run
+// sets, then the proxy at proxyHost (the host run checked) with the
+// client's credentials, the CA files, what the adapters set and one
+// variable per token no adapter took. Its errors never carry a value.
+func agentEnv(base []string, cfg *apiclient.Config, proxyHost string, l mintedLease, caFile, bundleFile string, ad adapted) ([]string, error) {
 	proxy := (&url.URL{
 		Scheme: "https",
 		User:   url.UserPassword(cfg.Name, cfg.ProxySecret),
@@ -548,6 +556,12 @@ func agentEnv(base []string, cfg *apiclient.Config, proxyHost string, l mintedLe
 	for _, n := range l.Unset {
 		taken[n] = "which the lease unsets"
 	}
+	for _, n := range ad.unset {
+		taken[n] = "which the " + ad.by[n] + " adapter unsets"
+	}
+	for n := range ad.set {
+		taken[n] = "which the " + ad.by[n] + " adapter sets"
+	}
 	for _, n := range proxyVars {
 		taken[n] = "which run removes"
 	}
@@ -555,8 +569,17 @@ func agentEnv(base []string, cfg *apiclient.Config, proxyHost string, l mintedLe
 		taken[n] = "which run sets itself"
 	}
 	for _, t := range l.Tokens {
-		if !envName.MatchString(t.Env) {
-			return nil, fmt.Errorf("the credenza answered a token for %q, which is not a variable name", printableName(t.Env))
+		if err := checkEnvName(t.Env); err != nil {
+			return nil, err
+		}
+		// A token an adapter took is not exported: only two tokens for
+		// one name are refused for it.
+		if ad.took[t.Env] {
+			if why, ok := taken[t.Env]; ok && why == "" {
+				return nil, fmt.Errorf("the credenza answered two tokens for %s", t.Env)
+			}
+			taken[t.Env] = ""
+			continue
 		}
 		// The name is checked above, so it is safe to print.
 		if why, ok := taken[t.Env]; ok {
@@ -568,7 +591,12 @@ func agentEnv(base []string, cfg *apiclient.Config, proxyHost string, l mintedLe
 		taken[t.Env] = ""
 		set = append(set, [2]string{t.Env, t.Token})
 	}
-	drop := slices.Concat(proxyVars, l.Unset)
+	for _, n := range slices.Sorted(maps.Keys(ad.set)) {
+		set = append(set, [2]string{n, ad.set[n]})
+	}
+	// An inherited value of a token an adapter took is dropped too: the
+	// command sees no variable of that token.
+	drop := slices.Concat(proxyVars, l.Unset, ad.unset, slices.Collect(maps.Keys(ad.took)))
 	for _, kv := range set {
 		drop = append(drop, kv[0])
 	}

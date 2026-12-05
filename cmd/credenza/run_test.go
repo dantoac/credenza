@@ -61,6 +61,9 @@ type childReport struct {
 	Bundle  string            `json:"bundle"`
 	DirMode string            `json:"dir_mode"`
 	Signal  string            `json:"signal"`
+	// What the child reads in $CODEX_HOME, when it is set.
+	CodexConfig string `json:"codex_config"`
+	CodexAuth   string `json:"codex_auth"`
 }
 
 // TestHelperProcess is not a test: it is the child of credenza run, or
@@ -122,6 +125,12 @@ func TestHelperProcess(t *testing.T) {
 		if fi, err := os.Stat(filepath.Dir(ca)); err == nil {
 			rep.DirMode = strconv.FormatUint(uint64(fi.Mode().Perm()), 8)
 		}
+	}
+	if ch := os.Getenv("CODEX_HOME"); ch != "" {
+		b, _ := os.ReadFile(filepath.Join(ch, "config.toml"))
+		rep.CodexConfig = string(b)
+		b, _ = os.ReadFile(filepath.Join(ch, "auth.json"))
+		rep.CodexAuth = string(b)
 	}
 	write := func() {
 		raw, _ := json.Marshal(rep)
@@ -1163,12 +1172,12 @@ func TestAgentEnvRefusesCollisions(t *testing.T) {
 		{"OLD_TOKEN", []issued{{Env: "OLD_TOKEN", Token: value}}},
 	} {
 		l := mintedLease{Tokens: tc.tokens, Unset: []string{"OLD_TOKEN"}}
-		_, err := agentEnv(nil, cfg, "localhost", l, "/ca.pem", "/bundle.pem")
+		_, err := agentEnv(nil, cfg, "localhost", l, "/ca.pem", "/bundle.pem", adapted{})
 		if err == nil || !strings.Contains(err.Error(), tc.name) || strings.Contains(err.Error(), value) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
-	if _, err := agentEnv(nil, cfg, "localhost", mintedLease{Tokens: []issued{{Env: "EXAMPLE_TOKEN", Token: value}}}, "/ca.pem", "/bundle.pem"); err != nil {
+	if _, err := agentEnv(nil, cfg, "localhost", mintedLease{Tokens: []issued{{Env: "EXAMPLE_TOKEN", Token: value}}}, "/ca.pem", "/bundle.pem", adapted{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1343,5 +1352,240 @@ func TestVerifyProxyCases(t *testing.T) {
 	}
 	if err := verifyProxy(nil, "localhost", roots); err == nil || errors.Is(err, errNotCovered) {
 		t.Errorf("no certificate: %v", err)
+	}
+}
+
+// runAs runs credenza run in this process with the helper in mode,
+// launched through a link named tool, so run sees that command name.
+func (f *runFixture) runAs(t *testing.T, mode, tool string) (code int, io *serveIO) {
+	t.Helper()
+	self, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), tool)
+	if err := os.Symlink(self, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(helperMode, mode)
+	io = newServeIO("", time.Now)
+	argv := append(slices.Clone(f.argvRun), link, "-test.run=^TestHelperProcess$")
+	return run(context.Background(), argv, io.env), io
+}
+
+// codexLease makes the lease's first token a chatgpt-codex one with an
+// account id, and adds extra tokens to it: serve has no Codex login to
+// renew, and the shape of a mint answer is tested with serve.
+func codexLease(t *testing.T, extra ...issued) {
+	t.Helper()
+	orig := askLease
+	t.Cleanup(func() { askLease = orig })
+	askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+		if err := orig(ctx, api, req, l); err != nil {
+			return err
+		}
+		l.Tokens[0].Type, l.Tokens[0].Profile = "refresh", codexProfile
+		l.Tokens[0].Meta = map[string]string{"account_id": "acct-example"}
+		l.Tokens = append(l.Tokens, extra...)
+		return nil
+	}
+}
+
+// codexHomeConfig writes a config.toml in HOME/.codex and returns it.
+func (f *runFixture) codexHomeConfig(t *testing.T) string {
+	t.Helper()
+	return writeCodexFile(t, filepath.Join(f.home, ".codex"), "config.toml", "model = \"example\"\n")
+}
+
+func TestRunCodexAdapterEnv(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	config := f.codexHomeConfig(t)
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("OPENAI_API_KEY", "EXAMPLE-NOT-A-SECRET-2")
+	t.Setenv("CODEX_API_KEY", "EXAMPLE-NOT-A-SECRET-3")
+	// The token's own variable, inherited: dropped too.
+	t.Setenv("EXAMPLE_TOKEN", "EXAMPLE-NOT-A-SECRET-6")
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	rep := f.readReport(t)
+	ch := rep.Env["CODEX_HOME"]
+	runDir := filepath.Dir(ch)
+	if filepath.Base(ch) != "codex-home" || filepath.Dir(rep.Env["NODE_EXTRA_CA_CERTS"]) != runDir {
+		t.Fatalf("CODEX_HOME %q is not in run's directory", ch)
+	}
+	for _, gone := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "EXAMPLE_TOKEN"} {
+		if _, ok := rep.Env[gone]; ok {
+			t.Errorf("the child sees %s", gone)
+		}
+	}
+	if rep.CodexConfig != "model = \"example\"\n" {
+		t.Errorf("the child reads config.toml %q", rep.CodexConfig)
+	}
+	var auth struct {
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal([]byte(rep.CodexAuth), &auth); err != nil || !strings.HasPrefix(auth.Tokens.AccessToken, "crz_") {
+		t.Errorf("auth.json holds no credenza token: %v", err)
+	}
+	assertNotExist(t, runDir)
+	if got := readFile(t, config); got != "model = \"example\"\n" {
+		t.Fatalf("the original config.toml reads %q", got)
+	}
+}
+
+func TestRunNoAdapterExportsToken(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	inherited := filepath.Join(f.home, "codex-elsewhere")
+	t.Setenv("CODEX_HOME", inherited)
+
+	code, io := f.runAs(t, "env", "other-tool")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	rep := f.readReport(t)
+	if !strings.HasPrefix(rep.Env["EXAMPLE_TOKEN"], "crz_") {
+		t.Errorf("EXAMPLE_TOKEN is not exported")
+	}
+	if rep.Env["CODEX_HOME"] != inherited {
+		t.Errorf("CODEX_HOME changed to %q", rep.Env["CODEX_HOME"])
+	}
+}
+
+func TestRunTwoSecretsSameAdapter(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t, issued{Env: "OTHER_TOKEN", Token: "EXAMPLE-NOT-A-SECRET-4", Type: "refresh", Profile: codexProfile,
+		Meta: map[string]string{"account_id": "acct-example"}})
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != exitErr {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	want := "credenza: scope has two secrets for the codex-chatgpt adapter; narrow it with -scope\n"
+	if io.errb.String() != want {
+		t.Fatalf("stderr %q, want %q", io.errb, want)
+	}
+	assertNotExist(t, f.report)
+	assertEmptyDir(t, f.tmp)
+}
+
+func TestRunCodexTokenEnvCollision(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t, issued{Env: "CODEX_HOME", Token: "EXAMPLE-NOT-A-SECRET-5", Type: "static"})
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != exitErr {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	want := "credenza: the credenza answered a token for CODEX_HOME, which the codex-chatgpt adapter sets\n"
+	if io.errb.String() != want {
+		t.Fatalf("stderr %q, want %q", io.errb, want)
+	}
+	assertNotExist(t, f.report)
+}
+
+func TestRunCodexMissingAccountID(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	orig := askLease
+	askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+		err := orig(ctx, api, req, l)
+		l.Tokens[0].Meta = nil
+		return err
+	}
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != exitErr {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	if want := "credenza: secret for EXAMPLE_TOKEN has no account_id\n"; io.errb.String() != want {
+		t.Fatalf("stderr %q, want %q", io.errb, want)
+	}
+	assertNotExist(t, f.report)
+	assertEmptyDir(t, f.tmp)
+}
+
+func TestRunCodexNoSecretsOnOutput(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	f.codexHomeConfig(t)
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	rep := f.readReport(t)
+	var auth struct {
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+			IDToken     string `json:"id_token"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal([]byte(rep.CodexAuth), &auth); err != nil {
+		t.Fatal(err)
+	}
+	out := io.out.String() + io.errb.String()
+	for _, secret := range []string{auth.Tokens.AccessToken, auth.Tokens.IDToken, f.cfg.ProxySecret, rep.Env["HTTPS_PROXY"]} {
+		if secret == "" || strings.Contains(out, secret) {
+			t.Fatalf("output shows a secret, or the child lacks one")
+		}
+	}
+}
+
+// TestRunCodexTakenTokenExempt: a token the adapter takes is not exported,
+// so its env may be a name the adapter removes.
+func TestRunCodexTakenTokenExempt(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	orig := askLease
+	askLease = func(ctx context.Context, api *apiclient.Client, req any, l *mintedLease) error {
+		err := orig(ctx, api, req, l)
+		l.Tokens[0].Env = "OPENAI_API_KEY"
+		return err
+	}
+	t.Setenv("OPENAI_API_KEY", "EXAMPLE-NOT-A-SECRET-7")
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	rep := f.readReport(t)
+	if _, ok := rep.Env["OPENAI_API_KEY"]; ok {
+		t.Errorf("the child sees OPENAI_API_KEY")
+	}
+	if ch := rep.Env["CODEX_HOME"]; filepath.Base(ch) != "codex-home" || filepath.Dir(ch) != filepath.Dir(rep.Env["NODE_EXTRA_CA_CERTS"]) {
+		t.Errorf("CODEX_HOME %q is not the adapter's", ch)
+	}
+	if !strings.Contains(rep.CodexAuth, `"access_token":"crz_`) {
+		t.Errorf("auth.json holds no credenza token")
+	}
+}
+
+// TestRunCodexEntryNote: an entry of the Codex home that cannot be checked
+// gives one fixed note on stderr, and the command still runs.
+func TestRunCodexEntryNote(t *testing.T) {
+	f := newRunFixture(t)
+	codexLease(t)
+	t.Setenv("CODEX_HOME", "")
+	loop := filepath.Join(f.home, ".codex", "history.jsonl")
+	if err := os.MkdirAll(filepath.Dir(loop), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+
+	code, io := f.runAs(t, "env", "codex")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	if want := "credenza: note: cannot check history.jsonl in the Codex home; not linked\n"; io.errb.String() != want {
+		t.Fatalf("stderr %q, want %q", io.errb, want)
 	}
 }
