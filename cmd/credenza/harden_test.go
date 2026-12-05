@@ -88,7 +88,8 @@ func TestRunHardens(t *testing.T) {
 		{[]string{"serve", "-dir", missing}, true},
 		{[]string{"serve", "-dir", missing, "-clients", "192.0.2.0/24"}, false},
 		{[]string{"version"}, false},
-		{[]string{"migrate", "-dir", missing}, false},
+		{[]string{"migrate", "-dir", missing}, true},
+		{[]string{"client", "-dir", missing}, false},
 	}
 	for _, c := range cases {
 		before := hardenCalls.Load()
