@@ -196,6 +196,62 @@ func TestSecretNeverLeaks(t *testing.T) {
 		tokens = append(tokens, tk.Token)
 	}
 	api(http.StatusOK, "GET", "/v1/leases", nil)
+
+	// A backend's /v1/* answers: its scopes, its view of the secrets, the
+	// host it creates and the renewal of a lease for that host. The PUT
+	// /v1/hosts answer carries the new host's proxy secret by design, and
+	// only that answer may.
+	backend := s.enroll(t, "worker-1", map[string]any{
+		"perms":        []string{"scopes", "hosts", "mint"},
+		"scope_prefix": "pool/", "scope_secrets": []string{"example-token", "example-key", "example-oauth"}, "host_prefix": "pool-",
+	})
+	var hostsAnswer []string
+	backendDo := func(method, path string, body any) []byte {
+		t.Helper()
+		code, out := backend.do(t, method, path, body)
+		if code != http.StatusOK || len(out) == 0 {
+			t.Fatalf("%s %s: status %d, body %d bytes", method, path, code, len(out))
+		}
+		if path == "/v1/hosts" {
+			hostsAnswer = append(hostsAnswer, string(out))
+		} else {
+			responses = append(responses, string(out))
+		}
+		return out
+	}
+	backendDo("PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/app": map[string]any{"grants": []map[string]any{
+		{"env": "EXAMPLE_TOKEN", "secret": "example-token", "ttl": "1h", "allow": allow},
+		{"env": "EXAMPLE_KEY", "secret": "example-key", "ttl": "1h", "allow": allow},
+		{"env": "OAUTH_TOKEN", "secret": "example-oauth", "ttl": "1h", "allow": allow},
+	}}}})
+	backendDo("GET", "/v1/secrets", nil)
+	var hosts struct {
+		Created map[string]string `json:"created"`
+	}
+	if err := json.Unmarshal(backendDo("PUT", "/v1/hosts", map[string]any{"hosts": []any{map[string]any{"name": "pool-1"}}}), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	hostSecret := hosts.Created["pool-1"]
+	if hostSecret == "" {
+		t.Fatal("PUT /v1/hosts created no pool-1")
+	}
+	var hostLease struct {
+		Lease  string `json:"lease"`
+		Tokens []struct {
+			Token string `json:"token"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal(backendDo("POST", "/v1/leases", map[string]any{"scope": "pool/app", "presenters": []string{"pool-1"}}), &hostLease); err != nil {
+		t.Fatal(err)
+	}
+	if len(hostLease.Tokens) != 3 {
+		t.Fatalf("lease for pool-1 has %d tokens, want 3", len(hostLease.Tokens))
+	}
+	for _, tk := range hostLease.Tokens {
+		tokens = append(tokens, tk.Token)
+	}
+	backendDo("POST", "/v1/leases/"+hostLease.Lease+"/renew", nil)
+	backendDo("GET", "/v1/leases", nil)
 	static1, key1, oauth1 := toks["EXAMPLE_TOKEN"], toks["EXAMPLE_KEY"], toks["OAUTH_TOKEN"]
 	if static1 == "" || key1 == "" || oauth1 == "" {
 		t.Fatalf("lease of both has envs %v", slices.Sorted(maps.Keys(toks)))
@@ -432,11 +488,12 @@ func TestSecretNeverLeaks(t *testing.T) {
 		texts   []string
 		needles []string
 	}{
-		{"log or output", logs, slices.Concat(values, []string{proxySecret}, tokens)},
-		{"response", responses, append(slices.Clone(values), proxySecret)},
-		{"client file", clientFiles, values},
-		{"Codex home", []string{rep.CodexAuth}, append(slices.Clone(values), proxySecret)},
-		{"store file", stored, append(slices.Clone(values), proxySecret)},
+		{"log or output", logs, slices.Concat(values, []string{proxySecret, hostSecret}, tokens)},
+		{"response", responses, slices.Concat(values, []string{proxySecret, hostSecret})},
+		{"PUT /v1/hosts answer", hostsAnswer, append(slices.Clone(values), proxySecret)},
+		{"client file", clientFiles, append(slices.Clone(values), hostSecret)},
+		{"Codex home", []string{rep.CodexAuth}, slices.Concat(values, []string{proxySecret, hostSecret})},
+		{"store file", stored, slices.Concat(values, []string{proxySecret, hostSecret})},
 	} {
 		for i, text := range c.texts {
 			for _, v := range c.needles {
