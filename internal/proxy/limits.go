@@ -175,6 +175,9 @@ func (t *connTable) release(c *limitConn) {
 	defer t.mu.Unlock()
 	c.closed = true
 	c.timer.Stop()
+	if c.directCancel != nil {
+		c.directCancel()
+	}
 	t.total--
 	if c.client == "" {
 		t.dropUnauth(c.addr)
@@ -227,8 +230,8 @@ func (h *Handler) CloseClient(name string) {
 
 // limitConn frees its slots on the first Close. client is set when a
 // CONNECT on it authenticates, expired when its unauthenticated lifetime
-// ends first, closed when it is released. Those and timer are guarded by
-// table.mu.
+// ends first, closed when it is released. Those fields, timer and
+// directCancel are guarded by table.mu.
 type limitConn struct {
 	net.Conn
 	table   *connTable
@@ -238,6 +241,8 @@ type limitConn struct {
 	client  string
 	expired bool
 	closed  bool
+
+	directCancel context.CancelFunc
 }
 
 func (c *limitConn) Close() error {

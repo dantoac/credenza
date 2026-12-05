@@ -8,7 +8,8 @@
 // (one of policy.CredentialHeaders) replaced by the real secret, when the
 // token's scope allows the host, method and path, the secret is bound to
 // that header and does not forbid the path, and the client may present
-// the token.
+// the token. Clients with direct access can also open opaque tunnels to
+// public hosts outside their token scopes.
 package proxy
 
 import (
@@ -43,6 +44,7 @@ const (
 	maxHeaderBytes          = 32 << 10
 	outerIdleTimeout        = 30 * time.Second
 	unauditedReportEvery    = time.Minute
+	connectEstablished      = "HTTP/1.1 200 Connection Established\r\n\r\n"
 )
 
 // Config is what the proxy needs from serve.
@@ -64,6 +66,9 @@ type Config struct {
 	MaxUnauthPerIP     int               // 0 means 8: open connections not yet authenticated from one address
 	DefaultClientConns int               // 0 means 32: open connections of a client whose MaxConns is 0
 	DenyBurst          int               // 0 means 200: audited denies per client before the 1/s rate applies
+
+	Resolver   func(ctx context.Context, host string) ([]netip.Addr, error)     // nil means the system resolver
+	DialDirect func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) // nil means a TCP dialer with a 10s timeout
 }
 
 // NewUpstream returns the transport the proxy forwards with: no proxy (the
@@ -150,6 +155,12 @@ func New(cfg Config) *Handler {
 	if cfg.Upstream == nil {
 		cfg.Upstream = NewUpstream()
 	}
+	if cfg.Resolver == nil {
+		cfg.Resolver = resolveDirect
+	}
+	if cfg.DialDirect == nil {
+		cfg.DialDirect = dialDirect
+	}
 	if cfg.ErrorLog == nil {
 		cfg.ErrorLog = log.New(os.Stderr, "", log.LstdFlags)
 	}
@@ -195,7 +206,8 @@ func New(cfg Config) *Handler {
 // ServeHTTP serves the CONNECT requests of the outer server, in order:
 // Proxy-Authorization (a 407 challenge on failure, counted, connection
 // kept open for the repeated CONNECT), the client's connection quota, the
-// port and the host, which a token the client may present must allow.
+// port and the host. A host allowed by a token the client may present is
+// intercepted. Other hosts need the client's direct access permission.
 //
 // net/http closes a connection after any answer to a CONNECT, so every
 // CONNECT is hijacked and answered here: git sends Proxy-Authorization
@@ -272,18 +284,25 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 	}
 	// The record may have changed since the check above, before the
 	// connection was counted where CloseClient finds it: check again.
-	if _, ok := h.checkClient(name, secret, lc.addr); !ok {
+	current, ok := h.checkClient(name, secret, lc.addr)
+	if !ok {
 		h.count(reasonClient)
 		writeResponse(conn, http.StatusProxyAuthRequired, "credenza: proxy authentication required",
 			"Proxy-Authenticate: Basic realm=\"credenza\"\r\n", true)
 		return
 	}
-	if port != "443" || !policy.ValidHost(host) {
+	validHost := policy.ValidHost(host)
+	intercept := validHost && (port == "443" || current.Direct) && h.cfg.Tokens.HostAllowedFor(name, host)
+	if validHost && !intercept && current.Direct {
+		h.serveDirect(ctx, lc, br, ev, port)
+		return
+	}
+	if port != "443" || !validHost {
 		h.audit(ev, reasonPort)
 		writeDeny(conn, http.StatusForbidden, reasonPort)
 		return
 	}
-	if !h.cfg.Tokens.HostAllowedFor(name, host) {
+	if !intercept {
 		h.audit(ev, reasonHost)
 		writeDeny(conn, http.StatusForbidden, reasonHost)
 		return
@@ -353,7 +372,7 @@ func (h *Handler) handshake(ctx context.Context, conn net.Conn, buffered *bufio.
 	if err := conn.SetDeadline(time.Now().Add(h.cfg.HandshakeTimeout)); err != nil {
 		return nil, err
 	}
-	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+	if _, err := io.WriteString(conn, connectEstablished); err != nil {
 		return nil, err
 	}
 	tc := tls.Server(&prereadConn{Conn: conn, r: buffered}, &tls.Config{
