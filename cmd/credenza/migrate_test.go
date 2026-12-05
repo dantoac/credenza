@@ -223,6 +223,9 @@ func TestMigrateKeepsV2Copies(t *testing.T) {
 	if _, err := store.LoadV2(filepath.Join(dir, "store.enc.v2"), pass); err != nil {
 		t.Fatalf("the v2 copy does not open: %v", err)
 	}
+	for _, name := range []string{"store.enc", "store.enc.v2", "policy.json.v2"} {
+		assertMode(t, filepath.Join(dir, name))
+	}
 	// A second run finds a v3 store and leaves the copies alone.
 	credenza(t, 1, []string{pass}, "migrate", "-dir", dir)
 	if !bytes.Equal(readBytes(t, filepath.Join(dir, "store.enc.v2")), store2) {
@@ -342,36 +345,193 @@ func TestMigrateRefusedWhileLocked(t *testing.T) {
 	assertV2Intact(t, dir, store2, policy2)
 }
 
-// TestMigrateFailureAfterTempSave: a rename that fails after the v3 store
-// was saved to its temporary file leaves the v2 store and policy in place
-// and usable, and no temporary file behind.
+// swapHooks replaces the rename and link steps for one test; t.Cleanup
+// restores them even when the test panics.
+func swapHooks(t *testing.T, rename, link func(from, to string) error) {
+	t.Helper()
+	oldRename, oldLink := migrateRename, migrateLink
+	t.Cleanup(func() { migrateRename, migrateLink = oldRename, oldLink })
+	if rename != nil {
+		migrateRename = rename
+	}
+	if link != nil {
+		migrateLink = link
+	}
+}
+
+// TestMigrateFailureAfterTempSave: the rename of the temporary store over
+// store.enc fails after the copies were made; the v2 store and policy stay
+// in place and usable, and no copy or temporary file is left.
 func TestMigrateFailureAfterTempSave(t *testing.T) {
-	// Failing the n-th rename covers each step: policy to .v2 (1), store to
-	// .v2 (2), temporary to store.enc (3). The undo renames that follow a
-	// failure are not failed.
-	for n := 1; n <= 3; n++ {
-		dir := v2Dir(t, v2Policy)
-		store2 := readBytes(t, filepath.Join(dir, "store.enc"))
-		policy2 := readBytes(t, filepath.Join(dir, v2PolicyFn))
-		calls := 0
-		old := migrateRename
-		migrateRename = func(from, to string) error {
-			calls++
-			if calls == n {
-				return errors.New("injected rename failure")
+	dir := v2Dir(t, v2Policy)
+	store2 := readBytes(t, filepath.Join(dir, "store.enc"))
+	policy2 := readBytes(t, filepath.Join(dir, v2PolicyFn))
+	swapHooks(t, func(from, to string) error { return errors.New("injected rename failure") }, nil)
+	f := fakeEnv(pass)
+	if code := f.run(t, "migrate", "-dir", dir); code != 1 {
+		t.Fatalf("exit %d, want 1; stderr %q", code, f.errb)
+	}
+	assertOneLine(t, f.errb.String())
+	assertV2Intact(t, dir, store2, policy2)
+	swapHooks(t, os.Rename, os.Link)
+	// The v2 store is still migratable after the failure.
+	credenza(t, 0, []string{pass}, "migrate", "-dir", dir)
+}
+
+// TestMigrateLinkFallsBackToCopy: when hard links are not possible the
+// copies are made byte by byte, with the same bytes and mode, and the
+// output says so.
+func TestMigrateLinkFallsBackToCopy(t *testing.T) {
+	dir := v2Dir(t, v2Policy)
+	store2 := readBytes(t, filepath.Join(dir, "store.enc"))
+	policy2 := readBytes(t, filepath.Join(dir, v2PolicyFn))
+	swapHooks(t, nil, func(from, to string) error { return errors.New("cross-device link") })
+	f := credenza(t, 0, []string{pass}, "migrate", "-dir", dir)
+	if !strings.Contains(f.errb.String(), "copied it instead") {
+		t.Fatalf("stderr %q does not say the copy was made without a link", f.errb)
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "store.enc.v2")), store2) ||
+		!bytes.Equal(readBytes(t, filepath.Join(dir, "policy.json.v2")), policy2) {
+		t.Fatal("the byte copies differ from the originals")
+	}
+	assertMode(t, filepath.Join(dir, "store.enc.v2"))
+	assertMode(t, filepath.Join(dir, "policy.json.v2"))
+}
+
+func assertMode(t *testing.T, path string) {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("%s has mode %v, want 0600", path, st.Mode().Perm())
+	}
+}
+
+// TestMigrateAfterCrash: each case builds on disk what a crash leaves at one point of the
+// migration, from a fresh v2 dir, and says whether a second run migrates
+// (exit 0) or refuses (exit 1) and what the refusal says.
+func TestMigrateAfterCrash(t *testing.T) {
+	link := func(t *testing.T, dir, name string) {
+		t.Helper()
+		if err := os.Link(filepath.Join(dir, name), filepath.Join(dir, name+".v2")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// migrated runs a full migration in a copy of the dir, to get a real v3
+	// store to put in place.
+	migratedStore := func(t *testing.T) []byte {
+		other := v2Dir(t, v2Policy)
+		credenza(t, 0, []string{pass}, "migrate", "-dir", other)
+		return readBytes(t, filepath.Join(other, "store.enc"))
+	}
+	cases := []struct {
+		name  string
+		build func(t *testing.T, dir string)
+		code  int
+		want  string // in stderr when code is 1
+	}{
+		{"links made, nothing renamed", func(t *testing.T, dir string) {
+			link(t, dir, "store.enc")
+			link(t, dir, v2PolicyFn)
+		}, 0, ""},
+		{"store link only", func(t *testing.T, dir string) { link(t, dir, "store.enc") }, 0, ""},
+		{"temporary left over", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "store.enc.v3.tmp"), []byte("half"), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			return os.Rename(from, to)
+		}, 0, ""},
+		{"renamed, policy not yet removed", func(t *testing.T, dir string) {
+			link(t, dir, "store.enc")
+			link(t, dir, v2PolicyFn)
+			if err := os.WriteFile(filepath.Join(dir, "store.enc"), migratedStore(t), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, "already credenza 3"},
+		{"store.enc missing, copy and temporary left (earlier build)", func(t *testing.T, dir string) {
+			link(t, dir, "store.enc")
+			link(t, dir, v2PolicyFn)
+			if err := os.Rename(filepath.Join(dir, "store.enc"), filepath.Join(dir, "store.enc.v3.tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, v2PolicyFn)); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, "interrupted migration"},
+		{"policy moved, store not (earlier build)", func(t *testing.T, dir string) {
+			if err := os.Rename(filepath.Join(dir, v2PolicyFn), filepath.Join(dir, "policy.json.v2")); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, "interrupted migration"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := v2Dir(t, v2Policy)
+			store2 := readBytes(t, filepath.Join(dir, "store.enc"))
+			tc.build(t, dir)
+			f := credenza(t, tc.code, []string{pass}, "migrate", "-dir", dir)
+			if tc.code == 1 {
+				assertOneLine(t, f.errb.String())
+				if !strings.Contains(f.errb.String(), tc.want) {
+					t.Fatalf("stderr %q lacks %q", f.errb, tc.want)
+				}
+				for _, bad := range []string{"credenza init", "move it away"} {
+					if strings.Contains(f.errb.String(), bad) {
+						t.Fatalf("stderr %q sends the owner to %q", f.errb, bad)
+					}
+				}
+				return
+			}
+			// Migrated: v3 store, copies equal to the originals.
+			if _, err := store.Load(filepath.Join(dir, "store.enc"), pass); err != nil {
+				t.Fatalf("the store does not open as credenza 3: %v", err)
+			}
+			if !bytes.Equal(readBytes(t, filepath.Join(dir, "store.enc.v2")), store2) {
+				t.Fatal("store.enc.v2 is not the credenza 2 store")
+			}
+			if _, err := os.Stat(filepath.Join(dir, v2PolicyFn)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("policy.json still in place: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "store.enc.v3.tmp")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("temporary left: %v", err)
+			}
+		})
+	}
+}
+
+// TestMigrateUnrelatedPolicyCopyRefused: a .v2 file that is not a copy of the
+// current files is never replaced.
+func TestMigrateUnrelatedPolicyCopyRefused(t *testing.T) {
+	dir := v2Dir(t, v2Policy)
+	if err := os.WriteFile(filepath.Join(dir, "policy.json.v2"), []byte("older"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := credenza(t, 1, []string{pass}, "migrate", "-dir", dir)
+	if !strings.Contains(f.errb.String(), "policy.json.v2 already exists") {
+		t.Fatalf("stderr %q", f.errb)
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "policy.json.v2")), []byte("older")) {
+		t.Fatal("the older copy was replaced")
+	}
+}
+
+func TestMigrateTokenPrefixNote(t *testing.T) {
+	dir := v2Dir(t, v2Policy) // one of the two grants has no token_prefix
+	f := credenza(t, 0, []string{pass}, "migrate", "-dir", dir)
+	n := 0
+	for _, l := range strings.Split(f.out.String(), "\n") {
+		if strings.HasPrefix(l, "note:") && strings.Contains(l, "fbt_") && strings.Contains(l, "crz_") && strings.Contains(l, "1 grant") {
+			n++
 		}
-		f := fakeEnv(pass)
-		code := f.run(t, "migrate", "-dir", dir)
-		migrateRename = old
-		if code != 1 {
-			t.Fatalf("rename %d: exit %d, want 1; stderr %q", n, code, f.errb)
-		}
-		assertOneLine(t, f.errb.String())
-		assertV2Intact(t, dir, store2, policy2)
-		// The v2 store is still migratable after the failure.
-		credenza(t, 0, []string{pass}, "migrate", "-dir", dir)
+	}
+	if n != 1 {
+		t.Fatalf("stdout %q: want one token_prefix note", f.out)
+	}
+	dir = v2Dir(t, strings.Replace(v2Policy, `"ttl":"1h",`, `"ttl":"1h","token_prefix":"ot-",`, 1))
+	f = credenza(t, 0, []string{pass}, "migrate", "-dir", dir)
+	if strings.Contains(f.out.String(), "note:") {
+		t.Fatalf("stdout %q has a note though every grant has a prefix", f.out)
 	}
 }
 
