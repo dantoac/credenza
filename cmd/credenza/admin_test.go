@@ -689,6 +689,28 @@ func TestSecretAddValueFromPipe(t *testing.T) {
 		t.Fatal("value in the output")
 	}
 
+	t.Run("CRLF line ending", func(t *testing.T) {
+		credenzaIn(t, 0, pipeValue+"\r\n", "secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token")
+		if got := storedSecrets(t, dir)["example-token"]; got.Value != pipeValue {
+			t.Fatal("stored value is not the piped value without its final CRLF")
+		}
+	})
+	t.Run("standard input is /dev/null", func(t *testing.T) {
+		devNull, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer devNull.Close()
+		f := fakeEnv(canary)
+		f.stdin = devNull
+		f.stdinTerminal = isTerminal(devNull)
+		if got := f.run(t, "secret", "add", "-dir", dir, "-host", "api.example.com", "null-token"); got != 1 || f.errb.String() != "credenza: secret value is empty\n" {
+			t.Fatalf("exit %d, stderr %q", got, f.errb)
+		}
+		if len(f.prompts) != 0 {
+			t.Fatalf("prompted %q with /dev/null", f.prompts)
+		}
+	})
 	t.Run("exists without -replace", func(t *testing.T) {
 		f := credenzaIn(t, 1, canary, "secret", "add", "-dir", dir, "-host", "api.example.com", "example-token")
 		if !strings.Contains(f.errb.String(), "exists") {

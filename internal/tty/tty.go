@@ -89,6 +89,22 @@ func finish(res result) (string, error) {
 	return strings.TrimSuffix(line, "\r"), nil
 }
 
+// IsTerminal reports whether f is a terminal: a character device on which
+// `stty -g` succeeds. A character device that is not a terminal, such as
+// /dev/null, is not one. Without stty every character device is taken as
+// a terminal, so Read reports stty missing instead of a terminal being
+// read with echo.
+func IsTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	cmd := exec.Command("stty", "-g")
+	cmd.Stdin = f
+	err = cmd.Run()
+	return err == nil || errors.Is(err, exec.ErrNotFound)
+}
+
 // stty runs stty on h.in: stty acts on its standard input. Its output is
 // discarded.
 func (h *Hidden) stty(arg string) error {

@@ -113,10 +113,10 @@ func run(ctx context.Context, args []string, e env) int {
 	}
 }
 
-// isTerminal reports whether f is a character device, as a terminal is.
+// isTerminal reports whether f is a terminal; /dev/null and other
+// character devices are not.
 func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return tty.IsTerminal(f)
 }
 
 // usage prints one line with the reason and the command syntax, and
