@@ -5,7 +5,9 @@ package proxy
 
 import (
 	"bufio"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -318,5 +320,134 @@ func TestConnectRechecksAfterPromote(t *testing.T) {
 	io.Copy(io.Discard, resp.Body)
 	if _, err := br.ReadByte(); err != io.EOF {
 		t.Errorf("read after the 407: %v, want EOF", err)
+	}
+}
+
+// unauthCounts returns the unauthenticated connections and laptop's.
+func (h *harness) unauthCounts() (unauth, laptop int) {
+	t := h.handler.conns
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.unauth, len(t.byClient["laptop"])
+}
+
+// challenged opens a connection whose CONNECT got a 407 and returns it
+// with its reader.
+func (h *harness) challenged() (net.Conn, *bufio.Reader) {
+	h.t.Helper()
+	conn, br, resp := h.rawConnectAs("", "api.github.com:443", "")
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		h.t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	io.Copy(io.Discard, resp.Body)
+	return conn, br
+}
+
+// wantClosed fails unless the peer closes conn within d, sending nothing
+// more than an optional answer with status.
+func wantClosed(t *testing.T, conn net.Conn, br *bufio.Reader, d time.Duration, status int) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(d))
+	if status != 0 {
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("reading the answer: %v", err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != status || !resp.Close {
+			t.Fatalf("status %d close %v, want %d and close", resp.StatusCode, resp.Close, status)
+		}
+	}
+	// EOF, or a reset when the peer closed with our bytes unread.
+	b, err := io.ReadAll(br)
+	var ne net.Error
+	if len(b) != 0 || errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("read %q, %v; want the connection closed", b, err)
+	}
+}
+
+func TestChallengeLoopStaysUnauthenticated(t *testing.T) {
+	h := newHarness(t)
+	conn, br := h.challenged()
+	if u, l := h.unauthCounts(); u != 1 || l != 0 {
+		t.Fatalf("after the 407: unauthenticated %d, laptop %d; want 1, 0", u, l)
+	}
+	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("second CONNECT without the header: %v %v", resp, err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	if u, l := h.unauthCounts(); u != 1 || l != 0 {
+		t.Fatalf("after the second 407: unauthenticated %d, laptop %d; want 1, 0", u, l)
+	}
+	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+"\r\n")
+	if resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT with the header: %v %v", resp, err)
+	}
+	if u, l := h.unauthCounts(); u != 0 || l != 1 {
+		t.Fatalf("after the 200: unauthenticated %d, laptop %d; want 0, 1", u, l)
+	}
+}
+
+func TestChallengePartialHeadCutAtLifetime(t *testing.T) {
+	h := newHarness(t)
+	h.handler.conns.setLifetime(200 * time.Millisecond)
+	conn, br := h.challenged()
+	io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.git")
+	wantClosed(t, conn, br, 2*time.Second, 0)
+	if u, _ := h.unauthCounts(); u != 0 {
+		t.Errorf("unauthenticated %d after the cut, want 0", u)
+	}
+}
+
+func TestChallengeThenNotConnect(t *testing.T) {
+	h := newHarness(t)
+	conn, br := h.challenged()
+	io.WriteString(conn, "GET http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+	wantClosed(t, conn, br, 2*time.Second, http.StatusForbidden)
+}
+
+func TestChallengeThenConnectWithBody(t *testing.T) {
+	cases := map[string]string{
+		"content-length": "Content-Length: 5\r\n\r\nhello",
+		"chunked":        "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+	}
+	for name, rest := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			conn, br := h.challenged()
+			io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+rest)
+			wantClosed(t, conn, br, 2*time.Second, 0)
+		})
+	}
+}
+
+func TestChallengeThenHugeHead(t *testing.T) {
+	h := newHarness(t)
+	conn, br := h.challenged()
+	big := strings.Repeat("a", 40<<10)
+	go io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nX-Big: "+big+"\r\n"+h.proxyAuthLine("laptop")+"\r\n")
+	wantClosed(t, conn, br, 2*time.Second, 0)
+}
+
+// TestFirstConnectWithBody: a first CONNECT with a body gets the same
+// answer as a repeated one: the connection is closed, no tunnel.
+func TestFirstConnectWithBody(t *testing.T) {
+	cases := map[string]string{
+		"content-length": "Content-Length: 5\r\n\r\nhello",
+		"chunked":        "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+	}
+	for name, rest := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			io.WriteString(conn, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n"+h.proxyAuthLine("laptop")+rest)
+			wantClosed(t, conn, bufio.NewReader(conn), 2*time.Second, 0)
+		})
 	}
 }

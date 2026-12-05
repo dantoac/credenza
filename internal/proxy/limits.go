@@ -58,15 +58,16 @@ func (l *limitListener) Accept() (net.Conn, error) {
 			c.Close()
 			continue
 		}
-		lc := &limitConn{Conn: c, table: l.h.conns, addr: addr}
-		lc.timer = time.AfterFunc(l.h.unauthLifetime, lc.expireUnauth)
-		return lc, nil
+		return l.h.conns.track(c, addr), nil
 	}
 }
 
 // connTable counts the open connections of every listener of a Handler.
+// Its mutex also guards the client, closed, expired and timer fields of
+// every limitConn.
 type connTable struct {
 	mu          sync.Mutex
+	lifetime    time.Duration // unauthenticated lifetime
 	total       int
 	unauth      int
 	unauthPerIP map[netip.Prefix]int
@@ -74,7 +75,60 @@ type connTable struct {
 }
 
 func newConnTable() *connTable {
-	return &connTable{unauthPerIP: map[netip.Prefix]int{}, byClient: map[string]map[*limitConn]struct{}{}}
+	return &connTable{
+		lifetime:    defaultUnauthLifetime,
+		unauthPerIP: map[netip.Prefix]int{}, byClient: map[string]map[*limitConn]struct{}{},
+	}
+}
+
+// setLifetime changes the unauthenticated lifetime of connections
+// accepted from now on.
+func (t *connTable) setLifetime(d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lifetime = d
+}
+
+// track wraps a connection that acquire admitted and arms its
+// unauthenticated lifetime. The timer is assigned under t.mu, which its
+// callback takes first, so the callback never sees the field unset.
+func (t *connTable) track(c net.Conn, addr netip.Addr) *limitConn {
+	lc := &limitConn{Conn: c, table: t, addr: addr}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lc.timer = time.AfterFunc(t.lifetime, lc.expireUnauth)
+	return lc
+}
+
+// promoteResult is the outcome of promote.
+type promoteResult int
+
+const (
+	promoted  promoteResult = iota
+	quotaFull               // the client's quota is full
+	connGone                // closed, expired or already promoted
+)
+
+func (r promoteResult) String() string {
+	switch r {
+	case promoted:
+		return "promoted"
+	case quotaFull:
+		return "quotaFull"
+	}
+	return "connGone"
+}
+
+// expire marks c expired when it is still unauthenticated, so promote
+// refuses it, and reports whether the caller must close it.
+func (t *connTable) expire(c *limitConn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.client != "" || c.closed {
+		return false
+	}
+	c.expired = true
+	return true
 }
 
 // acquire takes a total and an unauthenticated slot for a new connection
@@ -94,12 +148,16 @@ func (t *connTable) acquire(addr netip.Addr, cfg Config) bool {
 
 // promote moves c from the unauthenticated quota to the quota of client
 // name, which holds at most limit connections. It fails, leaving c where
-// it was, when that quota is full or c is closed or already promoted.
-func (t *connTable) promote(c *limitConn, name string, limit int) bool {
+// it was, when c is closed, expired or already promoted (connGone) or
+// that quota is full (quotaFull).
+func (t *connTable) promote(c *limitConn, name string, limit int) promoteResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if c.closed || c.client != "" || len(t.byClient[name]) >= limit {
-		return false
+	if c.closed || c.expired || c.client != "" {
+		return connGone
+	}
+	if len(t.byClient[name]) >= limit {
+		return quotaFull
 	}
 	t.dropUnauth(c.addr)
 	c.client = name
@@ -108,7 +166,7 @@ func (t *connTable) promote(c *limitConn, name string, limit int) bool {
 	}
 	t.byClient[name][c] = struct{}{}
 	c.timer.Stop()
-	return true
+	return promoted
 }
 
 // release frees the slots of a closed connection.
@@ -116,6 +174,7 @@ func (t *connTable) release(c *limitConn) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c.closed = true
+	c.timer.Stop()
 	t.total--
 	if c.client == "" {
 		t.dropUnauth(c.addr)
@@ -167,33 +226,30 @@ func (h *Handler) CloseClient(name string) {
 }
 
 // limitConn frees its slots on the first Close. client is set when a
-// CONNECT on it authenticates; closed when it is released. Both are
-// guarded by table.mu.
+// CONNECT on it authenticates, expired when its unauthenticated lifetime
+// ends first, closed when it is released. Those and timer are guarded by
+// table.mu.
 type limitConn struct {
 	net.Conn
-	table  *connTable
-	addr   netip.Addr
-	timer  *time.Timer
-	once   sync.Once
-	client string
-	closed bool
+	table   *connTable
+	addr    netip.Addr
+	once    sync.Once
+	timer   *time.Timer
+	client  string
+	expired bool
+	closed  bool
 }
 
 func (c *limitConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(func() {
-		c.timer.Stop()
-		c.table.release(c)
-	})
+	c.once.Do(func() { c.table.release(c) })
 	return err
 }
 
-// expireUnauth closes c when it is still unauthenticated.
+// expireUnauth closes c when it is still unauthenticated. It is marked
+// expired first, so a promote racing with the close fails.
 func (c *limitConn) expireUnauth() {
-	c.table.mu.Lock()
-	unauth := c.client == "" && !c.closed
-	c.table.mu.Unlock()
-	if unauth {
+	if c.table.expire(c) {
 		c.Close()
 	}
 }

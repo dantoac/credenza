@@ -57,6 +57,10 @@ func (h *Handler) authenticate(r *http.Request) (string, string, client.Client, 
 	return name, secret, c, true
 }
 
+// dummyProxySecret has the length of a real proxy secret (43 base64url
+// characters); checkClient compares against it when there is no record.
+const dummyProxySecret = "EXAMPLE-NOT-A-SECRET-0-padding-to-43-chars-"
+
 // checkClient reads the current record of name and reports whether it
 // holds the proxy permission, has secret as its proxy secret (compared in
 // constant time) and allows addr. It runs at CONNECT, again once the
@@ -66,6 +70,9 @@ func (h *Handler) authenticate(r *http.Request) (string, string, client.Client, 
 func (h *Handler) checkClient(name, secret string, addr netip.Addr) (client.Client, bool) {
 	c, ok := h.cfg.Client(name)
 	if !ok || !c.Has(client.Proxy) || c.ProxySecret == "" {
+		// Compare anyway, so the time taken does not tell whether name
+		// exists and holds the proxy permission.
+		subtle.ConstantTimeCompare([]byte(secret), []byte(dummyProxySecret))
 		return client.Client{}, false
 	}
 	if subtle.ConstantTimeCompare([]byte(secret), []byte(c.ProxySecret)) != 1 {

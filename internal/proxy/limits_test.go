@@ -125,11 +125,11 @@ func TestProxyListenerConnLimits(t *testing.T) {
 	lb1 := accept("192.0.2.20:1001")
 	refuse("192.0.2.30:1001") // over MaxUnauth
 	// Authenticating moves a1 out of the unauthenticated quota.
-	if !p.conns.promote(la1, "laptop", 1) {
+	if p.conns.promote(la1, "laptop", 1) != promoted {
 		t.Fatal("promote a1")
 	}
-	if p.conns.promote(la2, "laptop", 1) {
-		t.Fatal("promote a2 over laptop's quota of 1")
+	if got := p.conns.promote(la2, "laptop", 1); got != quotaFull {
+		t.Fatalf("promote a2 over laptop's quota of 1 = %v, want quotaFull", got)
 	}
 	accept("192.0.2.30:1002")
 	refuse("192.0.2.40:1001") // over MaxConns
@@ -142,7 +142,7 @@ func TestProxyListenerConnLimits(t *testing.T) {
 	lb1.Close()
 	accept("192.0.2.40:1003")
 	// The slot a1 left in laptop's quota is free again.
-	if !p.conns.promote(la2, "laptop", 1) {
+	if p.conns.promote(la2, "laptop", 1) != promoted {
 		t.Fatal("promote a2 after a1 closed")
 	}
 	p.CloseClient("worker-1")
@@ -184,7 +184,7 @@ func TestProxyListenerConnLimits(t *testing.T) {
 // time is closed; an authenticated one is left open.
 func TestProxyUnauthLifetime(t *testing.T) {
 	p := New(Config{ErrorLog: log.New(io.Discard, "", 0)})
-	p.unauthLifetime = 50 * time.Millisecond
+	p.conns.setLifetime(50 * time.Millisecond)
 	inner := &fakeListener{conns: make(chan net.Conn, 2)}
 	ln := p.Listener(inner)
 	idle, authed := newFakeConn("192.0.2.10:1"), newFakeConn("192.0.2.10:2")
@@ -197,7 +197,7 @@ func TestProxyUnauthLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.conns.promote(c.(*limitConn), "laptop", 1) {
+	if p.conns.promote(c.(*limitConn), "laptop", 1) != promoted {
 		t.Fatal("promote")
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -217,9 +217,9 @@ func TestProxyListenerDefaults(t *testing.T) {
 	p := New(Config{ErrorLog: log.New(io.Discard, "", 0)})
 	c := p.cfg
 	if c.MaxConns != 256 || c.MaxUnauth != 64 || c.MaxUnauthPerIP != 8 || c.DefaultClientConns != 32 ||
-		c.DenyBurst != 200 || p.limiter.rate != 1 || p.unauthLifetime != 30*time.Second {
+		c.DenyBurst != 200 || p.limiter.rate != 1 || p.conns.lifetime != 30*time.Second {
 		t.Errorf("defaults MaxConns %d MaxUnauth %d MaxUnauthPerIP %d DefaultClientConns %d DenyBurst %d rate %v lifetime %v",
-			c.MaxConns, c.MaxUnauth, c.MaxUnauthPerIP, c.DefaultClientConns, c.DenyBurst, p.limiter.rate, p.unauthLifetime)
+			c.MaxConns, c.MaxUnauth, c.MaxUnauthPerIP, c.DefaultClientConns, c.DenyBurst, p.limiter.rate, p.conns.lifetime)
 	}
 }
 
@@ -634,5 +634,41 @@ func TestUnauthPerIPv6Prefix(t *testing.T) {
 		if got := tab.acquire(netip.MustParseAddr(s.addr), cfg); got != s.want {
 			t.Errorf("acquire(%s) = %v, want %v", s.addr, got, s.want)
 		}
+	}
+}
+
+// TestPromoteRefusesGoneConn: a connection the lifetime expired or that
+// closed is never promoted, and the refusal says so (not quotaFull).
+func TestPromoteRefusesGoneConn(t *testing.T) {
+	p := New(Config{ErrorLog: log.New(io.Discard, "", 0)})
+	inner := &fakeListener{conns: make(chan net.Conn, 3)}
+	ln := p.Listener(inner)
+	next := func(addr string) *limitConn {
+		t.Helper()
+		inner.conns <- newFakeConn(addr)
+		c, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.(*limitConn)
+	}
+	expired := next("192.0.2.10:1")
+	if !p.conns.expire(expired) {
+		t.Fatal("expire of an unauthenticated connection = false")
+	}
+	if got := p.conns.promote(expired, "laptop", 1); got != connGone {
+		t.Errorf("promote of an expired connection = %v, want connGone", got)
+	}
+	closed := next("192.0.2.10:2")
+	closed.Close()
+	if got := p.conns.promote(closed, "laptop", 1); got != connGone {
+		t.Errorf("promote of a closed connection = %v, want connGone", got)
+	}
+	authed := next("192.0.2.10:3")
+	if p.conns.promote(authed, "laptop", 1) != promoted {
+		t.Fatal("promote")
+	}
+	if p.conns.expire(authed) {
+		t.Error("expire of an authenticated connection = true")
 	}
 }

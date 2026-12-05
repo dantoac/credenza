@@ -121,11 +121,10 @@ type Handler struct {
 	cfg Config
 	rp  *httputil.ReverseProxy
 
-	limiter        *denyLimiter
-	conns          *connTable
-	unauthLifetime time.Duration
-	mu             sync.Mutex
-	unaudited      unaudited
+	limiter   *denyLimiter
+	conns     *connTable
+	mu        sync.Mutex
+	unaudited unaudited
 }
 
 // unaudited counts the denies that write no audit event.
@@ -169,7 +168,7 @@ func New(cfg Config) *Handler {
 	}
 	h := &Handler{
 		cfg: cfg, limiter: newDenyLimiter(denyRate, cfg.DenyBurst),
-		conns: newConnTable(), unauthLifetime: defaultUnauthLifetime,
+		conns: newConnTable(),
 	}
 	h.rp = &httputil.ReverseProxy{
 		Rewrite:        rewrite,
@@ -216,6 +215,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // serveConnect answers the CONNECT r on its hijacked connection. Every
 // answer but the 407 and the 200 closes the connection.
 func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn, br *bufio.Reader, r *http.Request) {
+	if hasBody(r) {
+		return // as readConnect does for a repeated CONNECT
+	}
 	name, secret, c, ok := h.authenticate(r)
 	for !ok {
 		// The connection stays unauthenticated, within the
@@ -249,10 +251,13 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 	if limit <= 0 {
 		limit = h.cfg.DefaultClientConns
 	}
-	if !h.conns.promote(lc, name, limit) {
+	switch h.conns.promote(lc, name, limit) {
+	case quotaFull:
 		h.audit(ev, reasonConnLimit)
 		writeDeny(conn, http.StatusTooManyRequests, reasonConnLimit)
 		return
+	case connGone:
+		return // closed or expired meanwhile: nobody to answer
 	}
 	// The record may have changed since the check above, before the
 	// connection was counted where CloseClient finds it: check again.
@@ -292,13 +297,20 @@ func readConnect(conn net.Conn, br *bufio.Reader) (*http.Request, *bufio.Reader,
 	if err != nil {
 		return nil, nil, err
 	}
-	if req.ContentLength != 0 {
+	if hasBody(req) {
 		return nil, nil, errors.New("CONNECT with a body")
 	}
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return nil, nil, err
 	}
 	return req, nbr, nil
+}
+
+// hasBody reports whether a CONNECT request announces a body. Its bytes
+// would otherwise be read as the next request after a 407; the connection
+// is closed without an answer instead.
+func hasBody(r *http.Request) bool {
+	return r.ContentLength != 0 || len(r.TransferEncoding) > 0
 }
 
 // writeDeny answers a denied CONNECT and asks the peer to close.
