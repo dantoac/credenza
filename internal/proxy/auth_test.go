@@ -16,7 +16,7 @@ func TestParseAndRewrite(t *testing.T) {
 		ok              bool
 	}{
 		{"token crz_A", "crz_A", "token REAL", true},
-		{"Bearer sk-ant-oat01-B", "sk-ant-oat01-B", "Bearer REAL", true},
+		{"Bearer ex_oat01-B", "ex_oat01-B", "Bearer REAL", true},
 		{"bearer crz_C", "crz_C", "bearer REAL", true},
 		{"Basic " + b64("x-access-token:crz_D"), "crz_D", "Basic " + b64("x-access-token:REAL"), true},
 		{"Basic " + b64(":crz_E"), "", "", false}, // empty user: GitHub rejects it (R: git item 4)

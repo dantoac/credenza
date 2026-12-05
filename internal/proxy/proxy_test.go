@@ -37,8 +37,8 @@ import (
 )
 
 const (
-	ghSecret = "ghp_REALSECRET0000"
-	clSecret = "sk-ant-oat01-REALSECRET1111"
+	ghSecret = "canary-1-EXAMPLE-NOT-A-SECRET"
+	clSecret = "canary-2-EXAMPLE-NOT-A-SECRET"
 )
 
 // lockedBuffer is a bytes.Buffer safe for concurrent writes and reads.
@@ -545,7 +545,7 @@ func TestProxySubstitutesToken(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status %d, body %q", resp.StatusCode, body)
 			}
-			if strings.Contains(body, "REALSECRET") {
+			if strings.Contains(body, "EXAMPLE-NOT-A-SECRET") {
 				t.Errorf("response body carries a secret: %q", body)
 			}
 			got, hits := h.upstream()
@@ -1097,7 +1097,7 @@ func TestProxyAuditFailureFailsClosed(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
-	if strings.Contains(body, "REALSECRET") {
+	if strings.Contains(body, "EXAMPLE-NOT-A-SECRET") {
 		t.Errorf("body %q", body)
 	}
 	if n := h.hitCount(); n != 0 {
