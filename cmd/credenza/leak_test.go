@@ -5,21 +5,32 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/dantoac/credenza/internal/apiclient"
+	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/store"
 )
 
@@ -30,20 +41,55 @@ var stdLog = &lockedBuffer{}
 
 func init() { log.SetOutput(stdLog) }
 
+// canaryN is the placeholder value number n.
+func canaryN(n int) string { return fmt.Sprintf("canary-%d-EXAMPLE-NOT-A-SECRET", n) }
+
+// canaryExchange stands in for the token endpoint with canary values:
+// call n answers access token canary-<30+n> and rotates the refresh
+// token to canary-<40+n>.
+type canaryExchange struct {
+	mu    sync.Mutex
+	calls int
+	given []string
+}
+
+func (e *canaryExchange) exchange(_ context.Context, _ policy.Profile, _ string, now time.Time) (refresh.Result, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls++
+	r := refresh.Result{AccessToken: canaryN(30 + e.calls), RefreshToken: canaryN(40 + e.calls), Expires: now.Add(time.Hour), Source: "expires_in"}
+	e.given = append(e.given, r.AccessToken, r.RefreshToken)
+	return r, nil
+}
+
+// values are the access and refresh tokens answered so far.
+func (e *canaryExchange) values() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.given)
+}
+
 // TestSecretNeverLeaks runs one full session with canary values and
-// checks every output: no secret value, refresh or access token,
-// passphrase or proxy secret in a log, an admin answer or a proxy answer,
-// and no minted token in a log.
+// checks every output. No secret value (Authorization, X-Api-Key, hot
+// replaced), refresh token (loaded or rotated), access token, passphrase
+// or CA key reaches serve's stderr, the audit log, an answer of /v1/*,
+// /v1/admin/* or the proxy, client.json, the output of credenza run or
+// of the owner's verbs, the Codex home of the adapter, or the store and
+// its backups in clear. The proxy secret reaches only client.json and the
+// client's own /v1/self; a minted token reaches no log or output.
 func TestSecretNeverLeaks(t *testing.T) {
-	const (
-		passCanary = "canary-10-EXAMPLE passphrase"
-		valCanary  = "canary-11-EXAMPLE-NOT-A-SECRET"
-		rotCanary  = "canary-12-EXAMPLE-NOT-A-SECRET"
-		badCanary  = "canary-13-EXAMPLE-NOT-A-SECRET"
+	const passCanary = "canary-10-EXAMPLE passphrase"
+	var (
+		valCanary = canaryN(11) // Authorization
+		rotCanary = canaryN(12) // the hot replacement
+		badCanary = canaryN(13) // refused values
+		keyCanary = canaryN(14) // X-Api-Key
+		refCanary = canaryN(20) // the refresh token loaded
 	)
-	// The fake token endpoint's values start with these.
-	secrets := []string{passCanary, valCanary, rotCanary, badCanary, "EXAMPLE-REFRESH-", "EXAMPLE-ACCESS-"}
-	var logs, responses, tokens []string
+	values := []string{passCanary, valCanary, rotCanary, badCanary, keyCanary, refCanary}
+	// logs get every needle, responses all but minted tokens, client
+	// files all but the proxy secret and minted tokens.
+	var logs, responses, clientFiles, tokens []string
 
 	dir := tempStateDir(t)
 	for _, s := range []struct {
@@ -61,8 +107,9 @@ func TestSecretNeverLeaks(t *testing.T) {
 	logs = append(logs, f.out.String(), f.errb.String())
 
 	up := newUpstream(t)
+	ex := &canaryExchange{}
 	sio := newServeIO(passCanary, time.Now)
-	sio.exchange = (&fakeExchange{}).exchange
+	sio.exchange = ex.exchange
 	s := launch(t, dir, sio)
 	admin := func(want int, method, path string, body any) {
 		t.Helper()
@@ -72,29 +119,88 @@ func TestSecretNeverLeaks(t *testing.T) {
 			t.Fatalf("%s %s: status %d, want %d; body %s", method, path, code, want, out)
 		}
 	}
-	// The owner verbs: the value goes in by a pipe, a failed replace
-	// carries a bad value, and nothing of either reaches their output.
-	for _, c := range []struct {
-		want  int
-		stdin string
-		args  []string
-	}{
-		{0, valCanary + "\n", []string{"secret", "add", "-dir", dir, "-host", "api.example.com", "example-token"}},
-		{1, valCanary + "\n", []string{"secret", "add", "-dir", dir, "-host", "api.example.org", "other-token"}},
-		{1, badCanary + "\x00\n", []string{"secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token"}},
-		{0, "", []string{"secret", "list", "-dir", dir}},
-	} {
-		f := credenzaIn(t, c.want, c.stdin, c.args...)
+	verb := func(want int, stdin string, args ...string) {
+		t.Helper()
+		f := credenzaIn(t, want, stdin, args...)
 		logs = append(logs, f.out.String(), f.errb.String())
 	}
+	// The owner verbs: each value goes in by a pipe, a failed add or
+	// replace carries a value, and nothing of either reaches their output.
+	profile := map[string]any{"meta": []string{"account_id"}}
+	for k, v := range oauthProfile["profile"].(map[string]any) {
+		profile[k] = v
+	}
+	renewable := []string{"-type", "refresh", "-profile", "example-oauth", "-host", "api.example.com", "-meta", "account_id=acct-example"}
+	verb(0, valCanary+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com", "example-token")
+	verb(1, valCanary+"\n", "secret", "add", "-dir", dir, "-host", "api.example.org", "other-token")
+	verb(1, badCanary+"\x00\n", "secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token")
+	verb(0, keyCanary+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com", "-header", "X-Api-Key", "example-key")
+	verb(0, string(encodeBody(t, profile)), "profile", "add", "-dir", dir, "example-oauth")
+	verb(0, refCanary+"\n", append(append([]string{"secret", "add", "-dir", dir}, renewable...), "example-oauth")...)
+	verb(1, " "+badCanary+"\n", append(append([]string{"secret", "add", "-dir", dir, "-replace"}, renewable...), "example-oauth")...)
+	verb(0, "", "secret", "list", "-dir", dir)
+	allow := []map[string]any{{"host": "api.example.com", "methods": []string{"GET"}, "paths": []string{"/v1/"}}}
+	verb(0, string(encodeBody(t, map[string]any{"grants": []map[string]any{
+		{"env": "EXAMPLE_TOKEN", "secret": "example-token", "ttl": "1h", "allow": allow},
+		{"env": "EXAMPLE_KEY", "secret": "example-key", "ttl": "1h", "allow": allow},
+		{"env": "OAUTH_TOKEN", "secret": "example-oauth", "ttl": "1h", "allow": allow},
+	}})), "scope", "set", "-dir", dir, "both")
 	admin(http.StatusNoContent, "PUT", "/v1/admin/scopes/laptop-dev", exampleScope)
-	s.renewableSetup(t)
-	admin(http.StatusNoContent, "PUT", "/v1/admin/scopes/both", map[string]any{"grants": []map[string]any{
-		exampleScope["grants"].([]map[string]any)[0], oauthScope["grants"].([]map[string]any)[0],
-	}})
-	laptop := s.enroll(t, "laptop", map[string]any{"perms": []string{"mint", "proxy"}, "mint": []string{"both"}})
-	secrets = append(secrets, laptop.proxySecret)
-	secrets = append(secrets, caKeyNeedles(t, dir, s.io.pass)...)
+
+	laptop := enrollCLI(t, s, "laptop", "-perm", "mint,proxy", "-mint", "both", "-default-scope", "both")
+	logs = append(logs, laptop.out...)
+	clientFiles = append(clientFiles, readFile(t, laptop.path))
+	proxySecret := laptop.cfg.ProxySecret
+	values = append(values, caKeyNeedles(t, dir, s.io.pass)...)
+
+	// The network API as the laptop: every answer is checked, /v1/self
+	// (which carries the proxy secret to its own client) as a client file.
+	api := func(want int, method, path string, body any) []byte {
+		t.Helper()
+		var raw []byte
+		err := laptop.api.Do(context.Background(), method, path, body, &raw)
+		if want == http.StatusOK && err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		if want != http.StatusOK {
+			var apiErr *apiclient.APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != want {
+				t.Fatalf("%s %s: %v, want status %d", method, path, err, want)
+			}
+			responses = append(responses, err.Error())
+			return nil
+		}
+		if path == "/v1/self" {
+			clientFiles = append(clientFiles, string(raw))
+		} else {
+			responses = append(responses, string(raw))
+		}
+		return raw
+	}
+	api(http.StatusOK, "GET", "/v1/self", nil)
+	api(http.StatusOK, "GET", "/v1/ca", nil)
+	api(http.StatusForbidden, "POST", "/v1/leases", map[string]any{"scope": "laptop-dev"})
+	var lease struct {
+		Lease  string `json:"lease"`
+		Tokens []struct {
+			Env   string `json:"env"`
+			Token string `json:"token"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal(api(http.StatusOK, "POST", "/v1/leases", map[string]any{"scope": "both"}), &lease); err != nil {
+		t.Fatal(err)
+	}
+	toks := map[string]string{}
+	for _, tk := range lease.Tokens {
+		toks[tk.Env] = tk.Token
+		tokens = append(tokens, tk.Token)
+	}
+	api(http.StatusOK, "GET", "/v1/leases", nil)
+	static1, key1, oauth1 := toks["EXAMPLE_TOKEN"], toks["EXAMPLE_KEY"], toks["OAUTH_TOKEN"]
+	if static1 == "" || key1 == "" || oauth1 == "" {
+		t.Fatalf("lease of both has envs %v", slices.Sorted(maps.Keys(toks)))
+	}
+
 	// A handshake the proxy refuses, with peer text in its ALPN list. The
 	// server closes the connection only after it logged, and so counted,
 	// the failure; serve's stop writes the counts held back, so the final
@@ -103,27 +209,22 @@ func TestSecretNeverLeaks(t *testing.T) {
 	for _, args := range [][]string{
 		{"client", "list", "-dir", dir},
 		{"scope", "show", "-dir", dir, "both"},
+		{"profile", "show", "-dir", dir, "example-oauth"},
 		{"ca-cert", "-dir", dir},
 	} {
-		f := credenzaIn(t, 0, "", args...)
-		logs = append(logs, f.out.String(), f.errb.String())
+		verb(0, "", args...)
 	}
 
-	toks := laptop.lease(t, "both")
-	for _, v := range toks {
-		tokens = append(tokens, v)
-	}
-	static1, oauth1 := toks["EXAMPLE_TOKEN"], toks["OAUTH_TOKEN"]
 	caPEM := s.caPEM(t)
-	client := laptop.proxyHTTP(t, caPEM)
-	send := func(method, rawURL, auth string) int {
+	client := (&apiClient{s: s, name: "laptop", proxySecret: proxySecret}).proxyHTTP(t, caPEM)
+	send := func(method, rawURL, header, value string) int {
 		t.Helper()
 		req, err := http.NewRequest(method, rawURL, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
+		if value != "" {
+			req.Header.Set(header, value)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -140,62 +241,82 @@ func TestSecretNeverLeaks(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	// Allowed requests with both secrets.
-	if code := send("GET", itemsURL, "Bearer "+static1); code != http.StatusOK {
+	// Allowed requests with the three secrets.
+	if code := send("GET", itemsURL, "Authorization", "Bearer "+static1); code != http.StatusOK {
 		t.Fatalf("static: status %d", code)
 	}
 	if got, _ := up.lastAuth(); got != "Bearer "+valCanary {
 		t.Fatal("upstream did not get the static secret")
 	}
-	if code := send("GET", itemsURL, "Bearer "+oauth1); code != http.StatusOK {
+	var gotKey atomic.Value
+	up.setRespond(func(w http.ResponseWriter, r *http.Request) {
+		gotKey.Store(r.Header.Get("X-Api-Key"))
+		io.WriteString(w, "ok")
+	})
+	if code := send("GET", itemsURL, "X-Api-Key", key1); code != http.StatusOK {
+		t.Fatalf("X-Api-Key: status %d", code)
+	}
+	if gotKey.Load() != keyCanary {
+		t.Fatal("upstream did not get the X-Api-Key secret")
+	}
+	up.setRespond(nil)
+	if code := send("GET", itemsURL, "Authorization", "Bearer "+oauth1); code != http.StatusOK {
 		t.Fatalf("renewable: status %d", code)
 	}
-	if got, _ := up.lastAuth(); got != "Bearer EXAMPLE-ACCESS-1" {
+	if got, _ := up.lastAuth(); got != "Bearer "+canaryN(31) {
 		t.Fatal("upstream did not get the access token")
 	}
+	// The rotated refresh token is written to the store.
+	waitFor(t, "the rotated refresh token on disk", func() bool {
+		d, err := store.Load(filepath.Join(dir, "store.enc"), passCanary)
+		return err == nil && d.Secrets["example-oauth"].RefreshToken == canaryN(41)
+	})
 
 	// Denied requests.
 	for _, c := range []struct {
-		method, url, auth string
-		want              int
+		method, url, header, value string
+		want                       int
 	}{
-		{"POST", itemsURL, "Bearer " + static1, http.StatusForbidden},
-		{"GET", "https://api.example.com/admin", "Bearer " + static1, http.StatusForbidden},
-		{"GET", itemsURL, "Bearer crz_unknown", http.StatusForbidden},
-		{"GET", itemsURL, "Basic " + valCanary, http.StatusForbidden},
-		{"GET", itemsURL, "", http.StatusUnauthorized},
+		{"POST", itemsURL, "Authorization", "Bearer " + static1, http.StatusForbidden},
+		{"GET", "https://api.example.com/admin", "Authorization", "Bearer " + static1, http.StatusForbidden},
+		{"GET", itemsURL, "Authorization", "Bearer crz_unknown", http.StatusForbidden},
+		{"GET", itemsURL, "Authorization", "Basic " + valCanary, http.StatusForbidden},
+		{"GET", itemsURL, "X-Api-Key", static1, http.StatusForbidden},
+		{"GET", itemsURL, "Authorization", "Bearer " + key1, http.StatusForbidden},
+		{"GET", itemsURL, "", "", http.StatusUnauthorized},
 	} {
-		if code := send(c.method, c.url, c.auth); code != c.want {
-			t.Fatalf("%s %s: status %d, want %d", c.method, c.url, code, c.want)
+		if code := send(c.method, c.url, c.header, c.value); code != c.want {
+			t.Fatalf("%s %s %s: status %d, want %d", c.method, c.url, c.header, code, c.want)
 		}
 	}
 
 	// An upstream that echoes the credential back, and one that closes.
 	up.setRespond(func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
+		auth := r.Header.Get("Authorization") + r.Header.Get("X-Api-Key")
 		w.Header().Set("Trailer", "X-Echo-Trailer")
 		w.Header().Set("X-Echo", auth)
 		w.Header().Set("WWW-Authenticate", auth)
 		io.WriteString(w, "ok")
 		w.Header().Set("X-Echo-Trailer", auth)
 	})
-	send("GET", itemsURL, "Bearer "+static1)
-	send("GET", itemsURL, "Bearer "+oauth1)
+	send("GET", itemsURL, "Authorization", "Bearer "+static1)
+	send("GET", itemsURL, "X-Api-Key", key1)
+	send("GET", itemsURL, "Authorization", "Bearer "+oauth1)
 	up.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
 			conn.Close()
 		}
 	})
-	if code := send("GET", itemsURL, "Bearer "+static1); code != http.StatusBadGateway {
+	if code := send("GET", itemsURL, "Authorization", "Bearer "+static1); code != http.StatusBadGateway {
 		t.Fatalf("upstream closed: status %d", code)
 	}
 	up.setRespond(nil)
 
 	// The agent refresh stub answers the agent's own token, never the
-	// refresh token.
+	// refresh or access token.
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
-	conn, _, resp := rawConnect(t, s, "auth.example.com:443", laptop.proxyAuth())
+	conn, _, resp := rawConnect(t, s, "auth.example.com:443", "Basic "+base64.StdEncoding.EncodeToString([]byte("laptop:"+proxySecret)))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT to the token host: status %d", resp.StatusCode)
 	}
@@ -210,9 +331,37 @@ func TestSecretNeverLeaks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent refresh stub: read body: %v", err)
 	}
+	if !strings.Contains(string(b), oauth1) {
+		t.Fatal("the agent refresh stub did not answer the agent's own token")
+	}
 	responses = append(responses, string(b))
 	r.Body.Close()
 	tc.Close()
+
+	// credenza run with a child called codex: the adapter's Codex home
+	// holds the credenza token only, and run's output, the child's
+	// included, carries nothing.
+	isolateRun(t)
+	asCodexProfile(t, "example-oauth")
+	code, rio, rep := runFlow(t, laptop.path, "codex", "", "get,refresh")
+	if code != 0 {
+		t.Fatalf("run: exit %d, stderr %q", code, rio.errb)
+	}
+	if len(rep.Flow) != 2 || rep.Flow[0].Status != http.StatusOK || rep.Flow[1].Body != flowOwnToken {
+		t.Fatalf("the child's requests: %+v", rep.Flow)
+	}
+	var codexAuth struct {
+		Tokens map[string]string `json:"tokens"`
+	}
+	if err := json.Unmarshal([]byte(rep.CodexAuth), &codexAuth); err != nil {
+		t.Fatal(err)
+	}
+	if a := codexAuth.Tokens["access_token"]; !strings.HasPrefix(a, "crz_") || codexAuth.Tokens["refresh_token"] != a {
+		t.Fatal("the Codex home holds a token that is not the credenza token")
+	}
+	tokens = append(tokens, codexAuth.Tokens["access_token"], rep.Env["EXAMPLE_TOKEN"], rep.Env["EXAMPLE_KEY"])
+	logs = append(logs, rio.out.String(), rio.errb.String())
+	clientFiles = append(clientFiles, readFile(t, laptop.path))
 
 	// Owner changes on admin.sock: a refused value, a replacement, and
 	// the lists.
@@ -222,15 +371,22 @@ func TestSecretNeverLeaks(t *testing.T) {
 		map[string]any{"value": rotCanary, "hosts": []string{"api.example.com"}, "header": "Authorization", "replace": true})
 	admin(http.StatusOK, "GET", "/v1/admin/secrets", nil)
 	admin(http.StatusOK, "GET", "/v1/admin/secrets/status", nil)
+	admin(http.StatusOK, "GET", "/v1/admin/profiles", nil)
+	admin(http.StatusOK, "GET", "/v1/admin/scopes", nil)
 	admin(http.StatusOK, "GET", "/v1/admin/clients", nil)
-	static2 := laptop.lease(t, "both")["EXAMPLE_TOKEN"]
+	verb(0, "", "secret", "status", "-dir", dir)
+	if err := json.Unmarshal(api(http.StatusOK, "POST", "/v1/leases", map[string]any{"scope": "both", "envs": []string{"EXAMPLE_TOKEN"}}), &lease); err != nil {
+		t.Fatal(err)
+	}
+	static2 := lease.Tokens[0].Token
 	tokens = append(tokens, static2)
-	if code := send("GET", itemsURL, "Bearer "+static2); code != http.StatusOK {
+	if code := send("GET", itemsURL, "Authorization", "Bearer "+static2); code != http.StatusOK {
 		t.Fatalf("after replace: status %d", code)
 	}
 	if got, _ := up.lastAuth(); got != "Bearer "+rotCanary {
 		t.Fatal("after replace: upstream did not get the new value")
 	}
+	api(http.StatusOK, "DELETE", "/v1/leases/"+lease.Lease, nil)
 
 	client.CloseIdleConnections()
 	if code := s.stop(); code != 0 {
@@ -242,6 +398,10 @@ func TestSecretNeverLeaks(t *testing.T) {
 			t.Errorf("audit log lacks %s", want)
 		}
 	}
+	// The hot replacement went through state.Diff to a real audit line.
+	if !auditHasDiff(t, auditText, "secret", "~ secret example-token value=changed") {
+		t.Errorf("audit log has no secret event with the diff of the replaced value")
+	}
 	if out := s.io.out.String(); out != "" {
 		t.Errorf("serve wrote to stdout: %q", out)
 	}
@@ -252,23 +412,65 @@ func TestSecretNeverLeaks(t *testing.T) {
 		t.Fatal("serve logged the peer's ALPN text")
 	}
 	logs = append(logs, s.io.errb.String(), auditText, s.io.out.String())
-	for i, text := range logs {
-		for _, v := range append(secrets, tokens...) {
-			if strings.Contains(text, v) {
-				t.Errorf("log or output %d carries %q:\n%s", i, v, text)
-			}
-		}
+
+	values = append(values, ex.values()...)
+	if len(ex.values()) < 2 {
+		t.Fatal("the token endpoint was never called")
 	}
-	for i, text := range responses {
-		for _, v := range secrets {
-			if strings.Contains(text, v) {
-				t.Errorf("response %d carries %q:\n%s", i, v, text)
+	// The store and its backups hold everything, encrypted: no needle in
+	// clear.
+	stored := []string{readFile(t, filepath.Join(dir, "store.enc"))}
+	backups, err := filepath.Glob(filepath.Join(dir, "backup", "*"))
+	if err != nil || len(backups) == 0 {
+		t.Fatalf("no backups: %v", err)
+	}
+	for _, p := range backups {
+		stored = append(stored, readFile(t, p))
+	}
+	for _, c := range []struct {
+		what    string
+		texts   []string
+		needles []string
+	}{
+		{"log or output", logs, slices.Concat(values, []string{proxySecret}, tokens)},
+		{"response", responses, append(slices.Clone(values), proxySecret)},
+		{"client file", clientFiles, values},
+		{"Codex home", []string{rep.CodexAuth}, append(slices.Clone(values), proxySecret)},
+		{"store file", stored, append(slices.Clone(values), proxySecret)},
+	} {
+		for i, text := range c.texts {
+			for _, v := range c.needles {
+				if v == "" {
+					t.Fatalf("%s needle is empty", c.what)
+				}
+				if strings.Contains(text, v) {
+					t.Errorf("%s %d carries %q:\n%s", c.what, i, v, text)
+				}
 			}
 		}
 	}
 	if got := stdLog.String(); got != "" {
 		t.Errorf("the standard log package was written to:\n%s", got)
 	}
+}
+
+// auditHasDiff reports whether an audit line of event ev has want as a
+// line of its diff.
+func auditHasDiff(t *testing.T, auditText, ev, want string) bool {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(auditText), "\n") {
+		var e struct {
+			Event string `json:"event"`
+			Diff  string `json:"diff"`
+		}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("audit line %q: %v", line, err)
+		}
+		if e.Event == ev && slices.Contains(strings.Split(e.Diff, "\n"), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // caKeyNeedles are the private keys of the credenza CA and the proxy CA
