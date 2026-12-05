@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,12 +120,12 @@ func TestProxyAuthIPv6Zone(t *testing.T) {
 		Header:     http.Header{"Proxy-Authorization": {basic("laptop", h.proxySecret("laptop"))}},
 		RemoteAddr: "[2001:db8::1%en0]:5000",
 	}
-	name, _, ok := h.handler.authenticate(r)
+	name, _, _, ok := h.handler.authenticate(r)
 	if !ok || name != "laptop" {
 		t.Fatalf("authenticate from a zoned address = %q, %v; want laptop, true", name, ok)
 	}
 	r.RemoteAddr = "[fe80::1%en0]:5000"
-	if _, _, ok := h.handler.authenticate(r); ok {
+	if _, _, _, ok := h.handler.authenticate(r); ok {
 		t.Fatal("authenticate from outside From succeeded")
 	}
 	if a, ok := remoteAddr("[::ffff:192.0.2.7]:1"); !ok || a != netip.MustParseAddr("192.0.2.7") {
@@ -236,5 +237,86 @@ func TestClientRemoveCutsOpenTunnel(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("stream still open 1s after CloseClient")
+	}
+}
+
+// TestTunnelRechecksClient: every request in an open tunnel re-checks the
+// client's current record: proxy permission, proxy secret and From.
+func TestTunnelRechecksClient(t *testing.T) {
+	changes := map[string]func(*client.Client){
+		"secret rotated": func(c *client.Client) { c.ProxySecret = "EXAMPLE-NOT-A-SECRET-2" },
+		"proxy removed":  func(c *client.Client) { c.Perms = nil },
+		"from narrowed":  func(c *client.Client) { c.From = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")} },
+		"removed":        nil,
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			tc, err := h.tunnelAs("laptop", "api.github.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tc.Close()
+			br := bufio.NewReader(tc)
+			get := func() *http.Response {
+				t.Helper()
+				io.WriteString(tc, "GET /repos/example/app/pulls HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token "+h.ghTok+"\r\n\r\n")
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				return resp
+			}
+			if resp := get(); resp.StatusCode != http.StatusOK {
+				t.Fatalf("first request: status %d", resp.StatusCode)
+			}
+			if change == nil {
+				h.clientsMu.Lock()
+				delete(h.clients, "laptop")
+				h.clientsMu.Unlock()
+			} else {
+				h.setClient("laptop", change)
+			}
+			resp := get()
+			if resp.StatusCode != http.StatusForbidden || !resp.Close {
+				t.Fatalf("request after the change: status %d close %v, want 403 and close", resp.StatusCode, resp.Close)
+			}
+			if e := h.lastAudit(); e.Reason != "client" || e.Client != "laptop" {
+				t.Errorf("audit %+v", e)
+			}
+			if n := h.hitCount(); n != 1 {
+				t.Errorf("upstream hit %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// TestConnectRechecksAfterPromote: a record that changes between the
+// authentication and the quota move ends the CONNECT without a tunnel.
+func TestConnectRechecksAfterPromote(t *testing.T) {
+	var calls int
+	var mu sync.Mutex
+	h := newHarness(t, func(cfg *Config) {
+		lookup := cfg.Client
+		cfg.Client = func(name string) (client.Client, bool) {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			if n > 1 {
+				return client.Client{}, false // removed right after the first check
+			}
+			return lookup(name)
+		}
+	})
+	_, br, resp := h.rawConnect("api.github.com:443", "")
+	if resp.StatusCode != http.StatusProxyAuthRequired || !resp.Close {
+		t.Fatalf("status %d close %v, want 407 and close", resp.StatusCode, resp.Close)
+	}
+	io.Copy(io.Discard, resp.Body)
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Errorf("read after the 407: %v, want EOF", err)
 	}
 }

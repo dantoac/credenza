@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -97,7 +98,7 @@ func NewServer(addr string, h http.Handler, errLog *log.Logger) *http.Server {
 
 // Deny reasons written to the audit log and to deny bodies.
 const (
-	reasonClient       = "client" // a failed Proxy-Authorization: counted, not audited
+	reasonClient       = "client" // a failed Proxy-Authorization: counted, not audited; audited in a tunnel whose client record changed
 	reasonNotConnect   = "not-connect"
 	reasonConnLimit    = "conn-limit"   // counted at accept, never answered; audited with a 429 over a client's quota
 	reasonRateLimited  = "rate-limited" // a deny over its client's rate: the first audited, the rest counted
@@ -215,7 +216,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // serveConnect answers the CONNECT r on its hijacked connection. Every
 // answer but the 407 and the 200 closes the connection.
 func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn, br *bufio.Reader, r *http.Request) {
-	name, c, ok := h.authenticate(r)
+	name, secret, c, ok := h.authenticate(r)
 	for !ok {
 		// The connection stays unauthenticated, within the
 		// unauthenticated lifetime the listener enforces.
@@ -235,7 +236,7 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 		}
 		next.RemoteAddr = r.RemoteAddr
 		r, br = next, nbr
-		name, c, ok = h.authenticate(r)
+		name, secret, c, ok = h.authenticate(r)
 	}
 	ev := audit.Event{Event: "proxy", Method: r.Method, Client: name, Addr: lc.addr.String()}
 	host, port, err := net.SplitHostPort(r.Host)
@@ -253,6 +254,14 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 		writeDeny(conn, http.StatusTooManyRequests, reasonConnLimit)
 		return
 	}
+	// The record may have changed since the check above, before the
+	// connection was counted where CloseClient finds it: check again.
+	if _, ok := h.checkClient(name, secret, lc.addr); !ok {
+		h.count(reasonClient)
+		writeResponse(conn, http.StatusProxyAuthRequired, "credenza: proxy authentication required",
+			"Proxy-Authenticate: Basic realm=\"credenza\"\r\n", true)
+		return
+	}
 	if port != "443" || !policy.ValidHost(host) {
 		h.audit(ev, reasonPort)
 		writeDeny(conn, http.StatusForbidden, reasonPort)
@@ -268,7 +277,7 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 		h.audit(ev, reasonTLS)
 		return
 	}
-	h.serveTunnel(tc, host, name, ev.Addr)
+	h.serveTunnel(tc, host, name, secret, lc.addr)
 }
 
 // readConnect reads the next request head on a hijacked outer connection,
@@ -348,10 +357,10 @@ func (h *Handler) handshake(ctx context.Context, conn net.Conn, buffered *bufio.
 }
 
 // serveTunnel serves the requests of one decrypted tunnel until it closes.
-func (h *Handler) serveTunnel(tc *tls.Conn, host, client, addr string) {
+func (h *Handler) serveTunnel(tc *tls.Conn, host, client, secret string, addr netip.Addr) {
 	ln := newOneConnListener(tc)
 	srv := &http.Server{
-		Handler:           &tunnel{h: h, host: host, client: client, addr: addr},
+		Handler:           &tunnel{h: h, host: host, client: client, secret: secret, addr: addr},
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    maxHeaderBytes,
@@ -366,18 +375,27 @@ func (h *Handler) serveTunnel(tc *tls.Conn, host, client, addr string) {
 }
 
 // tunnel handles the requests inside one CONNECT tunnel to host, opened
-// by client from addr. The server calls it for one request at a time.
+// by client from addr with its proxy secret. The server calls it for one
+// request at a time.
 type tunnel struct {
 	h      *Handler
 	host   string
 	client string
-	addr   string
+	secret string
+	addr   netip.Addr
 	denies int
 }
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Client: t.client, Addr: t.addr}
+	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: r.URL.Path, Client: t.client, Addr: t.addr.String()}
+	rec, ok := h.checkClient(t.client, t.secret, t.addr)
+	if !ok {
+		// The client's record no longer admits this tunnel: end it.
+		w.Header().Set("Connection", "close")
+		t.deny(w, ev, reasonClient)
+		return
+	}
 	if !strings.EqualFold(stripPort(r.Host), t.host) {
 		t.deny(w, ev, reasonHostMismatch)
 		return
@@ -407,7 +425,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Lease, ev.Scope, ev.Secret = scope.Lease, scope.ScopeName, scope.Secret
-	if !t.presents(scope) {
+	if !t.presents(rec, scope) {
 		t.deny(w, ev, reasonPresenter)
 		return
 	}
@@ -451,15 +469,11 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.rp.ServeHTTP(w, r.WithContext(context.WithValue(ctx, forwardKey{}, fw)))
 }
 
-// presents reports whether the tunnel's client may present a token of
-// scope: it is one of the lease's presenters and its current record
-// accepts the lease's owner.
-func (t *tunnel) presents(scope token.Scope) bool {
-	if !slices.Contains(scope.Presenters, t.client) {
-		return false
-	}
-	c, ok := t.h.cfg.Client(t.client)
-	return ok && c.Accepts(scope.Owner, t.client)
+// presents reports whether the tunnel's client, whose current record is
+// rec, may present a token of scope: it is one of the lease's presenters
+// and rec accepts the lease's owner.
+func (t *tunnel) presents(rec client.Client, scope token.Scope) bool {
+	return slices.Contains(scope.Presenters, t.client) && rec.Accepts(scope.Owner, t.client)
 }
 
 // deny answers 403 for a denied request inside the tunnel.

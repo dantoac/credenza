@@ -33,7 +33,7 @@ const (
 // Listener wraps the proxy's TCP listener. Accept closes a connection at
 // once, before reading a byte, when it would pass MaxConns in total,
 // MaxUnauth unauthenticated or MaxUnauthPerIP unauthenticated from one
-// address (counted as conn-limit). A new connection is unauthenticated
+// address, or one IPv6 /64 (counted as conn-limit). A new connection is unauthenticated
 // until a CONNECT on it passes Proxy-Authorization; then it moves to its
 // client's quota. One still unauthenticated after the unauthenticated
 // lifetime is closed. A hijacked tunnel holds its slot until it closes.
@@ -69,25 +69,26 @@ type connTable struct {
 	mu          sync.Mutex
 	total       int
 	unauth      int
-	unauthPerIP map[netip.Addr]int
+	unauthPerIP map[netip.Prefix]int
 	byClient    map[string]map[*limitConn]struct{}
 }
 
 func newConnTable() *connTable {
-	return &connTable{unauthPerIP: map[netip.Addr]int{}, byClient: map[string]map[*limitConn]struct{}{}}
+	return &connTable{unauthPerIP: map[netip.Prefix]int{}, byClient: map[string]map[*limitConn]struct{}{}}
 }
 
 // acquire takes a total and an unauthenticated slot for a new connection
-// from addr.
+// from addr; the per-address count is per unauthKey.
 func (t *connTable) acquire(addr netip.Addr, cfg Config) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.total >= cfg.MaxConns || t.unauth >= cfg.MaxUnauth || t.unauthPerIP[addr] >= cfg.MaxUnauthPerIP {
+	key := unauthKey(addr)
+	if t.total >= cfg.MaxConns || t.unauth >= cfg.MaxUnauth || t.unauthPerIP[key] >= cfg.MaxUnauthPerIP {
 		return false
 	}
 	t.total++
 	t.unauth++
-	t.unauthPerIP[addr]++
+	t.unauthPerIP[key]++
 	return true
 }
 
@@ -128,10 +129,21 @@ func (t *connTable) release(c *limitConn) {
 
 // dropUnauth frees one unauthenticated slot of addr. t.mu must be held.
 func (t *connTable) dropUnauth(addr netip.Addr) {
+	key := unauthKey(addr)
 	t.unauth--
-	if t.unauthPerIP[addr]--; t.unauthPerIP[addr] <= 0 {
-		delete(t.unauthPerIP, addr)
+	if t.unauthPerIP[key]--; t.unauthPerIP[key] <= 0 {
+		delete(t.unauthPerIP, key)
 	}
+}
+
+// unauthKey is what MaxUnauthPerIP counts: the address for IPv4, its /64
+// for IPv6, since one host commonly holds a whole /64.
+func unauthKey(a netip.Addr) netip.Prefix {
+	if a.Is4() {
+		return netip.PrefixFrom(a, 32)
+	}
+	p, _ := a.Prefix(64)
+	return p
 }
 
 // closeClient closes every open connection of client name.

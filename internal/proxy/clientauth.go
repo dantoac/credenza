@@ -35,30 +35,46 @@ func parseProxyAuth(v string) (name, secret string, ok bool) {
 }
 
 // authenticate checks the Proxy-Authorization of a CONNECT: one header,
-// naming a current client that holds the proxy permission, with its proxy
-// secret (compared in constant time), from an address its From allows. It
-// returns the client's name and record.
-func (h *Handler) authenticate(r *http.Request) (string, client.Client, bool) {
+// naming a client whose current record passes checkClient. It returns the
+// client's name, the secret presented and the record.
+func (h *Handler) authenticate(r *http.Request) (string, string, client.Client, bool) {
 	vals := r.Header.Values("Proxy-Authorization")
 	if len(vals) != 1 {
-		return "", client.Client{}, false
+		return "", "", client.Client{}, false
 	}
 	name, secret, ok := parseProxyAuth(vals[0])
 	if !ok {
-		return "", client.Client{}, false
-	}
-	c, ok := h.cfg.Client(name)
-	if !ok || !c.Has(client.Proxy) || c.ProxySecret == "" {
-		return "", client.Client{}, false
-	}
-	if subtle.ConstantTimeCompare([]byte(secret), []byte(c.ProxySecret)) != 1 {
-		return "", client.Client{}, false
+		return "", "", client.Client{}, false
 	}
 	addr, ok := remoteAddr(r.RemoteAddr)
-	if !ok || !c.AllowsAddr(addr) {
-		return "", client.Client{}, false
+	if !ok {
+		return "", "", client.Client{}, false
 	}
-	return name, c, true
+	c, ok := h.checkClient(name, secret, addr)
+	if !ok {
+		return "", "", client.Client{}, false
+	}
+	return name, secret, c, true
+}
+
+// checkClient reads the current record of name and reports whether it
+// holds the proxy permission, has secret as its proxy secret (compared in
+// constant time) and allows addr. It runs at CONNECT, again once the
+// connection holds its client slot, and on every request in a tunnel, so
+// removing a client, its proxy permission, rotating its secret or
+// narrowing From applies from the next request.
+func (h *Handler) checkClient(name, secret string, addr netip.Addr) (client.Client, bool) {
+	c, ok := h.cfg.Client(name)
+	if !ok || !c.Has(client.Proxy) || c.ProxySecret == "" {
+		return client.Client{}, false
+	}
+	if subtle.ConstantTimeCompare([]byte(secret), []byte(c.ProxySecret)) != 1 {
+		return client.Client{}, false
+	}
+	if !c.AllowsAddr(addr) {
+		return client.Client{}, false
+	}
+	return c, true
 }
 
 // remoteAddr returns the IP of a remote "host:port" address without IPv4

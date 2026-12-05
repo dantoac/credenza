@@ -614,3 +614,25 @@ func TestAuditLimiterKey(t *testing.T) {
 		}
 	}
 }
+
+// TestUnauthPerIPv6Prefix: unauthenticated connections are counted per
+// address for IPv4 and per /64 for IPv6.
+func TestUnauthPerIPv6Prefix(t *testing.T) {
+	tab := newConnTable()
+	cfg := Config{MaxConns: 10, MaxUnauth: 10, MaxUnauthPerIP: 1}
+	steps := []struct {
+		addr string
+		want bool
+	}{
+		{"2001:db8::1", true},
+		{"2001:db8::2", false}, // same /64
+		{"2001:db8:0:1::1", true},
+		{"192.0.2.1", true},
+		{"192.0.2.2", true},
+	}
+	for _, s := range steps {
+		if got := tab.acquire(netip.MustParseAddr(s.addr), cfg); got != s.want {
+			t.Errorf("acquire(%s) = %v, want %v", s.addr, got, s.want)
+		}
+	}
+}
