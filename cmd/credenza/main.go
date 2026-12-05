@@ -44,7 +44,7 @@ const (
 
 const defaultDir = "/srv/credenza"
 
-const usageLine = "credenza init | secret add|rm|list | scope set|rm|list|show | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | serve | migrate | enroll | run | version [-dir <dir>]"
+const usageLine = "credenza init | secret add|rm|list|status | profile add|rm|list|show | scope set|rm|list|show | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | serve | migrate | enroll | run | version [-dir <dir>]"
 
 func main() {
 	// Installed before any prompt, so Ctrl-C at a prompt restores echo
@@ -98,6 +98,8 @@ func run(ctx context.Context, args []string, e env) int {
 		return c.serve(rest)
 	case "scope":
 		return c.scope(rest)
+	case "profile":
+		return c.profile(rest)
 	case "client":
 		return c.client(rest)
 	case "migrate":

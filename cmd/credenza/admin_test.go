@@ -546,6 +546,10 @@ func TestUsage(t *testing.T) {
 		{"secret", "add", "example-app"},
 		{"secret", "add", "-host", "api.example.com", "-header", "Cookie", "example-app"},
 		{"secret", "rm"},
+		{"secret", "status", "extra"},
+		{"profile"},
+		{"profile", "frob"},
+		{"profile", "list", "extra"},
 		{"scope"},
 		{"scope", "frob"},
 		{"scope", "set"},
@@ -628,6 +632,12 @@ func TestSecretAddNeedsServe(t *testing.T) {
 		{"secret", "add", "-dir", dir, "-host", "api.example.com", "example-token"},
 		{"secret", "rm", "-dir", dir, "example-token"},
 		{"secret", "list", "-dir", dir},
+		{"secret", "status", "-dir", dir},
+		{"secret", "add", "-dir", dir, "-import", "codex-auth", "-host", "api.example.com", "codex"},
+		{"profile", "add", "-dir", dir, "example-oauth"},
+		{"profile", "rm", "-dir", dir, "example-oauth"},
+		{"profile", "list", "-dir", dir},
+		{"profile", "show", "-dir", dir, "example-oauth"},
 		{"scope", "set", "-dir", dir, "laptop-dev"},
 		{"scope", "rm", "-dir", dir, "laptop-dev"},
 		{"scope", "list", "-dir", dir},
@@ -781,9 +791,9 @@ func TestSecretListNoValues(t *testing.T) {
 		t.Fatalf("stdout %q, want a header and two secrets", out)
 	}
 	for i, want := range [][]string{
-		{"NAME", "TYPE", "HOSTS", "HEADER"},
-		{"example-oauth", "refresh", "api.example.com", "Authorization"},
-		{"example-token", "static", "api.example.com,example.com", "Authorization"},
+		{"NAME", "TYPE", "PROFILE", "HOSTS", "HEADER", "META"},
+		{"example-oauth", "refresh", "example-oauth", "api.example.com", "Authorization", "-"},
+		{"example-token", "static", "-", "api.example.com,example.com", "Authorization", "-"},
 	} {
 		if got := strings.Fields(lines[i]); !slices.Equal(got, want) {
 			t.Fatalf("line %d %q, want %q", i, got, want)
