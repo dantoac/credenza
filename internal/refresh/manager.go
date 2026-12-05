@@ -142,6 +142,13 @@ type Manager struct {
 
 	mu     sync.Mutex
 	states map[string]*secretState
+	// closed is set by Close: no renewal starts after it. Changed only
+	// with mu held.
+	closed bool
+	// flights counts the renewals in progress, Rotate and audit included.
+	// Add is called only with mu held and closed false, so no Add follows
+	// the Wait in Close.
+	flights sync.WaitGroup
 
 	// waits counts the callers that waited on a renewal; tests read it.
 	waits atomic.Int64
@@ -287,6 +294,11 @@ func (m *Manager) token(ctx context.Context, name string) (string, error, bool) 
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
 		return "", err, false
+	}
+	// A closed Manager starts no renewal.
+	if m.closed {
+		m.mu.Unlock()
+		return "", ErrUnavailable, false
 	}
 	trigger := "request"
 	if st.stale {
@@ -460,7 +472,7 @@ func (m *Manager) pass(ctx context.Context) {
 				trigger = "maintenance"
 			}
 		}
-		if trigger == "" {
+		if trigger == "" || m.closed {
 			m.mu.Unlock()
 			continue
 		}
@@ -524,12 +536,40 @@ func (st *secretState) spent() bool {
 	return st.held == nil && st.burned != "" && st.burned == st.refresh
 }
 
-// start begins a renewal of name in its own goroutine. m.mu must be held.
+// start begins a renewal of name in its own goroutine. m.mu must be held
+// and m.closed false.
 func (m *Manager) start(name string, st *secretState, e Entry, trigger string) *flight {
 	f := &flight{done: make(chan struct{})}
 	st.flight = f
-	go m.renew(st, f, job{name: name, refresh: st.refresh, trigger: trigger, profile: e.Profile, held: st.held, gen: st.gen})
+	m.flights.Add(1)
+	go func() {
+		defer m.flights.Done()
+		m.renew(st, f, job{name: name, refresh: st.refresh, trigger: trigger, profile: e.Profile, held: st.held, gen: st.gen})
+	}()
 	return f
+}
+
+// Close stops new renewals and waits for the ones in progress to finish:
+// their Exchange, their Rotate and their audit event. Call it when serve
+// stops, after the requests that use the Manager have returned and
+// before the audit log closes, so a refresh token the endpoint has seen
+// is not lost with its rotation unwritten. The wait is bounded by the
+// Exchange timeout plus one Rotate. After Close, Token and Status keep
+// working, a Token that would start a renewal returns ErrUnavailable, and
+// the background pass starts none. Calling Close again returns once the
+// renewals in progress are done.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	m.flights.Wait()
+}
+
+// closing reports whether Close has been called; tests read it.
+func (m *Manager) closing() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
 }
 
 // renew runs one renewal: Exchange (unless a result is held), then

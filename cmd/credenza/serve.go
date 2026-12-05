@@ -300,10 +300,14 @@ wait:
 	drainCancel()
 	apiSrv.Close()
 	wg.Wait()
+	// A renewal in progress may have sent the refresh token already: wait
+	// for its rotation to reach the store, and for its audit line, before
+	// the log closes. No renewal starts after this.
+	renewer.Close()
 	// The API requests have returned, unless drainTimeout cut them, and
-	// the renewer loop has returned. Hijacked tunnels, proxy requests and
-	// renewals the refresh Manager started in its own goroutines may
-	// still write to the log; those writes fail once it is closed.
+	// the renewer loop and its renewals have returned. Hijacked tunnels
+	// and proxy requests may still write to the log; those writes fail
+	// once it is closed.
 	if err := auditLog.Close(); err != nil && serveErr == nil {
 		serveErr = fmt.Errorf("close audit log: %w", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1302,4 +1303,96 @@ func TestRetryAdmissionHonorsCancel(t *testing.T) {
 	if n := e.calls(); n != 1 {
 		t.Fatalf("Exchange calls = %d, want 1: a cancelled caller started a renewal", n)
 	}
+}
+
+// TestCloseWaitsForRotation holds an Exchange that rotates the refresh
+// token, starts Close, and checks that Close returns only after the
+// rotation was stored, that the waiting caller still gets its token, and
+// that no renewal starts once Close has begun.
+func TestCloseWaitsForRotation(t *testing.T) {
+	e := newEnv()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if n == 1 {
+			close(entered)
+			<-release
+		}
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: fmt.Sprintf("EXAMPLE-REFRESH-%d", n+1), Expires: now.Add(time.Hour)}, nil
+	}
+	closed := make(chan struct{})
+	var closedAtRotate atomic.Bool
+	cfg := e.config()
+	rotate := cfg.Rotate
+	cfg.Rotate = func(name, old, new string) error {
+		select {
+		case <-closed:
+			closedAtRotate.Store(true)
+		default:
+		}
+		return rotate(name, old, new)
+	}
+	m := New(cfg)
+	got := make(chan string, 1)
+	go func() {
+		tok, err := m.Token(context.Background(), secretName)
+		if err != nil {
+			t.Errorf("Token: %v", err)
+		}
+		got <- tok
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exchange never called")
+	}
+	go func() {
+		m.Close()
+		close(closed)
+	}()
+	// Wait until Close has begun: from then on no renewal starts.
+	deadline := time.Now().Add(5 * time.Second)
+	for !m.closing() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close never began")
+		}
+		runtime.Gosched()
+	}
+	if _, err := m.Token(context.Background(), "example-other"); !errors.Is(err, ErrNoSecret) {
+		t.Fatalf("Token of an unknown secret after Close = %v, want ErrNoSecret", err)
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the Exchange was held")
+	default:
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the renewal finished")
+	}
+	if closedAtRotate.Load() {
+		t.Fatal("Close returned before Rotate ran")
+	}
+	e.mu.Lock()
+	rotations := append([][3]string(nil), e.rotations...)
+	stored := e.secrets[secretName].RefreshToken
+	e.mu.Unlock()
+	if len(rotations) != 1 || rotations[0] != [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"} || stored != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("rotations %v, stored %q; want one rotation to EXAMPLE-REFRESH-2", rotations, stored)
+	}
+	if tok := <-got; tok != "EXAMPLE-ACCESS-1" {
+		t.Fatalf("waiting caller got %q, want EXAMPLE-ACCESS-1", tok)
+	}
+	// After Close, a secret that needs a renewal gets ErrUnavailable and
+	// nothing is sent to the endpoint.
+	m.Stale(secretName, "EXAMPLE-ACCESS-1")
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after Close = %v, want ErrUnavailable", err)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	m.Close() // a second Close returns at once
 }
