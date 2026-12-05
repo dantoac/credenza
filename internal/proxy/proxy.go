@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
@@ -120,6 +121,9 @@ const (
 	reasonForbidden    = "forbidden-path" // a deny path of the secret
 	reasonScope        = "scope"
 	reasonSecret       = "secret"
+
+	// reasonWebSocket is the reason of an allowed WebSocket opening.
+	reasonWebSocket = "websocket"
 )
 
 // Handler is the proxy: it serves CONNECT itself and denies every
@@ -375,18 +379,25 @@ func (h *Handler) handshake(ctx context.Context, conn net.Conn, buffered *bufio.
 	return tc, nil
 }
 
-// serveTunnel serves the requests of one decrypted tunnel until it closes.
+// serveTunnel serves the requests of one decrypted tunnel until it
+// closes. A tunnel hijacked by a WebSocket opening is served until the
+// handler that hijacked it returns, so the caller does not close the
+// outer connection under it.
 func (h *Handler) serveTunnel(tc *tls.Conn, host, client, secret string, addr netip.Addr) {
 	ln := newOneConnListener(tc)
+	t := &tunnel{h: h, host: host, client: client, secret: secret, addr: addr, ln: ln}
 	srv := &http.Server{
-		Handler:           &tunnel{h: h, host: host, client: client, secret: secret, addr: addr},
+		Handler:           t,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          h.cfg.ErrorLog,
 		ConnState: func(_ net.Conn, s http.ConnState) {
-			if s == http.StateClosed || s == http.StateHijacked {
+			switch s {
+			case http.StateClosed:
 				ln.Close()
+			case http.StateHijacked:
+				t.hijacked.Store(true) // ServeHTTP closes ln when done
 			}
 		},
 	}
@@ -397,12 +408,14 @@ func (h *Handler) serveTunnel(tc *tls.Conn, host, client, secret string, addr ne
 // by client from addr with its proxy secret. The server calls it for one
 // request at a time.
 type tunnel struct {
-	h      *Handler
-	host   string
-	client string
-	secret string
-	addr   netip.Addr
-	denies int
+	h        *Handler
+	host     string
+	client   string
+	secret   string
+	addr     netip.Addr
+	denies   int
+	ln       *oneConnListener
+	hijacked atomic.Bool // set when the server hands the conn to a hijacker
 }
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -424,7 +437,11 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonHostMismatch)
 		return
 	}
-	if isUpgrade(r.Header) {
+	// Only a WebSocket opening may upgrade; it goes through every check
+	// below like any other request, credential rewrite included.
+	kind, upgrade := upgradeKind(r.Header)
+	websocket := upgrade && kind == "websocket" && r.Method == http.MethodGet
+	if upgrade && !websocket {
 		t.deny(w, ev, reasonUpgrade)
 		return
 	}
@@ -483,6 +500,9 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Decision = "allow"
+	if websocket {
+		ev.Reason = reasonWebSocket
+	}
 	if err := h.cfg.Audit.Write(ev); err != nil {
 		h.cfg.ErrorLog.Printf("credenza: proxy: audit log write failed, request not forwarded: %v", err)
 		http.Error(w, "credenza: audit log unavailable", http.StatusServiceUnavailable)
@@ -497,6 +517,8 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// expired, so a renewed lease keeps a long stream open and a lapsed
 	// one ends it within serve's prune interval. The inner server has no
 	// timeouts, so without this a streamed response would outlive both.
+	// For a WebSocket, ReverseProxy closes the upstream connection when ctx
+	// ends, which ends its copy and closes the tunnel.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	go func() {
@@ -507,6 +529,10 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	h.rp.ServeHTTP(w, r.WithContext(context.WithValue(ctx, forwardKey{}, fw)))
+	if t.hijacked.Load() {
+		// ReverseProxy hijacked the conn for a 101 and has closed it.
+		t.ln.Close()
+	}
 }
 
 // presents reports whether the tunnel's client, whose current record is
@@ -665,6 +691,11 @@ func (h *Handler) scrubResponse(resp *http.Response) error {
 		return nil
 	}
 	h.scrubHeader(resp.Header, fw)
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		// The body is the upgraded connection: ReverseProxy needs it
+		// writable, and a 101 has no trailers.
+		return nil
+	}
 	// The transport fills resp.Trailer when the body is closed, and
 	// ReverseProxy copies it right after closing the body.
 	resp.Body = &trailerScrubber{ReadCloser: resp.Body, close: func() { h.scrubHeader(resp.Trailer, fw) }}
@@ -771,20 +802,33 @@ func (h *Handler) count(reason string) {
 	}
 }
 
-// isUpgrade reports whether h asks for a protocol upgrade: an Upgrade
-// header, or "upgrade" among the Connection tokens.
-func isUpgrade(h http.Header) bool {
-	if len(h.Values("Upgrade")) > 0 {
-		return true
+// upgradeKind reports whether h asks for a protocol upgrade (an Upgrade
+// header, or "upgrade" among the Connection tokens) and, if so, the
+// protocol asked for, in lower case. The protocol is "" unless Upgrade
+// names exactly one protocol and Connection carries "upgrade", the only
+// form ReverseProxy forwards as an upgrade.
+func upgradeKind(h http.Header) (string, bool) {
+	var protos []string
+	for _, v := range h.Values("Upgrade") {
+		for p := range strings.SplitSeq(v, ",") {
+			protos = append(protos, strings.TrimSpace(p))
+		}
 	}
+	conn := false
 	for _, v := range h.Values("Connection") {
 		for tok := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
-				return true
+				conn = true
 			}
 		}
 	}
-	return false
+	if len(protos) == 0 && !conn {
+		return "", false
+	}
+	if len(protos) != 1 || !conn {
+		return "", true
+	}
+	return strings.ToLower(protos[0]), true
 }
 
 func stripPort(hostport string) string {

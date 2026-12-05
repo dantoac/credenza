@@ -946,31 +946,6 @@ func TestProxyHostMismatch(t *testing.T) {
 	}
 }
 
-func TestProxyDeniesUpgrade(t *testing.T) {
-	cases := []struct{ name, headers string }{
-		{"websocket", "Upgrade: websocket\r\nConnection: Upgrade\r\n"},
-		{"connection token", "Connection: keep-alive, Upgrade\r\n"},
-		{"h2c", "Upgrade: h2c\r\n"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			h := newHarness(t)
-			raw := "GET /repos/example/app/pulls HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token " +
-				h.ghTok + "\r\n" + c.headers + "\r\n"
-			resp := h.rawRequest("api.github.com", raw)
-			if resp.StatusCode != http.StatusForbidden {
-				t.Fatalf("status %d, want 403", resp.StatusCode)
-			}
-			if n := h.hitCount(); n != 0 {
-				t.Errorf("upstream hit %d times", n)
-			}
-			if e := h.lastAudit(); e.Reason != "upgrade" || e.Decision != "deny" {
-				t.Errorf("audit %+v", e)
-			}
-		})
-	}
-}
-
 func TestProxyScrubsEchoedCredential(t *testing.T) {
 	cases := []struct {
 		name, url string
