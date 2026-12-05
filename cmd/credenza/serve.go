@@ -106,7 +106,11 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 		}
 	}
 	if f.unlockHint == "" {
-		f.unlockHint = strings.Join(append([]string{"credenza", "serve"}, args...), " ")
+		words := []string{"credenza", "serve"}
+		for _, a := range args {
+			words = append(words, shellQuote(a))
+		}
+		f.unlockHint = strings.Join(words, " ")
 	}
 	return f, exitOK, true
 }
@@ -324,7 +328,7 @@ func (s stdlibSink) Write(p []byte) (int, error) {
 // identityKey returns the server's Ed25519 identity key from the store.
 func identityKey(d *store.Data) (ed25519.PrivateKey, error) {
 	if d.Identity == nil {
-		return nil, errors.New("no server identity in store; run credenza migrate")
+		return nil, errors.New("no server identity in store (a store made by credenza init has one)")
 	}
 	block, _ := pem.Decode([]byte(d.Identity.KeyPEM))
 	if block == nil || block.Type != "PRIVATE KEY" {
@@ -467,4 +471,13 @@ func serving(path string) bool {
 	}
 	conn.Close()
 	return true
+}
+
+// shellQuote returns s as one POSIX shell word: unchanged when it holds
+// only characters no shell treats specially, else in single quotes.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
