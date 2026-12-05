@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/dantoac/credenza/internal/apiclient"
@@ -125,9 +124,12 @@ func checkConfigTarget(path string, force bool) error {
 }
 
 // notApproved is enroll's error when the wait ends by its timeout. err
-// is WaitApproved's, which may name the network failure of the last
-// attempt after context.DeadlineExceeded.
+// is WaitApproved's, which may carry the network failure of the last
+// attempt.
 func notApproved(err error) error {
-	last := strings.TrimPrefix(err.Error(), context.DeadlineExceeded.Error())
-	return fmt.Errorf("not approved within %v%s; run credenza enroll again", enrollTimeout, last)
+	var ended *apiclient.WaitEndedError
+	if errors.As(err, &ended) && ended.Last != nil {
+		return fmt.Errorf("not approved within %v; last attempt: %w; run credenza enroll again", enrollTimeout, ended.Last)
+	}
+	return fmt.Errorf("not approved within %v; run credenza enroll again", enrollTimeout)
 }

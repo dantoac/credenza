@@ -589,8 +589,13 @@ func TestWaitApprovedSurvivesDroppedConnection(t *testing.T) {
 	})
 	cancel()
 	err = <-done
-	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "last attempt: ") {
-		t.Fatalf("WaitApproved = %v, want context.Canceled with the last attempt", err)
+	var ended *WaitEndedError
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &ended) || ended.Last == nil ||
+		!strings.Contains(ended.Last.Error(), "EOF") {
+		t.Fatalf("WaitApproved = %v, want a *WaitEndedError with context.Canceled and the last attempt", err)
+	}
+	if want := "context canceled; last attempt: " + ended.Last.Error(); err.Error() != want {
+		t.Fatalf("WaitApproved = %q, want %q", err, want)
 	}
 }
 

@@ -149,8 +149,8 @@ func (c *Client) hint() string {
 // busy answer and through network failures (a dropped connection, a
 // timeout, a credenza restarting), and returns at once any other error
 // answer, a changed server key and an approval that is not valid. When
-// ctx ends first it returns ctx's error, joined with the network failure
-// of the last attempt if that one failed.
+// ctx ends first it returns a *WaitEndedError, which matches ctx's error
+// and carries the network failure of the last attempt if that one failed.
 func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 	if every <= 0 {
 		return errors.New("WaitApproved needs a positive interval")
@@ -198,13 +198,30 @@ func (c *Client) WaitApproved(ctx context.Context, every time.Duration) error {
 	}
 }
 
-// waitEnded is WaitApproved's error when ctx ends: ctx's error, joined
-// with last, the network failure of the last attempt, when there is one.
-func waitEnded(ctx context.Context, last error) error {
-	if last != nil {
-		return fmt.Errorf("%w; last attempt: %w", ctx.Err(), last)
+// WaitEndedError is WaitApproved's error when its context ends first.
+// Err is the context's error; Last is the network failure of the last
+// attempt, or nil when that attempt got an answer.
+type WaitEndedError struct {
+	Err, Last error
+}
+
+func (e *WaitEndedError) Error() string {
+	if e.Last == nil {
+		return e.Err.Error()
 	}
-	return ctx.Err()
+	return e.Err.Error() + "; last attempt: " + e.Last.Error()
+}
+
+func (e *WaitEndedError) Unwrap() []error {
+	if e.Last == nil {
+		return []error{e.Err}
+	}
+	return []error{e.Err, e.Last}
+}
+
+// waitEnded is WaitApproved's error when ctx ends.
+func waitEnded(ctx context.Context, last error) error {
+	return &WaitEndedError{Err: ctx.Err(), Last: last}
 }
 
 // checkApproval checks what GET /v1/self sends to an approved client.

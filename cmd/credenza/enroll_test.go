@@ -272,11 +272,18 @@ func TestEnrollTimeout(t *testing.T) {
 		t.Fatalf("enrollTimeout %v is not shorter than the server's PendingTTL %v", enrollTimeout, service.PendingTTL)
 	}
 	want := fmt.Sprintf("not approved within %v; run credenza enroll again", enrollTimeout)
-	if got := notApproved(context.DeadlineExceeded).Error(); got != want {
+	if got := notApproved(&apiclient.WaitEndedError{Err: context.DeadlineExceeded}).Error(); got != want {
 		t.Fatalf("notApproved = %q, want %q", got, want)
 	}
 	last := errors.New("credenza at https://credenza-host:8443: EOF")
-	got := notApproved(fmt.Errorf("%w; last attempt: %w", context.DeadlineExceeded, last)).Error()
+	got := notApproved(&apiclient.WaitEndedError{Err: context.DeadlineExceeded, Last: last}).Error()
+	if got != fmt.Sprintf("not approved within %v; last attempt: %v; run credenza enroll again", enrollTimeout, last) {
+		t.Fatalf("notApproved = %q", got)
+	}
+	// The message takes the last attempt from the error's fields, not
+	// from its text.
+	wrapped := fmt.Errorf("wait: %w", context.DeadlineExceeded)
+	got = notApproved(&apiclient.WaitEndedError{Err: wrapped, Last: last}).Error()
 	if got != fmt.Sprintf("not approved within %v; last attempt: %v; run credenza enroll again", enrollTimeout, last) {
 		t.Fatalf("notApproved = %q", got)
 	}
