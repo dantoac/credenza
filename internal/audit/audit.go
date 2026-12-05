@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Daniel Aguayo
 // SPDX-License-Identifier: Apache-2.0
 
-// Package audit writes the broker's append-only JSON-lines audit log.
+// Package audit writes credenza's append-only JSON-lines audit log.
 //
 // An Event has no field able to hold a secret or a token value. Allow
 // events are synced to disk before Write returns; deny events are not, so
@@ -40,7 +40,7 @@ type Event struct {
 	Client   string    `json:"client,omitempty"` // proxy client name
 	Addr     string    `json:"addr,omitempty"`   // remote IP
 	Decision string    `json:"decision"`         // "allow" | "deny"
-	Reason   string    `json:"reason,omitempty"` // short code, see Task 8 and Task 9; renew: "live=<n>" on allow, "gone", "max-session" or "project" on deny; secret: "add", "replace revoked=<n>" or "rm revoked=<n>"; profile: "add", "replace revoked=<n>" or "rm"; mint: "perm", "scope", "env", "presenter" or "needs-login" on deny; policy: "sha256=<hex>" on allow, "invalid sha256=<hex>" or "failed sha256=<hex>" on deny; refresh: "trigger=<request|background|maintenance|stale> rotated=<yes|no> expires=<RFC 3339>" on allow, "needs-login <code>", "transient" or "rotate-write" on deny
+	Reason   string    `json:"reason,omitempty"` // short code of why, made by credenza from fixed words, names, counts and fingerprints, never from a value, a token or text a remote party sent; each writer lists its codes: internal/service (owner verbs, enrollment, leases: such as "add", "replace revoked=<n>", "perm", "scope", "max-session"), internal/proxy (proxy and direct: such as "token", "scope", "path", "agent-refresh", "direct-dial") and internal/refresh ("trigger=<request|background|maintenance|stale> rotated=<yes|no> expires=<RFC 3339>" on allow, "needs-login <code>", "transient" or "rotate-write" on deny)
 	Diff     string    `json:"diff,omitempty"`   // change lines joined with "\n", cut to MaxDiff bytes
 }
 
