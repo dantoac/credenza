@@ -1,0 +1,723 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package refresh
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/state"
+)
+
+const secretName = "example-secret"
+
+func testProfile() policy.Profile {
+	return policy.Profile{
+		TokenURL:   "https://auth.example.com/oauth/token",
+		ClientID:   "example-client",
+		Encoding:   "json",
+		Scheme:     "Bearer",
+		Lifetime:   []string{"expires_in"},
+		MarginText: "5m",
+	}
+}
+
+// env is the world a Manager sees in a test: a clock, the stored refresh
+// tokens, and recording fakes for Exchange, Rotate, Live and Audit.
+type env struct {
+	mu        sync.Mutex
+	now       time.Time
+	secrets   map[string]Entry
+	sent      []string // refresh tokens passed to Exchange, in order
+	rotations [][3]string
+	rotateErr []error // returned by the next Rotate calls, then nil
+	live      bool
+	events    []audit.Event
+	// exchange answers an Exchange call; the default gives
+	// EXAMPLE-ACCESS-<n>, valid one hour.
+	exchange func(n int, refreshToken string, now time.Time) (Result, error)
+}
+
+func newEnv() *env {
+	return &env{
+		now:     testNow,
+		secrets: map[string]Entry{secretName: {RefreshToken: "EXAMPLE-REFRESH-1", Profile: testProfile()}},
+		exchange: func(n int, _ string, now time.Time) (Result, error) {
+			return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour), Source: "expires_in"}, nil
+		},
+	}
+}
+
+func (e *env) Now() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.now
+}
+
+func (e *env) advance(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = e.now.Add(d)
+}
+
+func (e *env) setRefresh(tok string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	en := e.secrets[secretName]
+	en.RefreshToken = tok
+	e.secrets[secretName] = en
+}
+
+func (e *env) calls() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.sent)
+}
+
+func (e *env) audits() []audit.Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]audit.Event(nil), e.events...)
+}
+
+func (e *env) config() Config {
+	return Config{
+		Secrets: func() map[string]Entry {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			out := map[string]Entry{}
+			for k, v := range e.secrets {
+				out[k] = v
+			}
+			return out
+		},
+		Rotate: func(name, old, new string) error {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.rotations = append(e.rotations, [3]string{name, old, new})
+			if len(e.rotateErr) > 0 {
+				err := e.rotateErr[0]
+				e.rotateErr = e.rotateErr[1:]
+				if err != nil {
+					return err
+				}
+			}
+			en := e.secrets[name]
+			en.RefreshToken = new
+			e.secrets[name] = en
+			return nil
+		},
+		Live: func(string) bool {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return e.live
+		},
+		Audit: func(ev audit.Event) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.events = append(e.events, ev)
+		},
+		Exchange: func(_ context.Context, _ policy.Profile, refreshToken string, now time.Time) (Result, error) {
+			e.mu.Lock()
+			e.sent = append(e.sent, refreshToken)
+			n, fn := len(e.sent), e.exchange
+			e.mu.Unlock()
+			return fn(n, refreshToken, now)
+		},
+		Now:      e.Now,
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+}
+
+func token(t *testing.T, m *Manager) string {
+	t.Helper()
+	tok, err := m.Token(context.Background(), secretName)
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	return tok
+}
+
+func status(t *testing.T, m *Manager) Status {
+	t.Helper()
+	st, ok := m.Status(secretName)
+	if !ok {
+		t.Fatal("Status: unknown secret")
+	}
+	return st
+}
+
+// reasons returns the decision and reason of every audit event.
+func reasons(evs []audit.Event) []string {
+	var out []string
+	for _, ev := range evs {
+		out = append(out, ev.Decision+" "+ev.Reason)
+	}
+	return out
+}
+
+func TestTokenRenewsWhenMissing(t *testing.T) {
+	e := newEnv()
+	m := New(e.config())
+	if st := status(t, m); st.State != "idle" {
+		t.Fatalf("State before any Token = %q, want idle", st.State)
+	}
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-1" {
+		t.Fatalf("Token = %q, want EXAMPLE-ACCESS-1", tok)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	st := status(t, m)
+	if st.State != "ok" || !st.Expires.Equal(testNow.Add(time.Hour)) || !st.LastRefresh.Equal(testNow) {
+		t.Fatalf("Status = %+v, want ok, expiring in 1h, refreshed now", st)
+	}
+	if _, ok := m.Status("missing"); ok {
+		t.Fatal("Status of an unknown secret is known")
+	}
+	if _, err := m.Token(context.Background(), "missing"); !errors.Is(err, ErrNoSecret) {
+		t.Fatalf("Token of an unknown secret = %v, want ErrNoSecret", err)
+	}
+}
+
+func TestTokenWithinMargin(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(6 * time.Minute), Source: "expires_in"}, nil
+	}
+	m := New(e.config())
+	token(t, m)
+	token(t, m)
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls with 6 min left = %d, want 1", n)
+	}
+	e.advance(time.Minute - time.Nanosecond)
+	token(t, m)
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls just outside the margin = %d, want 1", n)
+	}
+	e.advance(time.Nanosecond) // expiry minus 5 minutes
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token within the margin = %q, want EXAMPLE-ACCESS-2", tok)
+	}
+	if n := e.calls(); n != 2 {
+		t.Fatalf("Exchange calls within the margin = %d, want 2", n)
+	}
+}
+
+func TestTokenSingleFlight(t *testing.T) {
+	e := newEnv()
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		entered <- struct{}{}
+		<-release
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	m := New(e.config())
+	const callers = 20
+	got := make(chan string, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tok, err := m.Token(context.Background(), secretName)
+			if err != nil {
+				t.Errorf("Token: %v", err)
+			}
+			got <- tok
+		}()
+	}
+	<-entered
+	// Let every caller reach the wait before the renewal ends.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(got)
+	for tok := range got {
+		if tok != "EXAMPLE-ACCESS-1" {
+			t.Fatalf("a caller got %q, want EXAMPLE-ACCESS-1", tok)
+		}
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+}
+
+func TestTokenWaiterHonorsContext(t *testing.T) {
+	e := newEnv()
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		entered <- struct{}{}
+		<-release
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	m := New(e.config())
+	first := make(chan string, 1)
+	go func() {
+		tok, _ := m.Token(context.Background(), secretName)
+		first <- tok
+	}()
+	<-entered
+	ctx, cancel := context.WithCancel(context.Background())
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := m.Token(ctx, secretName)
+		waiterErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := <-waiterErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter = %v, want context.Canceled", err)
+	}
+	close(release)
+	if tok := <-first; tok != "EXAMPLE-ACCESS-1" {
+		t.Fatalf("other caller got %q, want EXAMPLE-ACCESS-1", tok)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+}
+
+func TestRotationPersistedBeforeUse(t *testing.T) {
+	e := newEnv()
+	var rotatedBeforeReturn bool
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	cfg := e.config()
+	rotate := cfg.Rotate
+	cfg.Rotate = func(name, old, new string) error {
+		rotatedBeforeReturn = true
+		return rotate(name, old, new)
+	}
+	m := New(cfg)
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-1" || !rotatedBeforeReturn {
+		t.Fatalf("Token = %q, rotated before = %v", tok, rotatedBeforeReturn)
+	}
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	if len(e.rotations) != 1 || e.rotations[0] != want {
+		t.Fatalf("rotations = %v, want [%v]", e.rotations, want)
+	}
+	// The next renewal sends the rotated refresh token.
+	e.advance(time.Hour)
+	token(t, m)
+	if e.sent[1] != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("second renewal sent %q, want EXAMPLE-REFRESH-2", e.sent[1])
+	}
+}
+
+func TestRotateWriteFailureHoldsResult(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full")}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a failed rotate write = %v, want ErrUnavailable", err)
+	}
+	if st := status(t, m); st.State != "retrying" || st.LastError != "rotate-write" {
+		t.Fatalf("Status = %+v, want retrying with rotate-write", st)
+	}
+	e.advance(5*time.Second - time.Nanosecond)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token during the wait = %v, want ErrUnavailable", err)
+	}
+	if len(e.rotations) != 1 {
+		t.Fatalf("rotations during the wait = %d, want 1", len(e.rotations))
+	}
+	e.advance(time.Nanosecond)
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-1" {
+		t.Fatalf("Token after the write = %q, want EXAMPLE-ACCESS-1", tok)
+	}
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	if len(e.rotations) != 2 || e.rotations[1] != want {
+		t.Fatalf("rotations = %v, want a second %v", e.rotations, want)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	if st := status(t, m); st.State != "ok" {
+		t.Fatalf("State after the write = %q, want ok", st.State)
+	}
+}
+
+func TestReplaceDuringRefreshDiscardsResult(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), RefreshToken: "EXAMPLE-REFRESH-3", Expires: now.Add(time.Hour)}, nil
+	}
+	cfg := e.config()
+	rotate := cfg.Rotate
+	first := true
+	cfg.Rotate = func(name, old, new string) error {
+		if first {
+			// The owner loads another login while the renewal runs.
+			first = false
+			e.setRefresh("EXAMPLE-REFRESH-2")
+			return fmt.Errorf("secret %q: %w", name, state.ErrRotateStale)
+		}
+		return rotate(name, old, new)
+	}
+	m := New(cfg)
+	if tok, err := m.Token(context.Background(), secretName); err == nil {
+		t.Fatalf("Token with a discarded result = %q, want an error", tok)
+	}
+	if st := status(t, m); st.State != "idle" {
+		t.Fatalf("State = %q, want idle", st.State)
+	}
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("next Token = %q, want EXAMPLE-ACCESS-2", tok)
+	}
+	if got := e.sent[1]; got != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("next renewal sent %q, want EXAMPLE-REFRESH-2", got)
+	}
+}
+
+func TestPermanentErrorNeedsLoginOnce(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(int, string, time.Time) (Result, error) {
+		return Result{}, &PermanentError{Status: 400, Code: "invalid_grant"}
+	}
+	m := New(e.config())
+	for i := range 11 {
+		if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrNeedsLogin) {
+			t.Fatalf("Token call %d = %v, want ErrNeedsLogin", i, err)
+		}
+	}
+	m.pass(context.Background())
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	st := status(t, m)
+	if st.State != "needs-login" || st.LastError != "invalid_grant" {
+		t.Fatalf("Status = %+v, want needs-login with invalid_grant", st)
+	}
+	got := reasons(e.audits())
+	if len(got) != 1 || got[0] != "deny needs-login invalid_grant" {
+		t.Fatalf("audit = %q, want one deny needs-login invalid_grant", got)
+	}
+	if ev := e.audits()[0]; ev.Event != "refresh" || ev.Secret != secretName {
+		t.Fatalf("audit event = %+v, want refresh for %s", ev, secretName)
+	}
+}
+
+func TestNeedsLoginClearedByNewToken(t *testing.T) {
+	e := newEnv()
+	refuse := true
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if refuse {
+			return Result{}, &PermanentError{Status: 400, Code: "invalid_grant"}
+		}
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrNeedsLogin) {
+		t.Fatalf("Token = %v, want ErrNeedsLogin", err)
+	}
+	e.setRefresh("EXAMPLE-REFRESH-2")
+	refuse = false
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token after a new refresh token = %q, want EXAMPLE-ACCESS-2", tok)
+	}
+	if e.sent[1] != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("renewal sent %q, want EXAMPLE-REFRESH-2", e.sent[1])
+	}
+
+	refuse = true
+	e.advance(time.Hour)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrNeedsLogin) {
+		t.Fatalf("Token = %v, want ErrNeedsLogin", err)
+	}
+	m.Forget(secretName)
+	refuse = false
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-4" {
+		t.Fatalf("Token after Forget = %q, want EXAMPLE-ACCESS-4", tok)
+	}
+	if n := e.calls(); n != 4 {
+		t.Fatalf("Exchange calls = %d, want 4", n)
+	}
+}
+
+func TestTransientKeepsOldToken(t *testing.T) {
+	e := newEnv()
+	fail := false
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if fail {
+			return Result{}, errors.New("refresh endpoint unreachable")
+		}
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	m := New(e.config())
+	token(t, m)
+	fail = true
+	e.advance(56 * time.Minute) // within the margin, not expired
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-1" {
+		t.Fatalf("Token after a transient failure = %q, want EXAMPLE-ACCESS-1", tok)
+	}
+	if st := status(t, m); st.State != "retrying" || st.LastError != "transient" {
+		t.Fatalf("Status = %+v, want retrying with transient", st)
+	}
+	calls := e.calls()
+	for _, wait := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second} {
+		e.advance(wait - time.Nanosecond)
+		token(t, m)
+		if n := e.calls(); n != calls {
+			t.Fatalf("Exchange during a %v wait: %d calls, want %d", wait, n, calls)
+		}
+		e.advance(time.Nanosecond)
+		token(t, m)
+		calls++
+		if n := e.calls(); n != calls {
+			t.Fatalf("Exchange after a %v wait: %d calls, want %d", wait, n, calls)
+		}
+	}
+	// The token has expired by now; the wait keeps doubling to 5 minutes.
+	for _, wait := range []time.Duration{40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute} {
+		e.advance(wait - time.Nanosecond)
+		m.Token(context.Background(), secretName)
+		if n := e.calls(); n != calls {
+			t.Fatalf("Exchange during a %v wait: %d calls, want %d", wait, n, calls)
+		}
+		e.advance(time.Nanosecond)
+		m.Token(context.Background(), secretName)
+		calls++
+		if n := e.calls(); n != calls {
+			t.Fatalf("Exchange after a %v wait: %d calls, want %d", wait, n, calls)
+		}
+	}
+	// A success resets the wait to 5 seconds.
+	fail = false
+	e.advance(5 * time.Minute)
+	token(t, m)
+	calls++
+	fail = true
+	e.advance(56 * time.Minute)
+	token(t, m)
+	calls++
+	e.advance(5 * time.Second)
+	token(t, m)
+	calls++
+	if n := e.calls(); n != calls {
+		t.Fatalf("Exchange after a success: %d calls, want %d", n, calls)
+	}
+	got := reasons(e.audits())
+	want := []string{"allow", "deny transient", "allow", "deny transient"}
+	if len(got) != len(want) {
+		t.Fatalf("audit = %q, want %q", got, want)
+	}
+	for i := range want {
+		if !strings.HasPrefix(got[i], want[i]) {
+			t.Fatalf("audit = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestTransientExpiredUnavailable(t *testing.T) {
+	e := newEnv()
+	fail := false
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if fail {
+			return Result{}, errors.New("refresh endpoint unreachable")
+		}
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", Expires: now.Add(time.Hour)}, nil
+	}
+	m := New(e.config())
+	token(t, m)
+	fail = true
+	e.advance(time.Hour)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token with an expired token and a failure = %v, want ErrUnavailable", err)
+	}
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token during the wait = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestNoExpiryDoesNotLoop(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", Expires: now.Add(DefaultLifetime), Source: "default"}, nil
+	}
+	m := New(e.config())
+	for range 100 {
+		token(t, m)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	// A margin as long as the lifetime still leaves the token usable.
+	e2 := newEnv()
+	e2.secrets[secretName] = Entry{RefreshToken: "EXAMPLE-REFRESH-1", Profile: func() policy.Profile {
+		p := testProfile()
+		p.MarginText = "1h"
+		return p
+	}()}
+	e2.exchange = e.exchange
+	m2 := New(e2.config())
+	for range 100 {
+		token(t, m2)
+	}
+	if n := e2.calls(); n != 1 {
+		t.Fatalf("Exchange calls with a 1h margin = %d, want 1", n)
+	}
+}
+
+func TestStaleForcesRenewal(t *testing.T) {
+	e := newEnv()
+	m := New(e.config())
+	tok := token(t, m)
+	m.Stale(secretName, tok)
+	if got := token(t, m); got != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token after Stale = %q, want EXAMPLE-ACCESS-2", got)
+	}
+	evs := e.audits()
+	if len(evs) != 2 || !strings.HasPrefix(evs[1].Reason, "trigger=stale ") {
+		t.Fatalf("audit = %q, want a second allow with trigger=stale", reasons(evs))
+	}
+	if !strings.HasPrefix(evs[0].Reason, "trigger=request ") {
+		t.Fatalf("first audit = %q, want trigger=request", evs[0].Reason)
+	}
+}
+
+func TestStaleRateLimited(t *testing.T) {
+	e := newEnv()
+	m := New(e.config())
+	m.Stale(secretName, token(t, m))
+	tok := token(t, m)
+	if n := e.calls(); n != 2 {
+		t.Fatalf("Exchange calls = %d, want 2", n)
+	}
+	e.advance(StaleInterval - time.Second)
+	m.Stale(secretName, tok)
+	token(t, m)
+	if n := e.calls(); n != 2 {
+		t.Fatalf("Exchange calls after a mark at 29 s = %d, want 2", n)
+	}
+	e.advance(time.Second)
+	m.Stale(secretName, tok)
+	token(t, m)
+	if n := e.calls(); n != 3 {
+		t.Fatalf("Exchange calls after a mark at 30 s = %d, want 3", n)
+	}
+}
+
+func TestStaleOldValueIgnored(t *testing.T) {
+	e := newEnv()
+	m := New(e.config())
+	token(t, m)
+	m.Stale(secretName, "EXAMPLE-ACCESS-0")
+	m.Stale(secretName, "")
+	m.Stale("missing", "EXAMPLE-ACCESS-1")
+	token(t, m)
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+}
+
+func TestPassRenewsOnlyWithLiveLease(t *testing.T) {
+	e := newEnv()
+	m := New(e.config())
+	m.pass(context.Background())
+	if n := e.calls(); n != 0 {
+		t.Fatalf("pass with no lease and no token: %d calls, want 0", n)
+	}
+	token(t, m)
+	e.advance(56 * time.Minute)
+	m.pass(context.Background())
+	if n := e.calls(); n != 1 {
+		t.Fatalf("pass with no lease within the margin: %d calls, want 1", n)
+	}
+	e.live = true
+	m.pass(context.Background())
+	if n := e.calls(); n != 2 {
+		t.Fatalf("pass with a lease within the margin: %d calls, want 2", n)
+	}
+	m.pass(context.Background())
+	if n := e.calls(); n != 2 {
+		t.Fatalf("pass with a fresh token: %d calls, want 2", n)
+	}
+	evs := e.audits()
+	if !strings.HasPrefix(evs[len(evs)-1].Reason, "trigger=background ") {
+		t.Fatalf("last audit = %q, want trigger=background", evs[len(evs)-1].Reason)
+	}
+}
+
+func TestPassMaintenanceAfter7Days(t *testing.T) {
+	e := newEnv()
+	m := New(e.config())
+	e.advance(Maintenance - time.Second)
+	m.pass(context.Background())
+	if n := e.calls(); n != 0 {
+		t.Fatalf("pass before 7 days: %d calls, want 0", n)
+	}
+	e.advance(time.Second)
+	m.pass(context.Background())
+	if n := e.calls(); n != 1 {
+		t.Fatalf("pass at 7 days: %d calls, want 1", n)
+	}
+	m.pass(context.Background())
+	if n := e.calls(); n != 1 {
+		t.Fatalf("second pass at 7 days: %d calls, want 1", n)
+	}
+	evs := e.audits()
+	if len(evs) != 1 || !strings.HasPrefix(evs[0].Reason, "trigger=maintenance ") {
+		t.Fatalf("audit = %q, want one trigger=maintenance", reasons(evs))
+	}
+	// The next maintenance counts from that renewal.
+	e.advance(Maintenance - time.Second)
+	m.pass(context.Background())
+	if n := e.calls(); n != 1 {
+		t.Fatalf("pass 7 days minus 1 s after a renewal: %d calls, want 1", n)
+	}
+}
+
+func TestAuditRefreshNoValues(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, refreshToken string, now time.Time) (Result, error) {
+		switch n {
+		case 1:
+			return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+		case 2:
+			return Result{}, errors.New("refresh endpoint unreachable")
+		default:
+			return Result{}, &PermanentError{Status: 400, Code: "invalid_grant"}
+		}
+	}
+	m := New(e.config())
+	token(t, m)
+	e.advance(time.Hour)
+	m.Token(context.Background(), secretName)
+	e.advance(5 * time.Second)
+	m.Token(context.Background(), secretName)
+	evs := e.audits()
+	if len(evs) != 3 {
+		t.Fatalf("audit = %q, want 3 events", reasons(evs))
+	}
+	wantAllow := "trigger=request rotated=yes expires=" + testNow.Add(time.Hour).Format(time.RFC3339)
+	if evs[0].Decision != "allow" || evs[0].Reason != wantAllow {
+		t.Fatalf("success audit = %q %q, want allow %q", evs[0].Decision, evs[0].Reason, wantAllow)
+	}
+	for _, ev := range evs {
+		line := fmt.Sprintf("%+v", ev)
+		if strings.Contains(line, "EXAMPLE-ACCESS") || strings.Contains(line, "EXAMPLE-REFRESH") {
+			t.Fatalf("audit event carries a value: %s", line)
+		}
+		if ev.Event != "refresh" || ev.Secret != secretName {
+			t.Fatalf("audit event = %+v, want refresh for %s", ev, secretName)
+		}
+	}
+}

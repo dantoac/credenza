@@ -483,6 +483,20 @@ func (r *Registry) Lookup(tok string) (Scope, bool) {
 	}, true
 }
 
+// SecretLive reports whether some live token is for secret: at least one
+// session may still use it.
+func (r *Registry) SecretLive(secret string) bool {
+	now := r.now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, e := range r.byToken {
+		if e.secret == secret && now.Before(e.expires) {
+			return true
+		}
+	}
+	return false
+}
+
 // HostAllowed reports whether some live token has a rule for host.
 func (r *Registry) HostAllowed(host string) bool {
 	return r.hostAllowed(func(*lease) bool { return true }, host)

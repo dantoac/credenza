@@ -954,3 +954,29 @@ func TestRevokeOwnerScope(t *testing.T) {
 		t.Fatal("lease of laptop in another scope revoked")
 	}
 }
+
+func TestSecretLive(t *testing.T) {
+	c := &clock{now: t0}
+	r := NewRegistry(c.Now)
+	if r.SecretLive("gh-app") {
+		t.Fatal("SecretLive with no lease = true")
+	}
+	lease, _ := mint(t, r, spec("laptop", ghGrant()))
+	if !r.SecretLive("gh-app") {
+		t.Fatal("SecretLive with a live lease = false")
+	}
+	if r.SecretLive("api-key") {
+		t.Fatal("SecretLive of a secret no lease holds = true")
+	}
+	if _, err := r.Revoke(lease, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	if r.SecretLive("gh-app") {
+		t.Fatal("SecretLive after Revoke = true")
+	}
+	mint(t, r, spec("laptop", ghGrant()))
+	c.Set(t0.Add(ghGrant().TTL))
+	if r.SecretLive("gh-app") {
+		t.Fatal("SecretLive with an expired lease = true")
+	}
+}
