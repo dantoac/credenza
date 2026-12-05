@@ -551,13 +551,15 @@ func (m *Manager) start(name string, st *secretState, e Entry, trigger string) *
 
 // Close stops new renewals and waits for the ones in progress to finish:
 // their Exchange, their Rotate and their audit event. Call it when serve
-// stops, after the requests that use the Manager have returned and
-// before the audit log closes, so a refresh token the endpoint has seen
-// is not lost with its rotation unwritten. The wait is bounded by the
-// Exchange timeout plus one Rotate. After Close, Token and Status keep
-// working, a Token that would start a renewal returns ErrUnavailable, and
-// the background pass starts none. Calling Close again returns once the
-// renewals in progress are done.
+// stops, before the audit log closes, so a refresh token the endpoint has
+// seen is not lost with its rotation unwritten. Callers need not have
+// returned: a request still running may call Token during or after
+// Close. The wait is bounded by the Exchange timeout plus one Rotate.
+// After Close, Token and Status keep working: a Token that finds a
+// renewal in progress waits for it and gets its result, a Token that
+// would start a renewal returns ErrUnavailable, and the background pass
+// starts none. Calling Close again returns once the renewals in progress
+// are done.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
