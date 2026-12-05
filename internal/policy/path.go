@@ -37,6 +37,12 @@ func matchPath(paths []string, cleanPath string) bool {
 	return false
 }
 
+// DeniesPath reports whether cleanPath (the result of CleanRequestPath)
+// is one of denyPaths or lies inside one ending in "/": see matchPath.
+func DeniesPath(denyPaths []string, cleanPath string) bool {
+	return matchPath(denyPaths, cleanPath)
+}
+
 // CleanRequestPath returns u.Path and true when it is safe to match
 // against policy paths: absolute, no encoded slash or backslash, no empty
 // segment and no "." or ".." segment. The decoded path also has no "%"

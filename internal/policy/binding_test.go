@@ -82,6 +82,9 @@ func TestBindingDenies(t *testing.T) {
 		if got := b.Denies(tt.path); got != tt.want {
 			t.Errorf("Denies(%q) = %v, want %v", tt.path, got, tt.want)
 		}
+		if got := DeniesPath(b.DenyPaths, tt.path); got != tt.want {
+			t.Errorf("DeniesPath(%q) = %v, want %v", tt.path, got, tt.want)
+		}
 	}
 	if (Binding{}).Denies("/anything") {
 		t.Error("empty binding denies a path")

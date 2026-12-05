@@ -114,7 +114,8 @@ const (
 	reasonToken        = "token"
 	reasonPresenter    = "presenter"
 	reasonHeader       = "header"          // the token came in a header other than its secret's
-	reasonElsewhere    = "token-elsewhere" // the token text also appears in another header or the query
+	reasonElsewhere    = "token-elsewhere" // the token text also appears in another header, the path or the query
+	reasonBadQuery     = "bad-query"       // the query does not decode, so it cannot be searched for the token
 	reasonPath         = "path"
 	reasonForbidden    = "forbidden-path" // a deny path of the secret
 	reasonScope        = "scope"
@@ -449,7 +450,17 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonHeader)
 		return
 	}
-	if tokenElsewhere(r, found) {
+	if tokenInPath(r.URL, found.Cred.Token) {
+		ev.Path = "" // the audit log must not hold the token
+		t.deny(w, ev, reasonElsewhere)
+		return
+	}
+	query, err := url.QueryUnescape(r.URL.RawQuery)
+	if err != nil {
+		t.deny(w, ev, reasonBadQuery)
+		return
+	}
+	if tokenElsewhere(r, found, query) {
 		t.deny(w, ev, reasonElsewhere)
 		return
 	}
@@ -458,7 +469,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonPath)
 		return
 	}
-	if (policy.Binding{DenyPaths: scope.DenyPaths}).Denies(cleanPath) {
+	if policy.DeniesPath(scope.DenyPaths, cleanPath) {
 		t.deny(w, ev, reasonForbidden)
 		return
 	}
@@ -521,10 +532,18 @@ func (t *tunnel) denyStatus(w http.ResponseWriter, ev audit.Event, reason string
 	http.Error(w, "credenza: denied ("+reason+")", status)
 }
 
+// tokenInPath reports whether tok appears in the path of u, decoded or as
+// sent.
+func tokenInPath(u *url.URL, tok string) bool {
+	return strings.Contains(u.Path, tok) || strings.Contains(u.EscapedPath(), tok)
+}
+
 // tokenElsewhere reports whether the token text of found appears in a
-// header other than found.Header or in the query, raw or decoded: a copy
-// there would reach upstream untouched.
-func tokenElsewhere(r *http.Request, found Found) bool {
+// header other than found.Header or in the query, raw or decoded (query is
+// the decoded RawQuery): a copy there would reach upstream untouched.
+// Only these plain forms are detected: a double-encoded, base64 or
+// otherwise transformed copy is not.
+func tokenElsewhere(r *http.Request, found Found, query string) bool {
 	tok := found.Cred.Token
 	for name, vals := range r.Header {
 		if name == found.Header {
@@ -536,11 +555,7 @@ func tokenElsewhere(r *http.Request, found Found) bool {
 			}
 		}
 	}
-	if strings.Contains(r.URL.RawQuery, tok) {
-		return true
-	}
-	q, err := url.QueryUnescape(r.URL.RawQuery)
-	return err == nil && strings.Contains(q, tok)
+	return strings.Contains(r.URL.RawQuery, tok) || strings.Contains(query, tok)
 }
 
 func allows(rules []policy.Rule, host, method, cleanPath string) bool {

@@ -1229,6 +1229,9 @@ func TestTokenElsewhereDenied(t *testing.T) {
 		{"cookie", nil, func(tok string) http.Header { return http.Header{"Cookie": {"a=" + tok}} }, "token-elsewhere"},
 		{"query", func(tok string) string { return "key=" + tok }, nil, "token-elsewhere"},
 		{"encoded query", func(tok string) string { return fmt.Sprintf("key=%%%02x%s", tok[0], tok[1:]) }, nil, "token-elsewhere"},
+		// A query that does not decode is denied: the token may hide in it.
+		{"encoded query with a bad escape", func(tok string) string { return fmt.Sprintf("key=%%%02x%s&z=%%zz", tok[0], tok[1:]) }, nil, "bad-query"},
+		{"bad escape alone", func(string) string { return "z=%zz" }, nil, "bad-query"},
 		// Two candidates in credential headers: FindCredential refuses it
 		// before the elsewhere check.
 		{"x-api-key too", nil, func(tok string) http.Header { return http.Header{"X-Api-Key": {tok}} }, "token"},
@@ -1248,6 +1251,50 @@ func TestTokenElsewhereDenied(t *testing.T) {
 			}
 			resp, body := h.do(req)
 			h.wantDenied(resp, body, c.reason)
+		})
+	}
+}
+
+func TestTokenInPathDenied(t *testing.T) {
+	cases := []struct {
+		name string
+		path func(tok string) string // sent as URL.Opaque, as written
+	}{
+		{"plain", func(tok string) string { return "/v1/" + tok }},
+		{"encoded", func(tok string) string { return fmt.Sprintf("/v1/%%%02x%s", tok[0], tok[1:]) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: "Authorization"})
+			req := newRequest(t, "GET", "https://api.example.com/", "Bearer "+tok)
+			req.URL.Opaque = c.path(tok)
+			resp, body := h.do(req)
+			h.wantDenied(resp, body, "token-elsewhere")
+			b, err := os.ReadFile(h.auditPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(b), tok[1:]) {
+				t.Errorf("audit log holds the token: %s", b)
+			}
+		})
+	}
+}
+
+func TestDuplicatedCredentialHeaderDenied(t *testing.T) {
+	for _, header := range []string{"Authorization", "X-Api-Key", "X-Auth-Key"} {
+		t.Run(header, func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: header})
+			v := tok
+			if header == "Authorization" {
+				v = "Bearer " + tok
+			}
+			req := newRequest(t, "GET", "https://api.example.com/v1/items", "")
+			req.Header[header] = []string{v, v}
+			resp, body := h.do(req)
+			h.wantDenied(resp, body, "token")
 		})
 	}
 }

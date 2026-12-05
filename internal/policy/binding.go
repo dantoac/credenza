@@ -49,7 +49,7 @@ func (b Binding) Validate() error {
 }
 
 // Denies reports whether cleanPath (the result of CleanRequestPath) is a
-// path the secret must never reach: see matchPath.
+// path the secret must never reach: see DeniesPath.
 func (b Binding) Denies(cleanPath string) bool {
-	return matchPath(b.DenyPaths, cleanPath)
+	return DeniesPath(b.DenyPaths, cleanPath)
 }
