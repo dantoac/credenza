@@ -7,15 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/refresh"
 	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/internal/state"
 	"github.com/dantoac/credenza/internal/store"
 )
 
@@ -227,17 +231,132 @@ func TestScopeVerbs(t *testing.T) {
 	}
 }
 
-func TestAddDomain(t *testing.T) {
-	e := newEnv(t)
-	if err := e.svc.AddDomain(OwnerPrincipal, "example.com"); err != nil {
+func newCAEnv(t *testing.T) (*env, *ca.Live, string) {
+	t.Helper()
+	e := newEnvWith(t, func(d *store.Data) {
+		certPEM, keyPEM, err := ca.New(ca.DefaultName, []string{"example.com"}, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.CA = &store.CA{CertPEM: string(certPEM), KeyPEM: string(keyPEM)}
+	})
+	initial := e.svc.State.View().CA
+	root, err := ca.Load([]byte(initial.CertPEM), []byte(initial.KeyPEM), time.Now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := e.svc.CA.(*fakeCA).domains; !slices.Equal(got, []string{"example.com"}) {
+	live := ca.NewLive(root)
+	e.svc.CA = live
+	return e, live, filepath.Join(filepath.Dir(e.auditPath), "store.enc")
+}
+
+func checkStoredCA(t *testing.T, e *env, path, certPEM, keyPEM string) {
+	t.Helper()
+	disk, err := store.Load(path, testPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := store.CA{CertPEM: certPEM, KeyPEM: keyPEM}
+	if disk.CA == nil || *disk.CA != want {
+		t.Error("stored CA differs from the expected certificate and key")
+	}
+	if view := e.svc.State.View(); view.CA == nil || *view.CA != want {
+		t.Error("published store view differs from the expected certificate and key")
+	}
+}
+
+func TestAddDomain(t *testing.T) {
+	e, live, path := newCAEnv(t)
+	initial := e.svc.State.View().CA
+	if err := e.svc.AddDomain(OwnerPrincipal, "example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if got := live.Get().Domains(); !slices.Equal(got, []string{"example.com", "example.org"}) {
 		t.Fatalf("CA domains %v", got)
 	}
-	if ev := e.lastEvent(t, "ca"); ev.Actor != "owner" || ev.Host != "example.com" {
+	checkStoredCA(t, e, path, string(live.CertPEM()), initial.KeyPEM)
+	if ev := e.lastEvent(t, "ca"); ev.Actor != "owner" || ev.Host != "example.org" || ev.Decision != "allow" || ev.Diff != "~ ca" {
 		t.Fatalf("audit %+v", ev)
 	}
+}
+
+func TestAddDomainSaveFails(t *testing.T) {
+	e, live, path := newCAEnv(t)
+	initial := e.svc.State.View()
+	old := live.Get()
+	unlock, err := store.Lock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := e.svc.AddDomain(OwnerPrincipal, "example.org"); err == nil {
+		t.Fatal("AddDomain succeeded with a locked store")
+	}
+	if e.svc.State.View() != initial || live.Get() != old {
+		t.Error("failed save published a new store or CA")
+	}
+	checkStoredCA(t, e, path, initial.CA.CertPEM, initial.CA.KeyPEM)
+	if len(e.events(t)) != 0 {
+		t.Error("failed save wrote an audit event")
+	}
+}
+
+func TestAddDomainRejectsStoreCAReplacement(t *testing.T) {
+	e, live, path := newCAEnv(t)
+	before := live.Get()
+	certPEM, keyPEM, err := ca.New(ca.DefaultName, []string{"example.com"}, e.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := e.svc.State.View().Clone()
+	disk.CA = &store.CA{CertPEM: string(certPEM), KeyPEM: string(keyPEM)}
+	if err := store.Save(path, disk, testPass); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.AddDomain(OwnerPrincipal, "example.org"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("AddDomain error = %v, want ErrConflict", err)
+	}
+	after, err := store.Load(path, testPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.CA == nil || *after.CA != *disk.CA || live.Get() != before || len(e.events(t)) != 0 {
+		t.Error("conflicting reissue changed the on-disk CA, live CA, or audit log")
+	}
+}
+
+func TestAddDomainBackupFails(t *testing.T) {
+	e, live, path := newCAEnv(t)
+	initial := e.svc.State.View()
+	backupPath := filepath.Join(filepath.Dir(path), "backup")
+	if err := os.WriteFile(backupPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.AddDomain(OwnerPrincipal, "example.org"); !errors.Is(err, state.ErrBackup) {
+		t.Fatalf("AddDomain error = %v, want ErrBackup", err)
+	}
+	if err := live.CheckHost("api.example.org"); err != nil {
+		t.Fatal(err)
+	}
+	checkStoredCA(t, e, path, string(live.CertPEM()), initial.CA.KeyPEM)
+	if ev := e.lastEvent(t, "ca"); ev.Diff != "~ ca" {
+		t.Fatalf("audit %+v", ev)
+	}
+}
+
+func TestAddDomainAuditFails(t *testing.T) {
+	e, live, path := newCAEnv(t)
+	initial := e.svc.State.View()
+	if err := e.svc.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.AddDomain(OwnerPrincipal, "example.org"); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("AddDomain error = %v, want closed audit log", err)
+	}
+	if err := live.CheckHost("api.example.org"); err != nil {
+		t.Fatal(err)
+	}
+	checkStoredCA(t, e, path, string(live.CertPEM()), initial.CA.KeyPEM)
 }
 
 // selfLease mints a Self lease of laptop on laptop-dev and returns its token.

@@ -48,9 +48,9 @@ func TestMain(m *testing.M) {
 
 type fakeCA struct{}
 
-func (fakeCA) CheckHost(string) error   { return nil }
-func (fakeCA) CertPEM() []byte          { return []byte("EXAMPLE-CA-PEM\n") }
-func (fakeCA) AddDomain(d string) error { return nil }
+func (fakeCA) CheckHost(string) error                     { return nil }
+func (fakeCA) CertPEM() []byte                            { return []byte("EXAMPLE-CA-PEM\n") }
+func (fakeCA) AddDomain(string, func([]byte) error) error { return nil }
 
 // syncBuffer is a log sink safe for the server's goroutines.
 type syncBuffer struct {

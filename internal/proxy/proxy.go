@@ -43,7 +43,7 @@ const (
 
 // Config is what the proxy needs from serve.
 type Config struct {
-	CA     *ca.CA
+	CA     *ca.Live
 	Tokens *token.Registry // the caller runs Tokens.Prune often: it ends the requests in flight of expired tokens
 	Secret func(name string) (string, bool)
 	Audit  *audit.Log

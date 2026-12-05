@@ -67,7 +67,7 @@ type ConnCloser interface {
 type CA interface {
 	CheckHost(host string) error
 	CertPEM() []byte
-	AddDomain(domain string) error
+	AddDomain(domain string, save func(certPEM []byte) error) error
 }
 
 // Refresher is what the service needs from the renewer of renewable

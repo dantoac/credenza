@@ -4,8 +4,10 @@
 package service
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
@@ -489,16 +491,40 @@ func (s *Service) ClientList(p Principal) map[string]client.Client {
 	return out
 }
 
-// AddDomain adds domain to the CA's permitted names and writes a "ca"
-// audit event naming it.
+// AddDomain adds domain to the CA's permitted names, saves the reissued
+// certificate, and writes a "ca" audit event with the diff.
 func (s *Service) AddDomain(p Principal, domain string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
-	if err := s.CA.AddDomain(domain); err != nil {
+	ev := audit.Event{Event: "ca", Actor: p.Name, Host: domain}
+	var afterSaveErr error
+	err := s.CA.AddDomain(domain, func(certPEM []byte) error {
+		current, _ := pem.Decode(s.CA.CertPEM())
+		saved := false
+		_, err := s.change(&ev, func(d *store.Data) error {
+			if d.CA == nil {
+				return conflict("store has no CA")
+			}
+			stored, _ := pem.Decode([]byte(d.CA.CertPEM))
+			if current == nil || stored == nil || stored.Type != current.Type || !bytes.Equal(stored.Bytes, current.Bytes) {
+				return conflict("stored CA changed; restart serve")
+			}
+			d.CA.CertPEM = string(certPEM)
+			return nil
+		}, func() { saved = true })
+		if !saved {
+			return err
+		}
+		// A backup or audit error follows a successful store save. Let the
+		// live CA publish that certificate before returning the error.
+		afterSaveErr = err
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	return s.Audit.Write(audit.Event{Event: "ca", Actor: p.Name, Host: domain, Decision: "allow"})
+	return afterSaveErr
 }
 
 // keyHolder returns the client of d whose key has fingerprint fp, or "".
