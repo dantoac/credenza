@@ -228,7 +228,7 @@ func TestServeEndToEnd(t *testing.T) {
 		t.Fatalf("upstream got the secret %v after %d requests", auth == "Bearer "+staticValue, n)
 	}
 	// Without Proxy-Authorization the proxy refuses the CONNECT.
-	if _, _, resp := rawConnect(t, s.proxyAddr, "api.example.com:443", ""); resp.StatusCode != http.StatusProxyAuthRequired {
+	if _, _, resp := rawConnect(t, s, "api.example.com:443", ""); resp.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("CONNECT without Proxy-Authorization: status %d", resp.StatusCode)
 	}
 
@@ -236,7 +236,7 @@ func TestServeEndToEnd(t *testing.T) {
 	// gave both servers to the service as closers.
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(s.caPEM(t))
-	conn, _, resp := rawConnect(t, s.proxyAddr, "api.example.com:443", laptop.proxyAuth())
+	conn, _, resp := rawConnect(t, s, "api.example.com:443", laptop.proxyAuth())
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT: status %d", resp.StatusCode)
 	}
@@ -453,7 +453,7 @@ func TestServeAgentRefreshIntercepted(t *testing.T) {
 
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(s.caPEM(t))
-	conn, _, resp := rawConnect(t, s.proxyAddr, "auth.example.com:443", laptop.proxyAuth())
+	conn, _, resp := rawConnect(t, s, "auth.example.com:443", laptop.proxyAuth())
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT to the token host: status %d", resp.StatusCode)
 	}
@@ -689,9 +689,11 @@ func TestServeStopWaitsForAdminWrite(t *testing.T) {
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	// Apply reads the clock after its save, to name the backup: the
-	// write is held there, saved and not yet audited.
+	// write is held there, saved and not yet audited. Armed once serve is
+	// ready: its start saves the proxy CA with Apply.
+	var armed atomic.Bool
 	now := func() time.Time {
-		if inStateApply() {
+		if armed.Load() && inStateApply() {
 			once.Do(func() {
 				close(held)
 				<-release
@@ -700,6 +702,7 @@ func TestServeStopWaitsForAdminWrite(t *testing.T) {
 		return time.Now()
 	}
 	s := launch(t, dir, newServeIO(pass, now))
+	armed.Store(true)
 
 	type result struct {
 		code int

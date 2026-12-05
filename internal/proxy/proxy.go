@@ -1,8 +1,9 @@
 // Copyright (C) 2026 Daniel Aguayo
 // SPDX-License-Identifier: Apache-2.0
 
-// Package proxy is the broker's data plane: an HTTP proxy that accepts
-// CONNECT from enrolled clients that pass Proxy-Authorization, intercepts
+// Package proxy is the broker's data plane: an HTTP proxy, reached over
+// TLS only with a certificate from the proxy CA, that accepts CONNECT
+// from enrolled clients that pass Proxy-Authorization, intercepts
 // the TLS tunnel with a leaf certificate from the credenza CA, and forwards
 // each request upstream with the temporary token in its credential header
 // (one of policy.CredentialHeaders) replaced by the real secret, when the
@@ -50,10 +51,13 @@ const (
 
 // Config is what the proxy needs from serve.
 type Config struct {
-	CA     *ca.Live
-	Tokens *token.Registry // the caller runs Tokens.Prune often: it ends the requests in flight of expired tokens
-	Secret SecretSource    // asked on every allowed request, with its context
-	Audit  *audit.Log
+	CA *ca.Live
+	// Certificate returns the certificate of the proxy listener, which
+	// accepts TLS only (see Listener); nil fails every handshake.
+	Certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	Tokens      *token.Registry // the caller runs Tokens.Prune often: it ends the requests in flight of expired tokens
+	Secret      SecretSource    // asked on every allowed request, with its context
+	Audit       *audit.Log
 	// Client returns the current record of a client; nil denies every
 	// client. It is called on every CONNECT and on every request in a
 	// tunnel, so a change to a record applies from the next request.
@@ -98,8 +102,14 @@ func NewUpstream() *http.Transport {
 // NewServer returns the outer proxy server. It has no WriteTimeout and no
 // ReadTimeout: tunnels and streamed responses are long-lived. IdleTimeout
 // bounds a keep-alive connection waiting for its next request; a hijacked
-// tunnel is not affected.
+// tunnel is not affected. ReadHeaderTimeout also bounds the TLS handshake
+// of the listener (see Listener). With h a *Handler, a failed handshake
+// is counted as a tls deny instead of logged: its error may quote what
+// the peer sent.
 func NewServer(addr string, h http.Handler, errLog *log.Logger) *http.Server {
+	if ph, ok := h.(*Handler); ok {
+		errLog = log.New(handshakeLog{h: ph, next: errLog}, "", 0)
+	}
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
@@ -108,7 +118,26 @@ func NewServer(addr string, h http.Handler, errLog *log.Logger) *http.Server {
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          errLog,
 		ConnContext:       connContext,
+		// HTTP/1.1 only: CONNECT tunnels are hijacked connections.
+		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
 	}
+}
+
+// handshakeLog is the outer server's logger output: the server's line
+// for a failed TLS handshake becomes a counted deny; any other line goes
+// to next.
+type handshakeLog struct {
+	h    *Handler
+	next *log.Logger
+}
+
+func (w handshakeLog) Write(p []byte) (int, error) {
+	if strings.HasPrefix(string(p), "http: TLS handshake error") {
+		w.h.count(reasonHandshake)
+		return len(p), nil
+	}
+	w.next.Print(string(p))
+	return len(p), nil
 }
 
 // dropLine is the ErrorLog text of a response header dropped because it
@@ -117,7 +146,8 @@ const dropLine = "credenza: proxy: dropped a response header carrying a credenti
 
 // Deny reasons written to the audit log and to deny bodies.
 const (
-	reasonClient       = "client" // a failed Proxy-Authorization: counted, not audited; audited in a tunnel whose client record changed
+	reasonClient       = "client"        // a failed Proxy-Authorization: counted, not audited; audited in a tunnel whose client record changed
+	reasonHandshake    = "tls-handshake" // a failed TLS handshake on the proxy listener: counted, never audited
 	reasonNotConnect   = "not-connect"
 	reasonConnLimit    = "conn-limit"   // counted at accept, never answered; audited with a 429 over a client's quota
 	reasonRateLimited  = "rate-limited" // a deny over its client's rate: the first audited, the rest counted
@@ -156,9 +186,9 @@ type Handler struct {
 
 // unaudited counts the denies that write no audit event.
 type unaudited struct {
-	client, notConnect, connLimit, rateLimited int
-	since                                      time.Time
-	reported                                   bool
+	client, notConnect, connLimit, rateLimited, handshake int
+	since                                                 time.Time
+	reported                                              bool
 }
 
 // New returns the proxy handler.
@@ -322,7 +352,7 @@ func (h *Handler) serveConnect(ctx context.Context, lc *limitConn, conn net.Conn
 	tokenHost := h.cfg.Tokens.HostAllowedFor(name, host) || h.refreshHost(name, host)
 	if !tokenHost {
 		if current.Direct {
-			h.serveDirect(ctx, lc, br, ev)
+			h.serveDirect(ctx, lc, conn, br, ev)
 			return
 		}
 		h.audit(ev, reasonHost)
@@ -902,6 +932,8 @@ func (h *Handler) count(reason string) {
 		u.notConnect++
 	case reasonConnLimit:
 		u.connLimit++
+	case reasonHandshake:
+		u.handshake++
 	default:
 		u.rateLimited++
 	}
@@ -909,8 +941,8 @@ func (h *Handler) count(reason string) {
 		u.since = now
 	}
 	if !u.reported || now.Sub(u.since) >= unauditedReportEvery {
-		h.cfg.ErrorLog.Printf("credenza: proxy: %d unaudited denials (client %d, not-connect %d, conn-limit %d, rate-limited %d) since %s",
-			u.client+u.notConnect+u.connLimit+u.rateLimited, u.client, u.notConnect, u.connLimit, u.rateLimited,
+		h.cfg.ErrorLog.Printf("credenza: proxy: %d unaudited denials (client %d, not-connect %d, conn-limit %d, rate-limited %d, tls %d) since %s",
+			u.client+u.notConnect+u.connLimit+u.rateLimited+u.handshake, u.client, u.notConnect, u.connLimit, u.rateLimited, u.handshake,
 			u.since.UTC().Format(time.RFC3339))
 		*u = unaudited{since: now, reported: true}
 	}

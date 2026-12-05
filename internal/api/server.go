@@ -46,6 +46,7 @@ type Config struct {
 	Service    *service.Service
 	Identity   ed25519.PrivateKey
 	ProxyPort  int
+	ProxyCA    []byte // PEM of the proxy CA; GET /v1/ca answers it after the credenza CA
 	UnlockHint string
 	Now        func() time.Time
 	ErrorLog   *log.Logger

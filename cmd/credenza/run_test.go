@@ -161,7 +161,7 @@ type runFixture struct {
 	report  string // the helper's report file
 	tmp     string // TMPDIR for run
 	home    string // HOME for run
-	caPEM   string
+	caPEM   string // GET /v1/ca: the credenza CA, then the proxy CA
 	api     *apiclient.Client
 	argvRun []string // run's arguments up to the child command
 }
@@ -192,12 +192,14 @@ func newRunFixtureWith(t *testing.T, spec map[string]any, setup func(s *served))
 	c := s.enroll(t, "laptop", spec)
 	_, port, _ := net.SplitHostPort(s.proxyAddr)
 	p, _ := strconv.Atoi(port)
+	// The proxy needs a DNS name: serve's default -proxy-name, localhost.
+	_, apiPort, _ := net.SplitHostPort(s.apiAddr)
 	cfg := &apiclient.Config{
-		URL: "https://" + s.apiAddr, ServerKey: base64.StdEncoding.EncodeToString(c.serverPub),
+		URL: "https://" + net.JoinHostPort("localhost", apiPort), ServerKey: base64.StdEncoding.EncodeToString(c.serverPub),
 		Name: "laptop", Key: base64.StdEncoding.EncodeToString(c.key.Seed()),
 		ProxySecret: c.proxySecret, ProxyPort: p, UnlockHint: "credenza serve",
 	}
-	f := &runFixture{s: s, cfg: cfg, path: filepath.Join(privateDir(t), "client.json"), caPEM: string(s.caPEM(t))}
+	f := &runFixture{s: s, cfg: cfg, path: filepath.Join(privateDir(t), "client.json"), caPEM: string(s.caPEM(t)) + string(s.proxyCAPEM(t))}
 	if err := cfg.Save(f.path); err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +502,7 @@ func TestRunSignalDuringLeaseRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &apiclient.Config{
-		URL: "https://" + ln.Addr().String(), ServerKey: base64.StdEncoding.EncodeToString(pub),
+		URL: "https://" + localhostAddr(ln.Addr().String()), ServerKey: base64.StdEncoding.EncodeToString(pub),
 		Name: "laptop", Key: base64.StdEncoding.EncodeToString(key.Seed()),
 		ProxySecret: "EXAMPLE-NOT-A-SECRET-6", ProxyPort: 3128, UnlockHint: "credenza serve",
 	}
@@ -554,6 +556,64 @@ func TestRunSignalDuringCARequest(t *testing.T) {
 	}
 	assertNotExist(t, f.report)
 	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunSignalDuringProxyCheck: a SIGTERM while the proxy's TLS
+// handshake hangs ends run within the grace, as during the requests; the
+// lease is revoked and the command never starts.
+func TestRunSignalDuringProxyCheck(t *testing.T) {
+	f := newRunFixture(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Held open, never answered: the handshake hangs.
+			accepted <- c
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	f.cfg.ProxyPort, _ = strconv.Atoi(port)
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	r := f.startRunProcess(t, "env", false)
+	select {
+	case c := <-accepted:
+		t.Cleanup(func() { c.Close() })
+	case <-time.After(30 * time.Second):
+		t.Fatal("run did not reach the proxy")
+	}
+	start := time.Now()
+	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	code := r.wait(t)
+	if elapsed := time.Since(start); elapsed > signalGrace+5*time.Second {
+		t.Fatalf("run ended %v after the signal", elapsed)
+	}
+	if code != 128+int(syscall.SIGTERM) || r.errb.String() != "credenza: interrupted\n" {
+		t.Fatalf("exit %d, stderr %q", code, r.errb)
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the signal: %s", l)
+	}
+	assertNotExist(t, f.report)
+	assertEmptyDir(t, f.tmp)
+}
+
+// localhostAddr is addr, a host:port, with the host localhost: run
+// reaches the proxy by a DNS name only.
+func localhostAddr(addr string) string {
+	_, port, _ := net.SplitHostPort(addr)
+	return net.JoinHostPort("localhost", port)
 }
 
 // TestForwardSignalRule: SIGINT and SIGQUIT, which a terminal sends to
@@ -660,7 +720,7 @@ func TestRunLockedHint(t *testing.T) {
 	}
 	const hint = "start credenza on credenza-host"
 	cfg := &apiclient.Config{
-		URL: "https://" + addr, ServerKey: base64.StdEncoding.EncodeToString(pub),
+		URL: "https://" + localhostAddr(addr), ServerKey: base64.StdEncoding.EncodeToString(pub),
 		Name: "laptop", Key: base64.StdEncoding.EncodeToString(key.Seed()),
 		ProxySecret: "EXAMPLE-NOT-A-SECRET-3", ProxyPort: 3128, UnlockHint: hint,
 	}
@@ -716,10 +776,10 @@ func TestRunCAEnvPerClient(t *testing.T) {
 		t.Errorf("temporary directory mode %s", rep.DirMode)
 	}
 	if rep.CA != f.caPEM {
-		t.Errorf("ca.pem is not the credenza CA")
+		t.Errorf("ca.pem is not the credenza CA then the proxy CA")
 	}
 	if !strings.HasSuffix(rep.Bundle, f.caPEM) {
-		t.Errorf("bundle.pem does not end with the credenza CA")
+		t.Errorf("bundle.pem does not end with the credenza CA and the proxy CA")
 	}
 	assertNotExist(t, dir)
 }
@@ -739,9 +799,89 @@ func TestRunProxyURLCarriesAuth(t *testing.T) {
 	}
 	pw, _ := u.User.Password()
 	// The proxy is serve's own listener: no forwarder on loopback.
-	if u.Scheme != "http" || u.User.Username() != "laptop" || pw != f.cfg.ProxySecret || u.Host != f.s.proxyAddr || u.Path != "" {
-		t.Fatalf("HTTPS_PROXY is not http://laptop:<proxy secret>@%s", f.s.proxyAddr)
+	_, port, _ := net.SplitHostPort(f.s.proxyAddr)
+	want := net.JoinHostPort("localhost", port)
+	if u.Scheme != "https" || u.User.Username() != "laptop" || pw != f.cfg.ProxySecret || u.Host != want || u.Path != "" {
+		t.Fatalf("HTTPS_PROXY is not https://laptop:<proxy secret>@%s", want)
 	}
+}
+
+// TestRunProxyURLIsHTTPS: the proxy URL is https by the name of the
+// client configuration's URL, and git is told the proxy CA file.
+func TestRunProxyURLIsHTTPS(t *testing.T) {
+	f := newRunFixture(t)
+	if code, io := f.run(t, "env"); code != 0 {
+		t.Fatalf("exit %d; stderr %q", code, io.errb)
+	}
+	env := f.readReport(t).Env
+	for _, name := range []string{"HTTPS_PROXY", "https_proxy"} {
+		if !strings.HasPrefix(env[name], "https://laptop:") || !strings.Contains(env[name], "@localhost:") {
+			t.Errorf("%s is not https://laptop:<proxy secret>@localhost:<port>", name)
+		}
+	}
+	if ca := env["NODE_EXTRA_CA_CERTS"]; ca == "" || env["GIT_PROXY_SSL_CAINFO"] != ca || filepath.Base(ca) != "ca.pem" {
+		t.Errorf("GIT_PROXY_SSL_CAINFO = %q, want %q", env["GIT_PROXY_SSL_CAINFO"], ca)
+	}
+}
+
+// TestRunProxyNameMismatch: a proxy whose certificate does not cover the
+// host of the client's URL stops run before the command, with a fixed
+// message that names the host and holds no secret; the lease is revoked.
+func TestRunProxyNameMismatch(t *testing.T) {
+	f := newRunFixture(t)
+	f.s.stop()
+	// The same state dir, served under another name.
+	args := append(serveArgs(f.s.dir), "-proxy-name", "credenza-host")
+	s := launchArgs(t, args, newServeIO(pass, time.Now))
+	_, port, _ := net.SplitHostPort(s.proxyAddr)
+	_, apiPort, _ := net.SplitHostPort(s.apiAddr)
+	f.cfg.URL = "https://" + net.JoinHostPort("localhost", apiPort)
+	f.cfg.ProxyPort, _ = strconv.Atoi(port)
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	api, err := apiclient.New(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.api = api
+	code, io := f.run(t, "env")
+	want := "credenza: the proxy certificate does not cover localhost; run serve with -proxy-name localhost\n"
+	if code != 1 || io.errb.String() != want {
+		t.Fatalf("exit %d stderr %q, want 1 and %q", code, io.errb, want)
+	}
+	if _, err := os.Stat(f.report); err == nil {
+		t.Fatal("the command ran")
+	}
+	if out := io.out.String() + io.errb.String(); strings.Contains(out, f.cfg.ProxySecret) {
+		t.Fatal("output shows the proxy secret")
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the refusal: %d, want 0", len(l))
+	}
+	assertEmptyDir(t, f.tmp)
+}
+
+// TestRunProxyHostIP: a client URL with an IP address stops run before
+// any request: the proxy has DNS names only.
+func TestRunProxyHostIP(t *testing.T) {
+	f := newRunFixture(t)
+	f.cfg.URL = "https://192.0.2.1:8443"
+	if err := f.cfg.Save(f.path); err != nil {
+		t.Fatal(err)
+	}
+	code, io := f.run(t, "env")
+	want := "credenza: the proxy needs a DNS name; enroll with a name, not 192.0.2.1\n"
+	if code != 1 || io.errb.String() != want {
+		t.Fatalf("exit %d stderr %q, want 1 and %q", code, io.errb, want)
+	}
+	if _, err := os.Stat(f.report); err == nil {
+		t.Fatal("the command ran")
+	}
+	if l := f.leases(t); len(l) != 0 {
+		t.Fatalf("leases after the refusal: %d, want 0", len(l))
+	}
+	assertEmptyDir(t, f.tmp)
 }
 
 func TestRunRevokeFailureReported(t *testing.T) {
@@ -819,11 +959,11 @@ func TestRunNoSystemRoots(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d; stderr %q", code, io.errb)
 	}
-	if want := "credenza: note: no system CA bundle found; bundle.pem holds only the credenza CA\n"; io.errb.String() != want {
+	if want := "credenza: note: no system CA bundle found; bundle.pem holds only the credenza and proxy CAs\n"; io.errb.String() != want {
 		t.Fatalf("stderr %q, want %q", io.errb, want)
 	}
 	if got := f.readReport(t).Bundle; got != f.caPEM {
-		t.Fatal("bundle.pem is not the credenza CA alone")
+		t.Fatal("bundle.pem is not the credenza and proxy CAs alone")
 	}
 }
 

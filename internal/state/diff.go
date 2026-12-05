@@ -41,7 +41,7 @@ type element struct {
 // value or refresh token and a client's proxy secret are never shown,
 // only "value=changed", "refresh_token=changed" or "proxy_secret=changed";
 // a secret's type, profile and meta are shown. A profile's extra members
-// are hidden the same way ("extra=changed"). The identity and the CA
+// are hidden the same way ("extra=changed"). The identity and the CAs
 // show no content at all. The whole diff is cut to maxDiffBytes, ending in
 // " ...(truncated)".
 func Diff(before, after *store.Data) []string {
@@ -50,6 +50,8 @@ func Diff(before, after *store.Data) []string {
 		before.Identity != nil && after.Identity != nil && *before.Identity != *after.Identity)...)
 	lines = append(lines, diffOpaque("ca", before.CA != nil, after.CA != nil,
 		before.CA != nil && after.CA != nil && *before.CA != *after.CA)...)
+	lines = append(lines, diffOpaque("proxy-ca", before.ProxyCA != nil, after.ProxyCA != nil,
+		before.ProxyCA != nil && after.ProxyCA != nil && *before.ProxyCA != *after.ProxyCA)...)
 	lines = append(lines, diffKind("profile", profiles(before), profiles(after))...)
 	lines = append(lines, diffKind("secret", secrets(before), secrets(after))...)
 	lines = append(lines, diffKind("scope", scopes(before), scopes(after))...)

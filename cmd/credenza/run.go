@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -12,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -72,7 +75,8 @@ var inForeground = terminalForeground
 // before the command starts. Tests use it to send one.
 var beforeLaunch = func(chan<- os.Signal) {}
 
-// fetchCA asks the credenza CA as raw PEM. Tests replace it.
+// fetchCA asks the CAs as raw PEM: the credenza CA, then the proxy CA.
+// Tests replace it.
 var fetchCA = func(ctx context.Context, api *apiclient.Client) ([]byte, error) {
 	var b []byte
 	err := api.Do(ctx, "GET", "/v1/ca", nil, &b)
@@ -80,7 +84,7 @@ var fetchCA = func(ctx context.Context, api *apiclient.Client) ([]byte, error) {
 }
 
 // fixedVars are the variables run sets itself; no token may use them.
-var fixedVars = []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"}
+var fixedVars = []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "GIT_PROXY_SSL_CAINFO", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"}
 
 // proxyVars are dropped from the inherited environment: run sets the
 // proxy itself. No token may use them either.
@@ -98,7 +102,8 @@ var (
 
 // runAgent asks a lease of the scope (or of the client's default scope)
 // for this client itself, and runs the command with its tokens, the
-// proxy and the credenza CA in the environment. When the command ends it
+// proxy (https, verified first with a handshake) and the credenza and
+// proxy CAs in the environment. When the command ends it
 // revokes the lease, removes the temporary CA files and exits with the
 // command's code. No token and no proxy secret is ever written to stdout
 // or stderr.
@@ -139,6 +144,12 @@ func (c *cli) runAgent(args []string) int {
 	}
 	if cfg.Name == "" || cfg.ProxySecret == "" || cfg.ProxyPort <= 0 {
 		return c.fail(fmt.Errorf("client configuration %s has no proxy access; enroll again or ask the owner for the proxy permission", path))
+	}
+	// The proxy is reached by the host of the credenza's URL, and its
+	// certificate names DNS names only.
+	proxyHost, err := proxyHostOf(cfg.URL)
+	if err != nil {
+		return c.fail(err)
 	}
 	api, err := apiclient.New(cfg)
 	if err != nil {
@@ -181,12 +192,25 @@ func (c *cli) runAgent(args []string) int {
 	if err != nil {
 		return c.fail(err)
 	}
+	proxyRoots, err := proxyCAPool(caPEM)
+	if err != nil {
+		return c.fail(err)
+	}
+	// A proxy that cannot prove the name fails here, with a message that
+	// says what to do, not in the command with a client's own error.
+	err = checkProxy(reqCtx, proxyHost, cfg.ProxyPort, proxyRoots)
+	if s := w.caught(); s != nil {
+		return c.signaled(s)
+	}
+	if err != nil {
+		return c.fail(err)
+	}
 	caFile, bundleFile, roots, err := writeCA(dir, caPEM, os.Getenv("SSL_CERT_FILE"))
 	if err != nil {
 		return c.fail(err)
 	}
 	if !roots {
-		fmt.Fprintf(c.e.stderr, "credenza: note: no system CA bundle found; bundle.pem holds only the credenza CA\n")
+		fmt.Fprintf(c.e.stderr, "credenza: note: no system CA bundle found; bundle.pem holds only the credenza and proxy CAs\n")
 	}
 	childEnv, err := agentEnv(os.Environ(), cfg, l, caFile, bundleFile)
 	if err != nil {
@@ -342,8 +366,67 @@ func (c *cli) revoke(api *apiclient.Client, id string) {
 	}
 }
 
-// writeCA writes ca.pem, the credenza CA, and bundle.pem, the system
-// roots followed by the CA, in dir, both mode 0600. The roots are the
+// proxyHostOf is the host of the credenza URL raw, which run reaches the
+// proxy by. An IP address is refused: the proxy certificate holds DNS
+// names only.
+func proxyHostOf(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", errors.New("client configuration has no valid URL")
+	}
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return "", fmt.Errorf("the proxy needs a DNS name; enroll with a name, not %s", ip)
+	}
+	return host, nil
+}
+
+// proxyCAPool is a pool holding the proxy CA, the last of the
+// certificates the credenza answered after its own CA.
+func proxyCAPool(caPEM []byte) (*x509.CertPool, error) {
+	var certs []*x509.Certificate
+	for rest := caPEM; ; {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		cert, err := x509.ParseCertificate(b.Bytes)
+		if b.Type != "CERTIFICATE" || err != nil {
+			return nil, errors.New("the credenza answered a CA that is not a PEM certificate")
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) < 2 {
+		return nil, errors.New("the credenza answered no proxy CA; update credenza on the credenza host")
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(certs[len(certs)-1])
+	return pool, nil
+}
+
+// checkProxy runs a TLS handshake with the proxy at host:port that
+// verifies its certificate for host against roots, as the command's
+// clients will. Its errors are fixed text and the host, never the
+// handshake error, which may quote what the peer sent.
+func checkProxy(ctx context.Context, host string, port int, roots *x509.CertPool) error {
+	d := tls.Dialer{Config: &tls.Config{
+		RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
+	}}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err == nil {
+		conn.Close()
+		return nil
+	}
+	name := printableName(host)
+	if errors.As(err, new(*tls.CertificateVerificationError)) {
+		return fmt.Errorf("the proxy certificate does not cover %s; run serve with -proxy-name %s", name, name)
+	}
+	return fmt.Errorf("the proxy at %s did not complete a TLS handshake", net.JoinHostPort(name, strconv.Itoa(port)))
+}
+
+// writeCA writes ca.pem, the credenza CA and the proxy CA, and
+// bundle.pem, the system roots followed by both, in dir, both mode 0600. The roots are the
 // first regular file that can be read of inherited (an SSL_CERT_FILE, may
 // be empty) and systemRoots; any other is skipped, whatever the error, so
 // no error text naming it is printed. roots is false when none can.
@@ -392,7 +475,7 @@ func agentEnv(base []string, cfg *apiclient.Config, l mintedLease, caFile, bundl
 		return nil, errors.New("client configuration has no valid URL")
 	}
 	proxy := (&url.URL{
-		Scheme: "http",
+		Scheme: "https",
 		User:   url.UserPassword(cfg.Name, cfg.ProxySecret),
 		Host:   net.JoinHostPort(u.Hostname(), strconv.Itoa(cfg.ProxyPort)),
 	}).String()
@@ -402,6 +485,8 @@ func agentEnv(base []string, cfg *apiclient.Config, l mintedLease, caFile, bundl
 		{"NO_PROXY", "localhost,127.0.0.1,::1"},
 		{"NODE_EXTRA_CA_CERTS", caFile},
 		{"GIT_SSL_CAINFO", bundleFile},
+		// git verifies an https proxy with its own setting.
+		{"GIT_PROXY_SSL_CAINFO", caFile},
 		{"CODEX_CA_CERTIFICATE", bundleFile},
 		{"SSL_CERT_FILE", bundleFile},
 	}

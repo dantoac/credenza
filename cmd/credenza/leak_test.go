@@ -183,7 +183,7 @@ func TestSecretNeverLeaks(t *testing.T) {
 	// refresh token.
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
-	conn, _, resp := rawConnect(t, s.proxyAddr, "auth.example.com:443", laptop.proxyAuth())
+	conn, _, resp := rawConnect(t, s, "auth.example.com:443", laptop.proxyAuth())
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT to the token host: status %d", resp.StatusCode)
 	}

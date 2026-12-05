@@ -6,6 +6,8 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log"
@@ -64,7 +66,7 @@ func TestDirectTunnelsOpaque(t *testing.T) {
 	// Send opaque bytes with the CONNECT so they may already be buffered
 	// by the HTTP server when the proxy starts the tunnel.
 	const payload = "\x00\x01EXAMPLE-NOT-A-SECRET\xff"
-	conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+	conn, err := h.dialBroker()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +350,11 @@ func TestDirectIdleTimeout(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		const proxySecret = "EXAMPLE-NOT-A-SECRET"
-		conn, downstream := net.Pipe()
+		proxyCA, proxyPEM := newProxyCA(t)
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(proxyPEM)
+		plain, downstream := net.Pipe()
+		conn := tls.Client(plain, &tls.Config{ServerName: proxyHost, RootCAs: pool})
 		upstream, peer := net.Pipe()
 		defer conn.Close()
 		defer downstream.Close()
@@ -364,6 +370,9 @@ func TestDirectIdleTimeout(t *testing.T) {
 			ErrorLog:   log.New(io.Discard, "", 0),
 			Resolver:   resolveTestPublicAddr,
 			DialDirect: func(context.Context, netip.AddrPort) (net.Conn, error) { return upstream, nil },
+			Certificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return proxyCA.ServerLeaf([]string{proxyHost})
+			},
 		})
 		const timeout = 10 * time.Minute
 		if got := h.directIdleTimeout; got != timeout {
@@ -446,15 +455,16 @@ func TestDirectTCPHalfCloseReleasesQuota(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT = %d, want 200", resp.StatusCode)
 	}
-	clientTCP := conn.(*net.TCPConn)
+	// The client half-closes its side of the proxy's TLS connection.
+	clientTLS := conn.(*tls.Conn)
 	deadline := time.Now().Add(2 * time.Second)
-	clientTCP.SetDeadline(deadline)
+	clientTLS.SetDeadline(deadline)
 	peer.SetDeadline(deadline)
 	const request, reply = "EXAMPLE-NOT-A-SECRET-1", "EXAMPLE-NOT-A-SECRET-2"
-	if _, err := io.WriteString(clientTCP, request); err != nil {
+	if _, err := io.WriteString(clientTLS, request); err != nil {
 		t.Fatal(err)
 	}
-	if err := clientTCP.CloseWrite(); err != nil {
+	if err := clientTLS.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := io.ReadAll(peer); string(got) != request || err != nil {

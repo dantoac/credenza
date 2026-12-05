@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -75,7 +76,7 @@ func TestProxyListenerConnLimits(t *testing.T) {
 		MaxUnauthPerIP: 2,
 	})
 	inner := &fakeListener{conns: make(chan net.Conn, 16)}
-	ln := p.Listener(inner)
+	ln := p.limits(inner)
 	// One goroutine accepts, in order, like a server's accept loop.
 	accepted := make(chan net.Conn)
 	acceptDone := make(chan error, 1)
@@ -167,8 +168,8 @@ func TestProxyListenerConnLimits(t *testing.T) {
 		}
 	}
 	want := []string{
-		"1 unaudited denials (client 0, not-connect 0, conn-limit 1, rate-limited 0)",
-		"4 unaudited denials (client 0, not-connect 0, conn-limit 4, rate-limited 0)",
+		"1 unaudited denials (client 0, not-connect 0, conn-limit 1, rate-limited 0, tls 0)",
+		"4 unaudited denials (client 0, not-connect 0, conn-limit 4, rate-limited 0, tls 0)",
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("ErrorLog lines %q", lines)
@@ -186,7 +187,7 @@ func TestProxyUnauthLifetime(t *testing.T) {
 	p := New(Config{ErrorLog: log.New(io.Discard, "", 0)})
 	p.conns.setLifetime(50 * time.Millisecond)
 	inner := &fakeListener{conns: make(chan net.Conn, 2)}
-	ln := p.Listener(inner)
+	ln := p.limits(inner)
 	idle, authed := newFakeConn("192.0.2.10:1"), newFakeConn("192.0.2.10:2")
 	inner.conns <- idle
 	inner.conns <- authed
@@ -224,7 +225,9 @@ func TestProxyListenerDefaults(t *testing.T) {
 }
 
 // TestUnauthLimitPerIP: the ninth connection from one address that sends
-// nothing is closed; the first eight stay open.
+// nothing, not even a TLS ClientHello, is closed; the first eight stay
+// open: a TLS handshake not done counts against the unauthenticated
+// limits.
 func TestUnauthLimitPerIP(t *testing.T) {
 	h := newHarness(t)
 	var conns []net.Conn
@@ -248,8 +251,9 @@ func TestUnauthLimitPerIP(t *testing.T) {
 	}
 	conns[0].SetReadDeadline(time.Time{})
 	// An authenticated connection leaves the quota: a new one gets in.
-	io.WriteString(conns[0], withProxyAuth(h, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n"))
-	resp, err := http.ReadResponse(bufio.NewReader(conns[0]), &http.Request{Method: http.MethodConnect})
+	first := tls.Client(conns[0], &tls.Config{ServerName: proxyHost, RootCAs: h.proxyPool})
+	io.WriteString(first, withProxyAuth(h, "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n"))
+	resp, err := http.ReadResponse(bufio.NewReader(first), &http.Request{Method: http.MethodConnect})
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT on the first connection: %v %v", resp, err)
 	}
@@ -393,7 +397,7 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 	if n := len(h.auditEvents()); n != 6 {
 		t.Fatalf("audit has %d events, want 6 (the port deny after a full refill)", n)
 	}
-	conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+	conn, err := h.dialBroker()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,8 +409,8 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 	// The episode's first deny is audited, so only the 5th is counted.
 	lines := h.unauditedLines()
 	want := []string{
-		"1 unaudited denials (client 0, not-connect 0, conn-limit 0, rate-limited 1)",
-		"1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0)",
+		"1 unaudited denials (client 0, not-connect 0, conn-limit 0, rate-limited 1, tls 0)",
+		"1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0, tls 0)",
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("ErrorLog lines %q", lines)
@@ -642,7 +646,7 @@ func TestUnauthPerIPv6Prefix(t *testing.T) {
 func TestPromoteRefusesGoneConn(t *testing.T) {
 	p := New(Config{ErrorLog: log.New(io.Discard, "", 0)})
 	inner := &fakeListener{conns: make(chan net.Conn, 3)}
-	ln := p.Listener(inner)
+	ln := p.limits(inner)
 	next := func(addr string) *limitConn {
 		t.Helper()
 		inner.conns <- newFakeConn(addr)

@@ -82,8 +82,10 @@ func (c *limitConn) directContext(parent context.Context) (context.Context, cont
 	return ctx, cancel
 }
 
-func (h *Handler) serveDirect(parent context.Context, conn *limitConn, br *bufio.Reader, ev audit.Event) {
-	ctx, cancel := conn.directContext(parent)
+// serveDirect opens a direct tunnel for ev.Host on conn, the hijacked
+// connection (TLS over lc), whose reader br may hold bytes already read.
+func (h *Handler) serveDirect(parent context.Context, lc *limitConn, conn net.Conn, br *bufio.Reader, ev audit.Event) {
+	ctx, cancel := lc.directContext(parent)
 	defer cancel()
 	if ctx.Err() != nil {
 		return
@@ -134,9 +136,11 @@ func (h *Handler) serveDirect(parent context.Context, conn *limitConn, br *bufio
 	}
 
 	// Closing both ends also releases copies blocked on the upstream.
+	// The client's end is closed under its TLS layer: a TLS close first
+	// writes an alert, which waits on a peer that does not read.
 	stop := context.AfterFunc(ctx, func() {
 		upstream.Close()
-		conn.Close()
+		lc.Close()
 	})
 	defer stop()
 	idle := newDirectIdle(h.directIdleTimeout, cancel)
