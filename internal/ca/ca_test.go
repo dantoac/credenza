@@ -4,6 +4,7 @@
 package ca
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -63,12 +64,17 @@ func verifyLeaf(t *testing.T, c *CA, host string, at time.Time) error {
 	if err != nil {
 		t.Fatalf("Leaf(%q): %v", host, err)
 	}
+	return verifyLeafWithRoot(t, cert, c, host, at)
+}
+
+func verifyLeafWithRoot(t *testing.T, cert *tls.Certificate, root *CA, host string, at time.Time) error {
+	t.Helper()
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
 		t.Fatalf("parse leaf: %v", err)
 	}
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(c.CertPEM()) {
+	if !pool.AppendCertsFromPEM(root.CertPEM()) {
 		t.Fatal("CertPEM is not a usable PEM certificate")
 	}
 	_, err = leaf.Verify(x509.VerifyOptions{
@@ -78,6 +84,146 @@ func verifyLeaf(t *testing.T, c *CA, host string, at time.Time) error {
 		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	})
 	return err
+}
+
+func reissuedCA(t *testing.T) (old, renewed *CA) {
+	t.Helper()
+	certPEM, keyPEM, err := New(DefaultName, []string{"example.com"}, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err = Load(certPEM, keyPEM, fixedClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := testNow.Add(24 * time.Hour)
+	certPEM, err = Reissue(certPEM, keyPEM, []string{"example.org", "example.com", "example.org"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed, err = Load(certPEM, keyPEM, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("load reissued CA with original key: %v", err)
+	}
+	return old, renewed
+}
+
+func TestReissueSameKeyAndSubject(t *testing.T) {
+	old, renewed := reissuedCA(t)
+	if !bytes.Equal(renewed.cert.SubjectKeyId, old.cert.SubjectKeyId) ||
+		!bytes.Equal(renewed.cert.RawSubject, old.cert.RawSubject) ||
+		!bytes.Equal(renewed.cert.RawSubjectPublicKeyInfo, old.cert.RawSubjectPublicKeyInfo) {
+		t.Fatal("reissued certificate changed the subject, key ID, or public key")
+	}
+	if renewed.cert.SerialNumber.Cmp(old.cert.SerialNumber) == 0 {
+		t.Error("reissued certificate kept the original serial")
+	}
+	if !renewed.cert.NotBefore.Equal(old.cert.NotBefore) {
+		t.Error("reissued certificate changed NotBefore")
+	}
+	if !renewed.cert.NotAfter.Equal(old.cert.NotAfter) {
+		t.Error("reissued certificate changed NotAfter")
+	}
+	if !renewed.cert.PermittedDNSDomainsCritical ||
+		!slices.EqualFunc(renewed.cert.ExcludedIPRanges, old.cert.ExcludedIPRanges, func(a, b *net.IPNet) bool {
+			return a.IP.Equal(b.IP) && bytes.Equal(a.Mask, b.Mask)
+		}) {
+		t.Error("reissued certificate changed criticality or excluded IP ranges")
+	}
+	domains := renewed.Domains()
+	if !slices.Equal(domains, []string{"example.com", "example.org"}) {
+		t.Fatalf("reissued CA domains = %v", domains)
+	}
+	domains[0] = "example.org"
+	if renewed.Domains()[0] != "example.com" {
+		t.Error("Domains exposed the CA's internal slice")
+	}
+}
+
+func TestReissueOldCAStillVerifiesOldHost(t *testing.T) {
+	old, renewed := reissuedCA(t)
+	const host = "api.example.com"
+	leaf, err := renewed.Leaf(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyLeafWithRoot(t, leaf, old, host, renewed.now()); err != nil {
+		t.Fatalf("old root rejected leaf from reissued CA: %v", err)
+	}
+}
+
+func TestReissueNewHostOnlyWithNewCA(t *testing.T) {
+	old, renewed := reissuedCA(t)
+	const host = "api.example.org"
+	leaf, err := renewed.Leaf(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invalid x509.CertificateInvalidError
+	err = verifyLeafWithRoot(t, leaf, old, host, renewed.now())
+	if !errors.As(err, &invalid) || invalid.Reason != x509.CANotAuthorizedForThisName {
+		t.Fatalf("old root verification = %v, want name constraint failure", err)
+	}
+	if err := verifyLeafWithRoot(t, leaf, renewed, host, renewed.now()); err != nil {
+		t.Fatalf("reissued root rejected new host: %v", err)
+	}
+}
+
+func TestReissueRejectsUnconstrainedCA(t *testing.T) {
+	certPEM, keyPEM, err := New(DefaultName, nil, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "CA has no name constraints; nothing to add"
+	if _, err := Reissue(certPEM, keyPEM, []string{"example.org"}, testNow); err == nil || err.Error() != want {
+		t.Fatalf("Reissue error = %v, want %q", err, want)
+	}
+}
+
+func TestLiveAddDomainSaveFails(t *testing.T) {
+	old := newCA(t, []string{"example.com"}, fixedClock)
+	live := NewLive(old)
+	saveErr := errors.New("test save failed")
+	err := live.AddDomain("example.org", func(certPEM []byte) error {
+		if live.Get() != old || bytes.Equal(certPEM, old.CertPEM()) {
+			t.Error("save did not receive a new certificate before publication")
+		}
+		return saveErr
+	})
+	if !errors.Is(err, saveErr) {
+		t.Fatalf("AddDomain error = %v, want %v", err, saveErr)
+	}
+	if live.Get() != old {
+		t.Error("failed save replaced the live CA")
+	}
+}
+
+func TestLiveAddDomainConcurrent(t *testing.T) {
+	live := NewLive(newCA(t, []string{"example.com"}, fixedClock))
+	var saved []byte
+	var mu sync.Mutex
+	save := func(certPEM []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		saved = certPEM
+		return nil
+	}
+	var additions sync.WaitGroup
+	for _, domain := range []string{"example.org", "api.example.org"} {
+		additions.Go(func() {
+			if err := live.AddDomain(domain, save); err != nil {
+				t.Errorf("AddDomain(%q): %v", domain, err)
+			}
+		})
+	}
+	additions.Wait()
+	want := []string{"api.example.org", "example.com", "example.org"}
+	if got := slices.Sorted(slices.Values(live.Get().Domains())); !slices.Equal(got, want) {
+		t.Errorf("live domains = %v, want %v", got, want)
+	}
+	if !bytes.Equal(live.CertPEM(), saved) {
+		t.Error("live CA differs from the last saved certificate")
+	}
 }
 
 func TestNewCAVerifiesLeaf(t *testing.T) {

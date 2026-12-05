@@ -207,7 +207,7 @@ func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	h.caPool = caPool
 	secrets := map[string]string{"github-app": ghSecret, "claude-oauth": clSecret, "example-key": keySecret}
 	cfg := Config{
-		CA:     authority,
+		CA:     ca.NewLive(authority),
 		Tokens: h.tokens,
 		Secret: func(name string) (string, bool) {
 			v, ok := secrets[name]

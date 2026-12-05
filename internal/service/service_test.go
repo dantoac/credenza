@@ -133,7 +133,7 @@ func (f *fakeRefresher) forgotten() []string {
 	return append([]string(nil), f.forgot...)
 }
 func (f *fakeCA) CertPEM() []byte { return nil }
-func (f *fakeCA) AddDomain(d string) error {
+func (f *fakeCA) AddDomain(d string, _ func([]byte) error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.domains = append(f.domains, d)
