@@ -202,3 +202,28 @@ func TestDiffProfiles(t *testing.T) {
 		t.Fatalf("Diff =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestDiffHidesProfileExtra(t *testing.T) {
+	p := policy.Profile{
+		TokenURL: "https://auth.example.com/oauth/token",
+		ClientID: "example-client",
+		Encoding: "form",
+		Extra:    map[string]string{"audience": "canary-e1"},
+		Scheme:   "Bearer",
+		Lifetime: []string{"expires_in"},
+	}
+	before := baseData()
+	before.Profiles = map[string]policy.Profile{"example-a": p}
+	after := before.Clone()
+	after.Profiles["example-a"].Extra["audience"] = "canary-e2"
+	after.Profiles["example-b"] = p
+	got := Diff(before, after)
+	for _, l := range got {
+		if strings.Contains(l, "canary") {
+			t.Errorf("line %q contains an extra value", l)
+		}
+	}
+	if !slices.Contains(got, "~ profile example-a extra=changed") {
+		t.Fatalf("Diff = %q, want extra=changed", got)
+	}
+}

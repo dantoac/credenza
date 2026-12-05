@@ -40,7 +40,8 @@ type element struct {
 // changed one shows each changed field with its new value. A secret's
 // value or refresh token and a client's proxy secret are never shown,
 // only "value=changed", "refresh_token=changed" or "proxy_secret=changed";
-// a secret's type, profile and meta are shown. The identity and the CA
+// a secret's type, profile and meta are shown. A profile's extra members
+// are hidden the same way ("extra=changed"). The identity and the CA
 // show no content at all. The whole diff is cut to maxDiffBytes, ending in
 // " ...(truncated)".
 func Diff(before, after *store.Data) []string {
@@ -148,7 +149,13 @@ func secrets(d *store.Data) map[string]element {
 func profiles(d *store.Data) map[string]element {
 	m := make(map[string]element, len(d.Profiles))
 	for name, p := range d.Profiles {
-		m[name] = element{fields: fields(p)}
+		// Extra members go into the refresh request body and may hold a
+		// client secret, so they are compared but never shown.
+		extra := fields(p.Extra)
+		p.Extra = nil
+		f := fields(p)
+		delete(f, "extra")
+		m[name] = element{fields: f, hidden: map[string]string{"extra": object(extra)}}
 	}
 	return m
 }
