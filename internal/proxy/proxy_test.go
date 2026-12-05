@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1430,10 +1431,35 @@ func TestAuditPathRedacted(t *testing.T) {
 			}
 		})
 	}
-	h := newHarness(t)
-	tok := h.mintBound(policy.Binding{Header: "Authorization"})
-	h.do(newRequest(t, "GET", "https://api.example.com/v1/items", "Bearer "+tok))
-	if e := h.lastAudit(); e.Decision != "allow" || e.Path != "/v1/items" {
-		t.Errorf("allow audit %+v, want path /v1/items", e)
+	// Another live token of the client as a path segment: denied, never
+	// forwarded with its path hidden.
+	t.Run("other live token in the path", func(t *testing.T) {
+		h := newHarness(t)
+		tok := h.mintBound(policy.Binding{Header: "Authorization"})
+		other := h.mintBound(policy.Binding{Header: "Authorization"})
+		resp, body := h.do(newRequest(t, "GET", "https://api.example.com/v1/"+other, "Bearer "+tok))
+		h.wantDenied(resp, body, "token-elsewhere")
+		if e := h.lastAudit(); e.Path != "<redacted>" {
+			t.Errorf("audit path %q, want <redacted>", e.Path)
+		}
+	})
+	// An allowed request always audits its path: a short non-token value
+	// in another credential header must not hide it.
+	for _, extra := range []string{"", "a", "/", "v1"} {
+		t.Run("allow with X-Api-Key "+strconv.Quote(extra), func(t *testing.T) {
+			h := newHarness(t)
+			tok := h.mintBound(policy.Binding{Header: "Authorization"})
+			req := newRequest(t, "GET", "https://api.example.com/v1/items", "Bearer "+tok)
+			if extra != "" {
+				req.Header.Set("X-Api-Key", extra)
+			}
+			resp, body := h.do(req)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d, body %q", resp.StatusCode, body)
+			}
+			if e := h.lastAudit(); e.Decision != "allow" || e.Path != "/v1/items" {
+				t.Errorf("allow audit %+v, want path /v1/items", e)
+			}
+		})
 	}
 }

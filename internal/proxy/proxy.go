@@ -407,7 +407,8 @@ type tunnel struct {
 
 func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := t.h
-	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: h.auditPath(r), Client: t.client, Addr: t.addr.String()}
+	path, liveInPath := h.auditPath(r)
+	ev := audit.Event{Event: "proxy", Host: t.host, Method: r.Method, Path: path, Client: t.client, Addr: t.addr.String()}
 	rec, ok := h.checkClient(t.client, t.secret, t.addr)
 	if !ok {
 		// The client's record no longer admits this tunnel: end it.
@@ -450,7 +451,7 @@ func (t *tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.deny(w, ev, reasonHeader)
 		return
 	}
-	if tokenInPath(r.URL, found.Cred.Token) {
+	if liveInPath || tokenInPath(r.URL, found.Cred.Token) {
 		t.deny(w, ev, reasonElsewhere)
 		return
 	}
@@ -534,27 +535,31 @@ func (t *tunnel) denyStatus(w http.ResponseWriter, ev audit.Event, reason string
 // redactedPath replaces, in audit events, a path that may hold a token.
 const redactedPath = "<redacted>"
 
-// auditPath returns the path of r to audit: redactedPath when it holds
-// the text of a token presented in a credential header, live or not, or
-// when one of its segments is a live token. Every audit event of a tunnel
-// request uses it, so the audit log never holds a token sent in the path,
+// auditPath returns the path of r to audit, and true when it holds a live
+// token: the text of a live token presented in a credential header, or a
+// path segment that is a live token. Such a path is audited as
+// redactedPath, and the request is denied (token-elsewhere) before it can
+// be forwarded, so an allowed request always audits its real path.
+// Only live tokens count: a short non-token value in a credential header
+// must not hide the path. Every audit event of a tunnel request uses it,
 // whatever check denies the request.
-func (h *Handler) auditPath(r *http.Request) string {
+func (h *Handler) auditPath(r *http.Request) (string, bool) {
 	p := r.URL.Path
+	live := func(tok string) bool {
+		_, ok := h.cfg.Tokens.Lookup(tok)
+		return ok
+	}
 	for _, tok := range presentedTokens(r.Header) {
-		if strings.Contains(p, tok) {
-			return redactedPath
+		if strings.Contains(p, tok) && live(tok) {
+			return redactedPath, true
 		}
 	}
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "" {
-			continue
-		}
-		if _, ok := h.cfg.Tokens.Lookup(seg); ok {
-			return redactedPath
+		if seg != "" && live(seg) {
+			return redactedPath, true
 		}
 	}
-	return p
+	return p, false
 }
 
 // tokenInPath reports whether tok appears in the path of u, decoded or as

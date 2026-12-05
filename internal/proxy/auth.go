@@ -76,7 +76,8 @@ func FindCredential(h http.Header, lookup func(tok string) bool) (Found, error) 
 }
 
 // presentedTokens returns the token text of every credential header value
-// of h that parses as FindCredential parses it, live or not.
+// of h that parses as FindCredential parses it, live or not; the caller
+// checks liveness.
 func presentedTokens(h http.Header) []string {
 	var toks []string
 	for _, name := range policy.CredentialHeaders {
