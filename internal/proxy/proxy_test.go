@@ -869,13 +869,13 @@ func TestProxyUnauditedDeniesRateLimited(t *testing.T) {
 	if events := h.auditEvents(); len(events) != 0 {
 		t.Fatalf("audit log gained %d events", len(events))
 	}
-	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0, tls 0)") {
+	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0, tls-handshake 0)") {
 		t.Fatalf("ErrorLog lines %q", lines)
 	}
 	h.clock.Advance(61 * time.Second)
 	send()
 	lines := h.unauditedLines()
-	if len(lines) != 2 || !strings.Contains(lines[1], "100 unaudited denials (client 0, not-connect 100, conn-limit 0, rate-limited 0, tls 0) since ") {
+	if len(lines) != 2 || !strings.Contains(lines[1], "100 unaudited denials (client 0, not-connect 100, conn-limit 0, rate-limited 0, tls-handshake 0) since ") {
 		t.Fatalf("ErrorLog lines %q", lines)
 	}
 	if !strings.HasPrefix(lines[1], "credenza: proxy: ") || strings.Contains(lines[1], "anthropic") {

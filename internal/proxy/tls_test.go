@@ -6,6 +6,7 @@ package proxy
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -102,7 +103,7 @@ func TestProxyTLSHandshakeErrorCounted(t *testing.T) {
 		t.Fatal("handshake with an unknown ALPN protocol succeeded")
 	}
 	waitFor(t, "the tls count", func() bool { return len(h.unauditedLines()) == 1 })
-	if log := h.errLog.String(); strings.Contains(log, "canary-1") || !strings.Contains(h.unauditedLines()[0], ", tls 1)") {
+	if log := h.errLog.String(); strings.Contains(log, "canary-1") || !strings.Contains(h.unauditedLines()[0], ", tls-handshake 1)") {
 		t.Errorf("ErrorLog %q, want one count line with tls 1 and no peer text", log)
 	}
 }
@@ -116,9 +117,67 @@ func TestProxyCloseClientTLS(t *testing.T) {
 		t.Fatalf("CONNECT: status %d", resp.StatusCode)
 	}
 	h.handler.CloseClient("laptop")
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := bufio.NewReader(br).ReadByte(); err == nil {
-		t.Fatal("tunnel still open after CloseClient")
+	// Fails on a timeout: the tunnel must end, not just stay silent.
+	wantClosed(t, conn, br, 5*time.Second, 0)
+}
+
+// TestProxyHalfOpenHandshakeExpires: a connection that sends part of a
+// ClientHello and stops is closed by the unauthenticated lifetime, and
+// its slot is freed.
+func TestProxyHalfOpenHandshakeExpires(t *testing.T) {
+	h := newHarness(t)
+	// Shorter than the server's 10 s handshake bound, so only the
+	// unauthenticated lifetime can close it.
+	h.handler.conns.setLifetime(200 * time.Millisecond)
+	conn, err := net.Dial("tcp", h.broker.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// A TLS record header announcing a handshake of 80 bytes, then nothing.
+	conn.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x50, 0x01})
+	wantClosed(t, conn, bufio.NewReader(conn), 5*time.Second, 0)
+	waitFor(t, "the slot freed", func() bool {
+		u, _ := h.unauthCounts()
+		return u == 0
+	})
+}
+
+// TestProxyCertificateErrorLogBounded: a failing listener certificate is
+// logged once a minute, with the number of failures between lines.
+func TestProxyCertificateErrorLogBounded(t *testing.T) {
+	h := newHarness(t, func(cfg *Config) {
+		cfg.Certificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return nil, errors.New("canary-2")
+		}
+	})
+	lines := func() []string {
+		var out []string
+		for line := range strings.SplitSeq(h.errLog.String(), "\n") {
+			if strings.Contains(line, "listener certificate") {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+	handshake := func() {
+		t.Helper()
+		if c, err := h.dialBroker(); err == nil {
+			c.Close()
+			t.Fatal("handshake without a certificate succeeded")
+		}
+	}
+	for range 3 {
+		handshake()
+	}
+	if got := lines(); len(got) != 1 {
+		t.Fatalf("certificate lines %q, want 1 after 3 failures", got)
+	}
+	h.clock.Advance(time.Minute)
+	handshake()
+	got := lines()
+	if len(got) != 2 || !strings.Contains(got[1], "(2 more since the last line)") {
+		t.Fatalf("certificate lines %q, want a second line counting 2 more", got)
 	}
 }
 

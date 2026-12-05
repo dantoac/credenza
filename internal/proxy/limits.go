@@ -51,7 +51,7 @@ func (h *Handler) tlsConfig() *tls.Config {
 			}
 			cert, err := h.cfg.Certificate(hello)
 			if err != nil {
-				h.cfg.ErrorLog.Printf("credenza: proxy: listener certificate: %v", err)
+				h.certFailed(err)
 			}
 			return cert, err
 		},

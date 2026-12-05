@@ -229,7 +229,11 @@ func (c *cli) serve(args []string) int {
 	st := state.New(storeFile, pass, d, filepath.Join(f.dir, "backup"), f.backupKeep, c.e.now)
 	proxyCA, err := ensureProxyCA(st, auditLog, errLog, f.proxyNames, c.e.now)
 	if err == nil {
-		// Issued now, so a CA that cannot sign for the names fails here.
+		// Each name verified against the CA's constraint now, so a CA
+		// that cannot serve one fails here and not at every handshake.
+		err = checkProxyNames(proxyCA, f.proxyNames)
+	}
+	if err == nil {
 		_, err = proxyCA.ServerLeaf(f.proxyNames)
 	}
 	if err != nil {

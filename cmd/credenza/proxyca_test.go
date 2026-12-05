@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/store"
 )
 
@@ -119,4 +120,24 @@ func TestServeProxyNameRejectsIP(t *testing.T) {
 		}
 	}
 	assertNotExist(t, filepath.Join(dir, "run"))
+}
+
+// TestCheckProxyNames: a proxy CA that cannot sign for a -proxy-name fails
+// with a fixed message naming it; one that can passes.
+func TestCheckProxyNames(t *testing.T) {
+	certPEM, keyPEM, err := ca.NewProxy([]string{"localhost"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := ca.Load(certPEM, keyPEM, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkProxyNames(c, []string{"localhost"}); err != nil {
+		t.Fatalf("covered name: %v", err)
+	}
+	err = checkProxyNames(c, []string{"localhost", "credenza-host"})
+	if err == nil || err.Error() != "the proxy CA does not cover -proxy-name credenza-host" {
+		t.Fatalf("uncovered name: %v", err)
+	}
 }

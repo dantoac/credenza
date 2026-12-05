@@ -7,6 +7,8 @@ import (
 	"bufio"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"io"
 	"log"
 	"net/http"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dantoac/credenza/internal/store"
 )
 
 // stdLog records everything written to the standard log package outside
@@ -88,6 +92,16 @@ func TestSecretNeverLeaks(t *testing.T) {
 	}})
 	laptop := s.enroll(t, "laptop", map[string]any{"perms": []string{"mint", "proxy"}, "mint": []string{"both"}})
 	secrets = append(secrets, laptop.proxySecret)
+	secrets = append(secrets, caKeyNeedles(t, dir, s.io.pass)...)
+	// A handshake the proxy refuses, with peer text in its ALPN list.
+	if c, err := tls.Dial("tcp", s.proxyAddr, &tls.Config{ServerName: "localhost", RootCAs: s.proxyPool(t), NextProtos: []string{"canary-alpn"}}); err == nil {
+		c.Close()
+		t.Fatal("a handshake with an unknown ALPN protocol succeeded")
+	}
+	waitFor(t, "the failed handshake counted", func() bool { return strings.Contains(s.io.errb.String(), "tls-handshake 1)") })
+	if strings.Contains(s.io.errb.String(), "canary-alpn") {
+		t.Fatal("serve logged the peer's ALPN text")
+	}
 	for _, args := range [][]string{
 		{"client", "list", "-dir", dir},
 		{"scope", "show", "-dir", dir, "both"},
@@ -251,4 +265,26 @@ func TestSecretNeverLeaks(t *testing.T) {
 	if got := stdLog.String(); got != "" {
 		t.Errorf("the standard log package was written to:\n%s", got)
 	}
+}
+
+// caKeyNeedles are the private keys of the credenza CA and the proxy CA
+// in the store of dir: each as PEM, as its base64 body and as raw DER.
+func caKeyNeedles(t *testing.T, dir, passphrase string) []string {
+	t.Helper()
+	d, err := store.Load(filepath.Join(dir, "store.enc"), passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.CA == nil || d.ProxyCA == nil {
+		t.Fatal("store lacks a CA")
+	}
+	var out []string
+	for _, keyPEM := range []string{d.CA.KeyPEM, d.ProxyCA.KeyPEM} {
+		b, _ := pem.Decode([]byte(keyPEM))
+		if b == nil {
+			t.Fatal("CA key is not PEM")
+		}
+		out = append(out, keyPEM, base64.StdEncoding.EncodeToString(b.Bytes)[:64], string(b.Bytes))
+	}
+	return out
 }

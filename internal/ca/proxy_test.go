@@ -6,6 +6,7 @@ package ca
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -43,8 +44,25 @@ func TestProxyCACoversOnlyProxyNames(t *testing.T) {
 	if !slices.Equal(cert.PermittedDNSDomains, names) || !cert.PermittedDNSDomainsCritical {
 		t.Errorf("permitted %v critical %v, want %v critical", cert.PermittedDNSDomains, cert.PermittedDNSDomainsCritical, names)
 	}
-	if len(cert.ExcludedIPRanges) != 2 || len(cert.PermittedIPRanges) != 0 {
-		t.Errorf("IP ranges permitted %v excluded %v, want every IPv4 and IPv6 excluded", cert.PermittedIPRanges, cert.ExcludedIPRanges)
+	var excluded []string
+	for _, r := range cert.ExcludedIPRanges {
+		excluded = append(excluded, r.String())
+	}
+	if !slices.Equal(excluded, []string{"0.0.0.0/0", "::/0"}) || len(cert.PermittedIPRanges) != 0 {
+		t.Errorf("IP ranges permitted %v excluded %q, want 0.0.0.0/0 and ::/0 excluded", cert.PermittedIPRanges, excluded)
+	}
+	// A leaf the proxy CA key signs for an intercepted host fails on the
+	// name constraint, not on its SAN.
+	stray, err := c.ServerLeaf([]string{"api.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	_, err = stray.Leaf.Verify(x509.VerifyOptions{Roots: pool, DNSName: "api.example.com", CurrentTime: testNow})
+	var invalid x509.CertificateInvalidError
+	if !errors.As(err, &invalid) || invalid.Reason != x509.CANotAuthorizedForThisName {
+		t.Errorf("leaf for an intercepted host: %v, want CANotAuthorizedForThisName", err)
 	}
 	if err := c.CheckHost("api.example.com"); err == nil {
 		t.Error("the proxy CA signs a leaf for an intercepted host")

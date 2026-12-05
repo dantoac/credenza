@@ -18,6 +18,19 @@ import (
 	"github.com/dantoac/credenza/internal/store"
 )
 
+// checkProxyNames verifies, for each name, a leaf of c against c's name
+// constraint (ca.CA.CheckHost): CreateCertificate does not check the
+// constraint, so this is what proves c can serve the proxy names. The
+// error is fixed text and the name, which the flag already validated.
+func checkProxyNames(c *ca.CA, names []string) error {
+	for _, n := range names {
+		if c.CheckHost(n) != nil {
+			return fmt.Errorf("the proxy CA does not cover -proxy-name %s", n)
+		}
+	}
+	return nil
+}
+
 // ensureProxyCA returns the proxy CA of the store when its names are
 // names (sorted, no repeats). Otherwise it creates a new proxy CA for
 // names, with a new key, saves it in the store and writes a "ca" audit

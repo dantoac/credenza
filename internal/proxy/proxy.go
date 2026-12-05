@@ -144,10 +144,15 @@ func (w handshakeLog) Write(p []byte) (int, error) {
 // carried a credential; the header's name is remote text and is not logged.
 const dropLine = "credenza: proxy: dropped a response header carrying a credential"
 
+// reasonHandshake counts a failed TLS handshake on the proxy listener in
+// the unaudited summary. It is never audited and never answered, so it is
+// not one of the deny reasons below; reasonTLS is the inner handshake of
+// an intercepted tunnel.
+const reasonHandshake = "tls-handshake"
+
 // Deny reasons written to the audit log and to deny bodies.
 const (
-	reasonClient       = "client"        // a failed Proxy-Authorization: counted, not audited; audited in a tunnel whose client record changed
-	reasonHandshake    = "tls-handshake" // a failed TLS handshake on the proxy listener: counted, never audited
+	reasonClient       = "client" // a failed Proxy-Authorization: counted, not audited; audited in a tunnel whose client record changed
 	reasonNotConnect   = "not-connect"
 	reasonConnLimit    = "conn-limit"   // counted at accept, never answered; audited with a 429 over a client's quota
 	reasonRateLimited  = "rate-limited" // a deny over its client's rate: the first audited, the rest counted
@@ -182,6 +187,33 @@ type Handler struct {
 	conns     *connTable
 	mu        sync.Mutex
 	unaudited unaudited
+	certLog   certLog
+}
+
+// certLog bounds the log of a failing listener certificate to one line a
+// minute, which says how many failures it did not log.
+type certLog struct {
+	mu      sync.Mutex
+	last    time.Time
+	skipped int
+}
+
+// certFailed logs err unless a line was logged less than a minute ago.
+func (h *Handler) certFailed(err error) {
+	now := h.cfg.Now()
+	l := &h.certLog
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.last.IsZero() && now.Sub(l.last) < unauditedReportEvery {
+		l.skipped++
+		return
+	}
+	if l.skipped > 0 {
+		h.cfg.ErrorLog.Printf("credenza: proxy: listener certificate: %v (%d more since the last line)", err, l.skipped)
+	} else {
+		h.cfg.ErrorLog.Printf("credenza: proxy: listener certificate: %v", err)
+	}
+	l.last, l.skipped = now, 0
 }
 
 // unaudited counts the denies that write no audit event.
@@ -941,7 +973,7 @@ func (h *Handler) count(reason string) {
 		u.since = now
 	}
 	if !u.reported || now.Sub(u.since) >= unauditedReportEvery {
-		h.cfg.ErrorLog.Printf("credenza: proxy: %d unaudited denials (client %d, not-connect %d, conn-limit %d, rate-limited %d, tls %d) since %s",
+		h.cfg.ErrorLog.Printf("credenza: proxy: %d unaudited denials (client %d, not-connect %d, conn-limit %d, rate-limited %d, tls-handshake %d) since %s",
 			u.client+u.notConnect+u.connLimit+u.rateLimited+u.handshake, u.client, u.notConnect, u.connLimit, u.rateLimited, u.handshake,
 			u.since.UTC().Format(time.RFC3339))
 		*u = unaudited{since: now, reported: true}

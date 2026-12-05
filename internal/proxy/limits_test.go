@@ -168,8 +168,8 @@ func TestProxyListenerConnLimits(t *testing.T) {
 		}
 	}
 	want := []string{
-		"1 unaudited denials (client 0, not-connect 0, conn-limit 1, rate-limited 0, tls 0)",
-		"4 unaudited denials (client 0, not-connect 0, conn-limit 4, rate-limited 0, tls 0)",
+		"1 unaudited denials (client 0, not-connect 0, conn-limit 1, rate-limited 0, tls-handshake 0)",
+		"4 unaudited denials (client 0, not-connect 0, conn-limit 4, rate-limited 0, tls-handshake 0)",
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("ErrorLog lines %q", lines)
@@ -409,8 +409,8 @@ func TestProxyAuditedDeniesRateLimited(t *testing.T) {
 	// The episode's first deny is audited, so only the 5th is counted.
 	lines := h.unauditedLines()
 	want := []string{
-		"1 unaudited denials (client 0, not-connect 0, conn-limit 0, rate-limited 1, tls 0)",
-		"1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0, tls 0)",
+		"1 unaudited denials (client 0, not-connect 0, conn-limit 0, rate-limited 1, tls-handshake 0)",
+		"1 unaudited denials (client 0, not-connect 1, conn-limit 0, rate-limited 0, tls-handshake 0)",
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("ErrorLog lines %q", lines)
