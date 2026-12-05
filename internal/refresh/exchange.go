@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dantoac/credenza/internal/policy"
 )
@@ -65,6 +67,9 @@ type PermanentError struct {
 }
 
 func (e *PermanentError) Error() string {
+	if e.Code == "" {
+		return fmt.Sprintf("refresh refused: status %d", e.Status)
+	}
 	return fmt.Sprintf("refresh refused: status %d %s", e.Status, e.Code)
 }
 
@@ -94,7 +99,10 @@ func NewHTTPClient() *http.Client {
 // error is transient. No error carries refreshToken or response text.
 func Exchange(ctx context.Context, hc *http.Client, p policy.Profile, refreshToken string, now time.Time) (Result, error) {
 	if hc == nil {
-		hc = NewHTTPClient()
+		return Result{}, errors.New("refresh: no HTTP client")
+	}
+	if u, err := url.Parse(p.TokenURL); err != nil || u.Scheme != "https" {
+		return Result{}, errors.New("refresh: token URL must use https")
 	}
 	body, ctype, err := requestBody(p, refreshToken)
 	if err != nil {
@@ -109,11 +117,7 @@ func Exchange(ctx context.Context, hc *http.Client, p policy.Profile, refreshTok
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return Result{}, fmt.Errorf("refresh: request failed: %w", err)
+		return Result{}, transportError(err)
 	}
 	defer resp.Body.Close()
 
@@ -132,6 +136,36 @@ func Exchange(ctx context.Context, hc *http.Client, p policy.Profile, refreshTok
 		return Result{}, &PermanentError{Status: resp.StatusCode, Code: errorCodeOf(raw)}
 	}
 	return Result{}, fmt.Errorf("refresh: unexpected status %d", resp.StatusCode)
+}
+
+// transportError maps an error of the HTTP client to a fixed text. The
+// client's own text is never kept: for a malformed response it quotes what
+// the endpoint sent. Only sentinels that carry no remote text are wrapped.
+func transportError(err error) error {
+	var (
+		netErr  net.Error
+		dnsErr  *net.DNSError
+		opErr   *net.OpError
+		verify  *tls.CertificateVerificationError
+		unknown x509.UnknownAuthorityError
+		host    x509.HostnameError
+		invalid x509.CertificateInvalidError
+	)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("refresh: request canceled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("refresh: request timed out: %w", context.DeadlineExceeded)
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return errors.New("refresh: request timed out")
+	case errors.As(err, &dnsErr):
+		return errors.New("refresh: name resolution failed")
+	case errors.As(err, &verify), errors.As(err, &unknown), errors.As(err, &host), errors.As(err, &invalid):
+		return errors.New("refresh: certificate rejected")
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		return errors.New("refresh: connection failed")
+	}
+	return errors.New("refresh: request failed")
 }
 
 func requestBody(p policy.Profile, refreshToken string) ([]byte, string, error) {
@@ -195,7 +229,9 @@ func parseSuccess(p policy.Profile, raw []byte, sent string, now time.Time) (Res
 	}
 	res := Result{AccessToken: r.AccessToken}
 	if r.RefreshToken != "" && r.RefreshToken != sent {
-		if !cleanToken(r.RefreshToken) {
+		// The refresh token travels in an encoded body, never in a
+		// header, so only its encoding matters.
+		if !utf8.ValidString(r.RefreshToken) {
 			return Result{}, errors.New("refresh: refresh_token is not usable")
 		}
 		res.RefreshToken = r.RefreshToken
@@ -228,7 +264,7 @@ func expiry(p policy.Profile, expiresIn any, access string, now time.Time) (time
 				return now.Add(d), "expires_in"
 			}
 		case "jwt-exp":
-			if t, ok := jwtExp(access); ok {
+			if t, ok := jwtExp(access, now.Add(p.Margin())); ok {
 				return t, "jwt-exp"
 			}
 		default:
@@ -263,8 +299,10 @@ func expiresInDuration(v any) (time.Duration, bool) {
 }
 
 // jwtExp reads exp from the body of a three-part JWT. The signature is not
-// checked: the value only schedules the next renewal.
-func jwtExp(tok string) (time.Time, bool) {
+// checked: the value only schedules the next renewal. An exp that is not
+// after floor gives no value: the issuer's clock may be ahead of ours, and
+// an already-due expiry would renew on every request.
+func jwtExp(tok string, floor time.Time) (time.Time, bool) {
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {
 		return time.Time{}, false
@@ -283,5 +321,9 @@ func jwtExp(tok string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	sec, frac := math.Modf(c.Exp)
-	return time.Unix(int64(sec), int64(frac*1e9)), true
+	t := time.Unix(int64(sec), int64(frac*1e9))
+	if !t.After(floor) {
+		return time.Time{}, false
+	}
+	return t, true
 }

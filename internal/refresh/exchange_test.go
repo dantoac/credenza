@@ -54,7 +54,9 @@ func reply(status int, body string) http.HandlerFunc {
 
 func exchange(t *testing.T, srv *httptest.Server, p policy.Profile) (Result, error) {
 	t.Helper()
-	return Exchange(context.Background(), srv.Client(), p, "EXAMPLE-REFRESH-1", testNow)
+	hc := srv.Client()
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return Exchange(context.Background(), hc, p, "EXAMPLE-REFRESH-1", testNow)
 }
 
 func TestExchangeJSONBody(t *testing.T) {
@@ -174,6 +176,15 @@ func TestLifetimeSources(t *testing.T) {
 		{"expires_in zero gives no value", []string{"expires_in", "30m"},
 			`{"access_token":"EXAMPLE-ACCESS-1","expires_in":0}`,
 			testNow.Add(30 * time.Minute), "fixed"},
+		{"expired JWT falls back to expires_in", []string{"jwt-exp", "expires_in"},
+			fmt.Sprintf(`{"access_token":%q,"expires_in":3600}`, testJWT(testNow.Add(-time.Hour))),
+			testNow.Add(time.Hour), "expires_in"},
+		{"JWT inside the margin falls back to expires_in", []string{"jwt-exp", "expires_in"},
+			fmt.Sprintf(`{"access_token":%q,"expires_in":3600}`, testJWT(testNow.Add(time.Minute))),
+			testNow.Add(time.Hour), "expires_in"},
+		{"expired JWT and no other source gives default", []string{"jwt-exp"},
+			fmt.Sprintf(`{"access_token":%q}`, testJWT(testNow.Add(-time.Hour))),
+			testNow.Add(DefaultLifetime), "default"},
 		{"fixed", []string{"2h"},
 			`{"access_token":"EXAMPLE-ACCESS-1","expires_in":60}`,
 			testNow.Add(2 * time.Hour), "fixed"},
@@ -216,11 +227,11 @@ func TestExchangePermanent(t *testing.T) {
 		text   string
 	}{
 		{"400 invalid_grant", 400, `{"error":"invalid_grant","error_description":"detail text"}`, "invalid_grant", "refresh refused: status 400 invalid_grant"},
-		{"401 no body", 401, ``, "", "refresh refused: status 401 "},
+		{"401 no body", 401, ``, "", "refresh refused: status 401"},
 		{"400 object code", 400, `{"error":{"code":"refresh_token_reused","message":"detail text"}}`, "refresh_token_reused", "refresh refused: status 400 refresh_token_reused"},
-		{"400 code not matching", 400, `{"error":"Bad Thing!"}`, "", "refresh refused: status 400 "},
-		{"400 code too long", 400, `{"error":"` + strings.Repeat("a", 65) + `"}`, "", "refresh refused: status 400 "},
-		{"400 not JSON", 400, `<html>detail text</html>`, "", "refresh refused: status 400 "},
+		{"400 code not matching", 400, `{"error":"Bad Thing!"}`, "", "refresh refused: status 400"},
+		{"400 code too long", 400, `{"error":"` + strings.Repeat("a", 65) + `"}`, "", "refresh refused: status 400"},
+		{"400 not JSON", 400, `<html>detail text</html>`, "", "refresh refused: status 400"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -260,7 +271,7 @@ func transientCases() map[string]http.HandlerFunc {
 		"leading space":      reply(200, `{"access_token":" EXAMPLE-ACCESS-1"}`),
 		"trailing space":     reply(200, `{"access_token":"EXAMPLE-ACCESS-1 "}`),
 		"access_token wrong": reply(200, `{"access_token":42}`),
-		"bad new refresh":    reply(200, `{"access_token":"EXAMPLE-ACCESS-1","refresh_token":"a\u0000b"}`),
+		"bad new refresh":    reply(200, "{\"access_token\":\"EXAMPLE-ACCESS-1\",\"refresh_token\":\"\xff\"}"),
 	}
 }
 
@@ -370,5 +381,157 @@ func TestExchangeErrorsCarryNoValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExchangeRefreshTokenAnyUTF8(t *testing.T) {
+	srv := httptest.NewTLSServer(reply(200, `{"access_token":"EXAMPLE-ACCESS-1","refresh_token":" EXAMPLE-REFRESH-2\n "}`))
+	defer srv.Close()
+	res, err := exchange(t, srv, profileFor(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RefreshToken != " EXAMPLE-REFRESH-2\n " {
+		t.Errorf("RefreshToken = %q", res.RefreshToken)
+	}
+}
+
+func TestExchangeNilClient(t *testing.T) {
+	srv := httptest.NewTLSServer(reply(200, `{"access_token":"EXAMPLE-ACCESS-1"}`))
+	defer srv.Close()
+	if _, err := Exchange(context.Background(), nil, profileFor(srv), "EXAMPLE-REFRESH-1", testNow); err == nil {
+		t.Fatal("no error for a nil client")
+	}
+}
+
+func TestExchangeRefusesNonHTTPS(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		reply(200, `{"access_token":"EXAMPLE-ACCESS-1"}`)(w, r)
+	}))
+	defer srv.Close()
+	for _, u := range []string{srv.URL + "/oauth/token", "", "ftp://example.com/x", "://bad"} {
+		p := profileFor(httptest.NewTLSServer(nil))
+		p.TokenURL = u
+		_, err := Exchange(context.Background(), srv.Client(), p, "EXAMPLE-REFRESH-1", testNow)
+		if err == nil {
+			t.Errorf("no error for %q", u)
+		} else if strings.Contains(err.Error(), "EXAMPLE-REFRESH-1") {
+			t.Errorf("error carries the token: %v", err)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("server got %d requests", n)
+	}
+}
+
+// rawTLSServer answers every connection with the given bytes, whatever the
+// request, and returns a profile for it and a client that trusts it.
+func rawTLSServer(t *testing.T, reply string) (policy.Profile, *http.Client) {
+	t.Helper()
+	cert := httptest.NewUnstartedServer(nil)
+	cert.StartTLS()
+	cfg := &tls.Config{Certificates: cert.TLS.Certificates, MinVersion: tls.VersionTLS12}
+	hc := cert.Client()
+	cert.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				io.WriteString(c, reply)
+			}()
+		}
+	}()
+	return policy.Profile{
+		TokenURL: "https://" + ln.Addr().String() + "/oauth/token",
+		ClientID: "example-client", Encoding: "json", Scheme: "Bearer", Lifetime: []string{"expires_in"},
+	}, hc
+}
+
+func TestExchangeMalformedStatusLineCarriesNoText(t *testing.T) {
+	for _, line := range []string{
+		"HTTP/1.1 body-canary-1\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nbody-canary-1\r\n\r\n",
+		"body-canary-1 EXAMPLE-REFRESH-1\r\n\r\n",
+		"HTTP/1.1 99999 body-canary-1\r\n\r\n",
+	} {
+		p, hc := rawTLSServer(t, line)
+		_, err := Exchange(context.Background(), hc, p, "EXAMPLE-REFRESH-1", testNow)
+		if err == nil {
+			t.Fatalf("%q: no error", line)
+		}
+		for _, bad := range []string{"canary", "EXAMPLE-REFRESH-1"} {
+			if strings.Contains(err.Error(), bad) {
+				t.Errorf("%q: error %q contains %q", line, err, bad)
+			}
+		}
+		if err.Error() != "refresh: request failed" {
+			t.Errorf("%q: error %q", line, err)
+		}
+	}
+}
+
+func TestExchangeTransportErrorTexts(t *testing.T) {
+	// timeout: the server never answers
+	hang := make(chan struct{})
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	defer slow.Close()
+	defer close(hang)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := Exchange(ctx, slow.Client(), profileFor(slow), "EXAMPLE-REFRESH-1", testNow)
+	if err == nil || err.Error() != "refresh: request timed out: context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("timeout: %v", err)
+	}
+
+	// canceled
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	_, err = Exchange(ctx2, slow.Client(), profileFor(slow), "EXAMPLE-REFRESH-1", testNow)
+	if err == nil || err.Error() != "refresh: request canceled: context canceled" || !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
+
+	// client timeout without a context deadline
+	short := slow.Client()
+	short.Timeout = 50 * time.Millisecond
+	_, err = Exchange(context.Background(), short, profileFor(slow), "EXAMPLE-REFRESH-1", testNow)
+	if err == nil || !strings.HasPrefix(err.Error(), "refresh: request timed out") {
+		t.Errorf("client timeout: %v", err)
+	}
+
+	// certificate rejected: system roots do not know the test CA
+	_, err = Exchange(context.Background(), NewHTTPClient(), profileFor(slow), "EXAMPLE-REFRESH-1", testNow)
+	if err == nil || err.Error() != "refresh: certificate rejected" {
+		t.Errorf("certificate: %v", err)
+	}
+
+	// connection failed: nothing listens
+	dead := httptest.NewTLSServer(nil)
+	p := profileFor(dead)
+	dead.Close()
+	_, err = Exchange(context.Background(), NewHTTPClient(), p, "EXAMPLE-REFRESH-1", testNow)
+	if err == nil || err.Error() != "refresh: connection failed" {
+		t.Errorf("connection: %v", err)
+	}
+
+	// name resolution failed: the .invalid TLD never resolves (RFC 6761)
+	p.TokenURL = "https://credenza-host.invalid/oauth/token"
+	_, err = Exchange(context.Background(), NewHTTPClient(), p, "EXAMPLE-REFRESH-1", testNow)
+	if err == nil || (err.Error() != "refresh: name resolution failed" && err.Error() != "refresh: request failed") {
+		t.Errorf("dns: %v", err)
 	}
 }
