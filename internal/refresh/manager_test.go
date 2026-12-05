@@ -1113,3 +1113,119 @@ func TestForgetClearsNeedsLoginSameToken(t *testing.T) {
 		t.Fatalf("Status after Forget = %+v, want idle", st)
 	}
 }
+
+// A profile change after Rotate stored the rotated refresh token, but
+// before the renewal applied it, detaches the state. Its waiters ask
+// again: they get a current-profile token, and the spent refresh token is
+// not sent a second time.
+func TestProfileChangeAfterRotateStored(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if n == 1 {
+			return Result{AccessToken: "EXAMPLE-ACCESS-OLD", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+		}
+		return Result{AccessToken: fmt.Sprintf("EXAMPLE-ACCESS-%d", n), Expires: now.Add(time.Hour)}, nil
+	}
+	var mu sync.Mutex
+	var ids []string
+	cfg := e.config()
+	exchange := cfg.Exchange
+	cfg.Exchange = func(ctx context.Context, p policy.Profile, refreshToken string, now time.Time) (Result, error) {
+		mu.Lock()
+		ids = append(ids, p.ClientID)
+		mu.Unlock()
+		return exchange(ctx, p, refreshToken, now)
+	}
+	stored, release := make(chan struct{}), make(chan struct{})
+	rotate := cfg.Rotate
+	cfg.Rotate = func(name, old, new string) error {
+		err := rotate(name, old, new)
+		close(stored)
+		<-release
+		return err
+	}
+	m := New(cfg)
+	result := make(chan [2]any, 1)
+	go func() {
+		tok, err := m.Token(context.Background(), secretName)
+		result <- [2]any{tok, err}
+	}()
+	select {
+	case <-stored:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Rotate never called")
+	}
+	changeProfile(e, m)
+	close(release)
+	if r := <-result; r[1] != nil || r[0] != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("Token = %v, %v; want EXAMPLE-ACCESS-2 from the new profile, never the old result", r[0], r[1])
+	}
+	e.mu.Lock()
+	sent := append([]string(nil), e.sent...)
+	e.mu.Unlock()
+	if len(sent) != 2 || sent[0] != "EXAMPLE-REFRESH-1" || sent[1] != "EXAMPLE-REFRESH-2" {
+		t.Fatalf("Exchange sent %v, want EXAMPLE-REFRESH-1 then EXAMPLE-REFRESH-2", sent)
+	}
+	mu.Lock()
+	got := append([]string(nil), ids...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "example-client" || got[1] != "example-client-2" {
+		t.Fatalf("Exchange client IDs %v, want the old then the new profile", got)
+	}
+	if tok := token(t, m); tok != "EXAMPLE-ACCESS-2" {
+		t.Fatalf("next Token = %q, want EXAMPLE-ACCESS-2", tok)
+	}
+}
+
+// An obsolete rotation write that failed and later succeeds clears the
+// failure: Status stops saying retrying, and the next failure starts the
+// backoff from the minimum again.
+func TestObsoleteHeldWriteRecoveryClearsFailure(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(n int, _ string, now time.Time) (Result, error) {
+		if n == 1 {
+			return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+		}
+		return Result{}, errors.New("connection reset")
+	}
+	e.rotateErr = []error{errors.New("disk full"), errors.New("disk full")}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a failed rotate write = %v, want ErrUnavailable", err)
+	}
+	m.Forget(secretName)
+	// The held write, now obsolete, fails again.
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a second failed rotate write = %v, want ErrUnavailable", err)
+	}
+	if st := status(t, m); st.State != "retrying" || st.LastError != "rotate-write" {
+		t.Fatalf("Status after the obsolete write failed = %+v, want retrying with rotate-write", st)
+	}
+	e.advance(minWait)
+	m.pass(context.Background())
+	if st := status(t, m); st.State != "idle" || st.LastError != "" {
+		t.Fatalf("Status after the obsolete write succeeded = %+v, want idle without an error", st)
+	}
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a transient failure = %v, want ErrUnavailable", err)
+	}
+	if want := fmt.Sprintf("retry in %v", minWait); !strings.Contains(e.logs.String(), "transient failure, "+want) {
+		t.Fatalf("log = %q, want a transient failure with %s", e.logs.String(), want)
+	}
+}
+
+// A caller whose context ended does not ask again after an obsolete
+// renewal, so it never starts another Exchange.
+func TestAwaitObsoleteHonorsCancel(t *testing.T) {
+	m := New(newEnv().config())
+	f := &flight{done: make(chan struct{}), obsolete: true}
+	close(f.done)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 20 {
+		tok, err, again := m.await(ctx, f)
+		if again || tok != "" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("await = %q, %v, again=%v; want context.Canceled and no retry", tok, err, again)
+		}
+	}
+}

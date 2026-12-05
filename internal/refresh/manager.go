@@ -174,6 +174,9 @@ type secretState struct {
 	// result, of an earlier gen predates a profile change: its rotation is
 	// still stored, but its access token and its errors are not used.
 	gen int
+	// detached marks a state a Forget dropped from the Manager: the
+	// outcome of its renewal in flight, if any, is never served.
+	detached bool
 
 	flight *flight
 }
@@ -305,6 +308,10 @@ func (m *Manager) await(ctx context.Context, f *flight) (string, error, bool) {
 	select {
 	case <-f.done:
 		if f.obsolete {
+			// A caller that left does not start another renewal.
+			if cerr := ctx.Err(); cerr != nil {
+				return "", cerr, false
+			}
 			return "", nil, true
 		}
 	default:
@@ -331,7 +338,10 @@ func (m *Manager) Stale(name, used string) {
 
 // Forget drops what the Manager knows of name. Call it when the secret
 // is replaced or removed, or its profile changes. A renewal in flight
-// finishes on the dropped state and does not touch the new one.
+// finishes on the dropped state and does not touch the new one; it ends
+// obsolete, so its waiters ask again and never get its access token. A
+// state is dropped only when the store holds another refresh token or
+// none: the one its renewal rotated to, already written, or a new login.
 //
 // When the store still holds the refresh token the state sends and the
 // state has a renewal in flight, a held rotation or a spent token, only
@@ -351,6 +361,7 @@ func (m *Manager) Forget(name string) {
 	}
 	e, ok := m.entry(name)
 	if !ok || e.RefreshToken != st.refresh || (st.flight == nil && st.held == nil && !st.spent()) {
+		st.detached = true
 		delete(m.states, name)
 		return
 	}
@@ -564,8 +575,9 @@ func (m *Manager) apply(st *secretState, j job, got *renewal, err error, rotateF
 	// A renewal from before a Forget that kept st: its result or error
 	// belongs to a replaced profile. A failed rotation write is about the
 	// store, not the profile: it is held (still obsolete) and retried as
-	// usual, and a stale write drops the result as usual.
-	obsolete := j.gen != st.gen || (got != nil && got.gen != st.gen)
+	// usual, and a stale write drops the result as usual. On a detached
+	// state nothing is held or retried: every outcome is obsolete.
+	obsolete := st.detached || j.gen != st.gen || (got != nil && got.gen != st.gen)
 	switch {
 	case obsolete && err == nil:
 		rotated := "no"
@@ -574,14 +586,17 @@ func (m *Manager) apply(st *secretState, j job, got *renewal, err error, rotateF
 			rotated = "yes"
 			st.rotatedFrom, st.refresh = j.refresh, got.res.RefreshToken
 		}
-		st.held, st.burned = nil, ""
+		// Any failure left is of this result's earlier rotation write.
+		st.held, st.burned, st.lastError = nil, "", ""
+		st.failing, st.failReason, st.wait, st.retryAt = false, "", 0, time.Time{}
 		f.obsolete = true
 		ev.Decision = "allow"
 		ev.Reason = fmt.Sprintf("trigger=%s rotated=%s result=discarded", j.trigger, rotated)
 		return ev, fmt.Sprintf("credenza: refresh: secret %s changed during a renewal; access token discarded, rotated=%s", j.name, rotated)
 
-	case obsolete && !rotateFailed:
-		// An error of the exchange: not the current profile's.
+	case obsolete && (!rotateFailed || st.detached):
+		// An error of the exchange: not the current profile's. Or any
+		// error of a dropped state, which nothing reads again.
 		f.obsolete = true
 		return nil, fmt.Sprintf("credenza: refresh: secret %s changed during a renewal; its failure is ignored", j.name)
 
