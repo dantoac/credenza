@@ -1154,8 +1154,13 @@ func TestRemovalRacingRequestClosesConnection(t *testing.T) {
 	e := newTestEnv(t, nil)
 	laptop := e.approve(t, "laptop", laptopSpec)
 	var once sync.Once
+	// ClientRemove closes the connection before it writes its audit line,
+	// so the test sees the close while the handler may still be writing.
+	// The test waits for removed before its cleanups close the audit log.
+	removed := make(chan struct{})
 	testHookMarked = func() {
 		once.Do(func() {
+			defer close(removed)
 			if err := e.svc.ClientRemove(service.OwnerPrincipal, "laptop"); err != nil {
 				t.Error(err)
 			}
@@ -1179,6 +1184,11 @@ func TestRemovalRacingRequestClosesConnection(t *testing.T) {
 	}
 	if !closedSoon(conn, br) {
 		t.Fatal("connection of the removed client still open")
+	}
+	select {
+	case <-removed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ClientRemove did not return")
 	}
 }
 
