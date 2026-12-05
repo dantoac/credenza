@@ -272,7 +272,7 @@ func refuseExisting(path string) error {
 }
 
 func (c *cli) secret(args []string) int {
-	const syntax = "credenza secret add|rm|list [-dir <dir>] ..."
+	const syntax = "credenza secret add|rm|list|status [-dir <dir>] ..."
 	if len(args) == 0 {
 		return usage(c.e, "missing secret command", syntax)
 	}
@@ -283,6 +283,8 @@ func (c *cli) secret(args []string) int {
 		return c.secretRm(args[1:])
 	case "list":
 		return c.secretList(args[1:])
+	case "status":
+		return c.secretStatus(args[1:])
 	default:
 		return usage(c.e, "unknown secret command", syntax)
 	}
@@ -303,11 +305,12 @@ func (c *cli) secretName(cmd *command) (string, int, bool) {
 const maxSecretValue = 64 << 10
 
 func (c *cli) secretAdd(args []string) int {
-	cmd := newCommand("secret add", "credenza secret add [-dir <dir>] [-replace] -host h1[,h2] [-header Authorization|X-Api-Key] [-deny-path p1,p2] <name>")
+	cmd := newCommand("secret add", "credenza secret add [-dir <dir>] [-replace] [-type static|refresh] [-profile <profile>] [-meta k=v]... [-import codex-auth] -host h1[,h2] [-header "+strings.Join(policy.CredentialHeaders, "|")+"] [-deny-path p1,p2] <name>")
 	replace := cmd.fs.Bool("replace", false, "overwrite an existing secret")
 	hosts := cmd.fs.String("host", "", "comma-separated hosts the secret may be sent to")
 	header := cmd.fs.String("header", policy.CredentialHeaders[0], "header the secret travels in")
 	denyPaths := cmd.fs.String("deny-path", "", "comma-separated path prefixes the secret is never sent to")
+	renewable := addRenewableFlags(cmd.fs)
 	if code, ok := c.parse(cmd, args, 1); !ok {
 		return code
 	}
@@ -321,22 +324,31 @@ func (c *cli) secretAdd(args []string) int {
 	if !slices.Contains(policy.CredentialHeaders, *header) {
 		return usage(c.e, "invalid -header (want "+strings.Join(policy.CredentialHeaders, " or ")+")", cmd.syntax)
 	}
+	if reason := renewable.check(cmd.fs, *header); reason != "" {
+		return usage(c.e, reason, cmd.syntax)
+	}
 	if err := needServe(*cmd.dir); err != nil {
 		return c.fail(err)
 	}
-	v, err := c.secretValue()
-	if err != nil {
-		return c.fail(err)
-	}
-	if err := service.CheckSecretValue(v); err != nil {
-		return c.fail(err)
-	}
 	body := map[string]any{
-		"value":      v,
 		"hosts":      splitList(*hosts),
 		"header":     *header,
 		"deny_paths": splitList(*denyPaths),
 		"replace":    *replace,
+	}
+	if renewable.typ == store.TypeRefresh {
+		if err := c.loadRenewable(renewable, body); err != nil {
+			return c.fail(err)
+		}
+	} else {
+		v, err := c.readValue("secret value: ", "secret value")
+		if err != nil {
+			return c.fail(err)
+		}
+		if err := service.CheckSecretValue(v); err != nil {
+			return c.fail(err)
+		}
+		body["value"] = v
 	}
 	if err := adminDo(*cmd.dir, "PUT", "/v1/admin/secrets/"+name, body, nil); err != nil {
 		return c.fail(err)
@@ -344,20 +356,21 @@ func (c *cli) secretAdd(args []string) int {
 	return c.done("secret %s saved", name)
 }
 
-// secretValue reads a secret value: without echo from a terminal, else
-// the whole standard input without one final newline, so a value can come
+// readValue reads a secret value or a refresh token, named what in
+// errors: without echo from a terminal, with text as the prompt, else the
+// whole standard input without one final newline, so a value can come
 // from a file or over ssh.
-func (c *cli) secretValue() (string, error) {
+func (c *cli) readValue(text, what string) (string, error) {
 	if c.e.stdinTerminal {
-		return c.prompt("secret value: ")
+		return c.prompt(text)
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.e.stdin, maxSecretValue+1))
 	defer clear(raw)
 	if err != nil {
-		return "", fmt.Errorf("read the secret value: %w", err)
+		return "", fmt.Errorf("read the %s: %w", what, err)
 	}
 	if len(raw) > maxSecretValue {
-		return "", fmt.Errorf("secret value is longer than %d bytes", maxSecretValue)
+		return "", fmt.Errorf("%s is longer than %d bytes", what, maxSecretValue)
 	}
 	v := string(raw)
 	if strings.HasSuffix(v, "\n") {
@@ -394,29 +407,35 @@ func (c *cli) secretRm(args []string) int {
 	return c.done("secret %s removed", name)
 }
 
-// secretList prints one line per secret: name, type, hosts and header.
-// The admin answer has no value to print.
+// secretList prints one line per secret: name, type, profile, hosts,
+// header and public metadata. The admin answer has no value to print.
 func (c *cli) secretList(args []string) int {
 	cmd := newCommand("secret list", "credenza secret list [-dir <dir>]")
 	if code, ok := c.parse(cmd, args, 0); !ok {
 		return code
 	}
 	var secrets []struct {
-		Name   string   `json:"name"`
-		Hosts  []string `json:"hosts"`
-		Header string   `json:"header"`
-		Type   string   `json:"type"`
+		Name    string            `json:"name"`
+		Hosts   []string          `json:"hosts"`
+		Header  string            `json:"header"`
+		Type    string            `json:"type"`
+		Profile string            `json:"profile"`
+		Meta    map[string]string `json:"meta"`
 	}
 	if err := adminDo(*cmd.dir, "GET", "/v1/admin/secrets", nil, &secrets); err != nil {
 		return c.fail(err)
 	}
-	w := table(c.e.stdout, "NAME", "TYPE", "HOSTS", "HEADER")
+	w := table(c.e.stdout, "NAME", "TYPE", "PROFILE", "HOSTS", "HEADER", "META")
 	for _, s := range secrets {
 		typ := s.Type
 		if typ == "" {
 			typ = store.TypeStatic
 		}
-		row(w, s.Name, typ, list(s.Hosts), s.Header)
+		profile := s.Profile
+		if profile == "" {
+			profile = "-"
+		}
+		row(w, s.Name, typ, profile, list(s.Hosts), s.Header, metaCell(s.Meta))
 	}
 	return flushTable(c, w)
 }
