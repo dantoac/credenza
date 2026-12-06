@@ -1,204 +1,582 @@
 # credenza specification
 
 credenza is a credential broker for LLM agents. It keeps real secrets in an
-encrypted store, hands each agent task temporary surrogate tokens, and runs
-an HTTPS proxy that swaps a surrogate for the real secret on the way out.
+encrypted store, hands each client temporary tokens in their place, and
+runs an HTTPS proxy that swaps a token for the real secret on the way out.
 The agent never holds a real credential.
 
-Commands, flags and exit codes: [README](../README.md). Policy format:
+This document describes credenza 3. Commands and flags:
+[README](../README.md). Scope, secret and profile formats:
 [policy.md](policy.md). Reference deployment: [runbook.md](runbook.md).
+Task by task: [user-manual.md](user-manual.md).
 
 ## Hard rule
 
 Secrets never live in the environment of any LLM. credenza never returns a
-real secret to anyone: it injects it into the outgoing request.
+real secret to anyone, the owner included: it injects it into the outgoing
+request. No API answer, no audit line and no log line carries a secret
+value, a refresh token or a real access token.
 
-## Surrogate tokens and leases
+## Roles
 
-- One surrogate token per policy grant, per task. The grant names the
-  environment variable the task receives it in, for example `GH_TOKEN` or
-  `CLAUDE_CODE_OAUTH_TOKEN`.
-- A token lives as long as the task that holds it:
-  - `mint` issues the task's tokens with a short lease (the grant's `ttl`
-    in the policy).
-  - `renew` extends the lease of every token of the task. The caller
-    renews periodically while the task runs (every 60 seconds in the
-    reference integration).
-  - `revoke` invalidates every token of the task when it ends.
-  - If the caller dies, nobody renews and the lease runs out on its own
-    soon after.
-  - Absolute cap per task: `serve -max-session`, 24 h by default. At the
-    cap `renew` fails (exit 5) and the caller stops the task; work
-    continues in a new task.
-- `renew` applies the current policy to the task's tokens: a permission
-  removed from the policy reaches open tasks at their next renew, with no
-  restart. When the policy no longer grants the project, `renew` revokes
-  the task and exits 4.
-- `mint <task> <project> <env>...` narrows the mint to the named grants of
-  the project (at most 3). It only restricts, never widens: `renew` only
-  extends the tokens the mint issued.
-- A request in flight, such as a long streamed LLM reply, is cut when its
-  token is revoked or its lease runs out, not at the expiry it had when it
-  started.
-- Tokens live only in memory. A restart of `serve` invalidates all of them.
-- Each token has a scope: host, HTTP methods and path prefixes.
-- The real secret's own scope is the primary limit (for example a GitHub
-  fine-grained PAT limited to one repository: Contents RW, Pull requests
-  RW, no Workflows). credenza's scope is the second layer.
+- **Owner**: the person who runs `credenza serve` on the credenza host and
+  uses the owner verbs there. The owner verbs talk to `serve` over the
+  admin socket, `<dir>/run/admin.sock` (mode 0600 in a 0700 directory):
+  the file permissions are the authentication. In the audit log the owner
+  is the actor `owner`.
+- **Client**: a named machine or program enrolled with its own key. Each
+  client holds a set of permissions (see "Permissions").
+- **Agent**: the program that receives temporary tokens, through
+  `credenza run` on a laptop or through a client with the `mint`
+  permission that starts it elsewhere.
 
-## Who issues
+## Clients
 
-No LLM chooses which secret it receives.
+- A client has a name (`^[a-z0-9][a-z0-9._-]{0,63}$`; `owner` is
+  reserved), an Ed25519 key, a proxy secret when it has the `proxy`
+  permission, and the settings the owner gives it. Clients are added,
+  changed and removed while `serve` runs, with no restart and no
+  passphrase, and without touching other clients' tokens.
+- The network address is not an identity. A client may be limited to a
+  list of networks (`-from`, CIDR prefixes); an empty list allows every
+  address. Fixed machines get one; a laptop usually does not.
+- **Enrollment by fingerprint**, with no code to copy:
+  1. On the client, `credenza enroll https://credenza-host:8443` creates
+     the key locally and prints two fingerprints: its own and the one of
+     the server that answered.
+  2. On the credenza host, `credenza client pending` lists waiting keys
+     and `credenza client approve <name> <fingerprint>` prints the
+     server's own fingerprint next to the client's, for the owner to
+     compare with what the client showed, and asks for `yes`. The private
+     key never leaves the client.
+  3. `enroll` polls every 3 seconds and, once approved, saves its
+     configuration (`client.json`, mode 0600 in a 0700 directory).
+- A pending enrollment lives in memory only: at most 16 at once, at most
+  2 from one source (an IPv4 address or an IPv6 /64), each for 15
+  minutes. `POST /v1/enroll` accepts 5 requests a minute per address.
+- `credenza client rm <name>` removes the client, revokes its leases,
+  drops it as presenter of other leases and closes its open connections.
+  `credenza client rekey <name> <fingerprint>` gives it a newly enrolled
+  key and a new proxy secret, keeps its leases and closes its connections.
+- A fingerprint is the first 10 bytes of the SHA-256 of the public key,
+  base32 without padding, in four groups: `AAAA-BBBB-CCCC-DDDD`.
 
-- The policy, `project -> {secret, host, methods, path prefixes, ttl}`, is
-  a file owned by the service user. `serve` reads it again at every `mint`
-  and every `renew`.
-- The caller asks for "task T on project P"; credenza issues only what the
-  policy grants.
+## Permissions
 
-## Control plane
+| Permission | What it allows |
+|---|---|
+| `mint` | ask for leases on the scopes in its `-mint` list, renew and revoke its own leases |
+| `proxy` | use the proxy, presenting tokens of leases that name it as a presenter |
+| `scopes` | create, change and delete scopes under its `-scope-prefix`, using only the secrets in its `-scope-secrets`; list those secrets by name, never by value |
+| `hosts` | create and remove clients that hold only `proxy`, under its `-host-prefix` |
 
-- `credenza serve` listens on two Unix sockets, mode 0600:
-  `<dir>/run/broker.sock` accepts only `mint`, `renew` and `revoke`;
-  `<dir>/run/admin.sock` accepts only secret and policy administration
-  (`secret-set`, `secret-rm`, `policy-load`). A verb on the wrong socket is
-  refused.
-- Session channel: `ssh credenza@<host> mint <task> <project> [<env>...] |
-  renew <task> | revoke <task>`, with a key whose `authorized_keys` line is
-  `restrict,from="<caller>/32",command="credenza ssh-command ..."`. That
-  limits the key to the three verbs. `restrict` is mandatory: a forced
-  command alone does not stop `ssh -L` from forwarding to `admin.sock`.
-  Exit codes: 0 ok, 1 error, 2 usage, 3 locked or not running, 4 the
-  policy denies, 5 the task has no live tokens (`renew`).
-- Admin channel, separate: a second key with
-  `restrict,from="<caller>/32",command="credenza ssh-admin ..."`, which
-  accepts only `policy-load` (the new policy on stdin, at most 256 KiB).
-  `serve` validates it (format, secrets present in the store, hosts inside
-  the CA's name constraints) before replacing the file atomically.
-  `ssh-admin` talks only to `admin.sock`; the session key never reaches it.
-- Both forced commands accept an optional leading `credenza` (and the
-  legacy `broker`) before the verb.
-- Secrets are managed only on the credenza host: `credenza secret add|rm
-  <name>` as the service user, with the value typed without echo. With
-  `serve` running, the command talks to `admin.sock`: `serve` updates the
-  in-memory map and saves the encrypted store with the passphrase it kept
-  from the unlock. Without `serve`, the command writes the store itself. No
-  secret verb goes over SSH.
-- Rotating a secret does not touch tokens: the proxy looks the value up by
-  name on each request, so open tasks use the new value on their next
-  request.
-- There is no HTTP control API.
+- Only the owner grants permissions, on the credenza host
+  (`client approve` and `client set`).
+- `-default-scope` is the scope minted when a request names none; it must
+  be in `-mint`. `client approve -mint <scope>` and `client set -mint`
+  need the scope to exist.
+- A scope a client creates through `PUT /v1/scopes` joins that client's
+  own mint list; the owner does not add it.
+- A client with `scopes` cannot reach a secret the owner did not assign it,
+  nor point a secret at another destination: the binding of a secret is
+  the owner's (see "Secrets").
+- A client created through `hosts` has only `proxy`, accepts tokens from
+  its creator, and has a proxy secret that `PUT /v1/hosts` shows once.
+- `-direct` (needs `proxy`) turns on direct pass-through (see "Network").
+  `-max-conns` sets the client's proxy connection limit (0 for the default
+  of 32, at most 256).
+- Every change made through the API is written to the audit log with the
+  client's name and the difference.
 
-## Data plane
+## Secrets
 
-- HTTP(S) proxy on `serve -listen` (`:8888` by default). It answers
-  `CONNECT` only, from the clients listed in `serve -clients`, and
-  intercepts the TLS tunnel with a leaf certificate signed by the credenza
-  CA.
-- It replaces the surrogate in `Authorization` with the real secret when
-  host, method, path and lease allow it; otherwise it refuses (401 without
-  `Authorization`, 403 in every other case) and never forwards.
-- The CA (`credenza ca init`) is ECDSA P-256, valid 10 years, limited to
-  server authentication, and normally name-constrained to the policy's
-  domains (`-domains`), with every IP address excluded. `-unconstrained` is
-  the fallback for a client that rejects name constraints. `-name` sets the
-  common name, `credenza CA` by default; nothing checks it, so a CA created
-  under another name keeps working.
-- Clients trust the CA through their system trust store, installed at
-  image build time, or through a per-command CA file. Not through
-  `SSL_CERT_FILE`, which replaces the default locations instead of adding
-  to them.
-- Covers HTTPS APIs whose credential travels in `Authorization`: the
-  GitHub API, git over HTTPS and LLM APIs.
+A secret has a name (`^[a-z0-9][a-z0-9._-]{0,63}$`), a type and a binding
+the owner fixes when loading it:
 
-## Store and unlock
+- the destination hosts (`-host`), lowercase DNS names with a dot;
+- the header it travels in (`-header`), from a list fixed in code:
+  `Authorization`, `X-Api-Key`, `X-Auth-Key`. `Authorization` keeps the
+  scheme the agent sent; the other two carry the raw value;
+- the paths it is never sent to (`-deny-path`).
 
-- Store encrypted with AES-256-GCM; the key is derived with
-  PBKDF2-HMAC-SHA256 (`crypto/pbkdf2`, standard library since Go 1.24).
-- The CA's private key lives in the store.
-- No service manager: the operator starts `serve` (in tmux in the reference
-  deployment) and types the passphrase. Reading without echo uses
-  `stty -echo` through `os/exec`, because the standard library has no
-  no-echo read and `golang.org/x/term` is outside the standard-library-only
-  rule.
-- `serve` keeps the passphrase in memory while it runs, to save secret
-  changes; it already holds the decrypted secrets, so this exposes nothing
-  new. Core dumps are disabled (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`).
-- After a reboot credenza stays down until it is unlocked (fails closed).
+Values enter only through the owner verbs on the credenza host. A static
+value must be valid UTF-8 with no control character and no leading or
+trailing space; read from standard input it is at most 64 KiB.
+
+- `secret add -replace` replaces the whole secret: value, hosts, header
+  and deny paths. It revokes every lease holding a token for it, since a
+  token keeps the binding it was minted with.
+- `secret rm` refuses a secret a scope uses; otherwise it removes it,
+  drops it from every client's `-scope-secrets` and revokes its leases.
+- Every binding host must be inside the CA's name constraints, else
+  `secret add` fails with the exact `credenza ca add-domain` command to
+  run. credenza never widens the CA by itself.
+
+### Deny paths
+
+A deny path covers itself, its trailing-slash form and its whole
+subtree, segment by segment and case-insensitively: `/admin` (or
+`/admin/`) denies `/admin`, `/admin/`, `/admin/keys` and `/Admin/Keys`,
+but not `/administrator`. A request on a deny path is refused with reason
+`forbidden-path`, whatever the scope allows.
+
+### One credential header per request
+
+A forwarded request carries the token in exactly one header, the one the
+secret is bound to. A token in another header (`header`), the same token
+also in another header, the path or the query (`token-elsewhere`), or a
+query that does not decode (`bad-query`) is refused. The only exception
+is the intercepted agent refresh of a renewable secret, which is never
+forwarded (see "Renewable secrets").
+
+## Scopes
+
+A scope is a named set of grants. Its name is one to four `/`-separated
+parts of letters, digits, `.`, `_` or `-` (`laptop-dev`, `pool/app`).
+Each grant names a secret, the variable the token is exported as, the
+token's lifetime, a token prefix, and the hosts, methods and paths the
+token may reach. A scope only narrows a secret's binding: every rule host
+must be a host of the secret, and no rule path may be a deny path of the
+secret or lie inside one. The format is in [policy.md](policy.md).
+
+- A token is the grant's `token_prefix` (`crz_` when empty) followed by
+  43 base64url characters (32 random bytes).
+- Replacing or removing a scope revokes every lease minted from it.
+
+## Leases
+
+A lease is what one mint creates: one token per grant (or per grant named
+in the request, at most 3), an owner (the client that asked) and a list
+of presenters (the clients that may use its tokens through the proxy).
+Its id is `ls_` followed by 16 random bytes in base64url.
+
+- **For its own owner** (no presenters, or only itself): the owner needs
+  `proxy`. The lease lasts a fixed `serve -max-self` (12 h by default,
+  1m to 720h) and cannot be renewed. `credenza run` asks for this kind.
+- **For other presenters**: each presenter must exist, hold `proxy` and
+  list the owner in its `-accept`; the owner cannot be among them. Each
+  token lasts its grant's `ttl`; `POST /v1/leases/{id}/renew` extends it
+  up to `serve -max-session` (24 h by default, 1m to 720h) after the
+  mint, and re-reads the scope and the presenters: a lost permission, a
+  removed scope or a presenter that no longer accepts the owner revokes
+  the lease.
+- Only the owner of a lease renews or revokes it. An unknown lease and
+  another client's lease get the same 404.
+- A token presented by a client not in the lease's presenters, or by one
+  that no longer accepts the lease's owner, is refused (`presenter`).
+- Tokens live only in memory. A restart of `serve` invalidates them all.
+- A request in flight, such as a streamed reply or a WebSocket, ends when
+  its token is revoked or dropped, or within 5 seconds after its lease
+  runs out.
+- `serve` holds at most 1024 live tokens.
+
+## Network
+
+`serve` listens on two TCP addresses and one socket:
+
+| Listener | Default | Who |
+|---|---|---|
+| proxy (`-proxy-listen`) | `:8888` | clients with `proxy` |
+| API (`-api-listen`) | `:8443` | enrolled clients; `POST /v1/enroll` is open |
+| admin socket | `<dir>/run/admin.sock` | the owner |
+
+A client with only `proxy` never reaches the API.
+
+### Proxy
+
+- The proxy listener speaks TLS only, with a certificate from its own
+  proxy CA (see "CA"). The proxy URL is `https://` and names the proxy by
+  DNS name; a clear-text request sent to the port gets Go's plain-HTTP
+  400 answer and is not counted.
+- It answers `CONNECT` only, with `Proxy-Authorization: Basic` of the
+  client's name and proxy secret. A missing or wrong one gets `407` with
+  `Proxy-Authenticate: Basic realm="credenza"` and the connection stays
+  open for the repeated `CONNECT` (git sends the header only after a 407).
+- Only port 443. A host that a live token the client may present allows
+  (or the refresh host of one of its renewable secrets) is intercepted
+  with a leaf from the credenza CA; the token in the secret's header is
+  replaced by the real secret when the scope allows the host, method and
+  path, the path is clean and not denied, and the client may present the
+  token. Otherwise the request is refused and never forwarded.
+- **WebSocket.** An opening `GET` with `Upgrade: websocket` goes through
+  every check of a `GET` and is allowed by the same `GET` rule; there is
+  no separate WebSocket permission. Its allow line has reason
+  `websocket`. Any other upgrade is refused (`upgrade`).
+- **Direct pass-through.** A client with `-direct` may `CONNECT` to a host
+  no token covers: credenza resolves the name, refuses every address that
+  is not public (private, CGNAT, link-local, loopback, multicast,
+  documentation and benchmarking ranges, IPv6 outside `2000::/3`, Teredo,
+  6to4), dials a vetted address and splices the tunnel without reading
+  it. The audit line is event `direct` with `target=<ip:port>`. Two
+  consequences: a host leaves interception when the client's last live
+  token for it expires, from then on its `CONNECT` goes direct and the
+  placeholder token the agent still holds reaches the upstream, worthless;
+  and NAT64 prefixes of the client's own network and the credenza host's
+  own public address are public addresses, so they are reachable through
+  a direct tunnel.
+- Limits: 256 open connections in total; 64 not yet authenticated, 8 per
+  source, each for at most 30 seconds; 32 per client unless `-max-conns`
+  says otherwise; the 20th denied request on one tunnel closes it; a
+  client's denials are written at one a second on average, in bursts of
+  200, and the rest counted (`rate-limited`).
+
+### API
+
+- TLS 1.3 with a certificate `serve` makes from its identity key. The
+  client pins the server's full public key, saved at enrollment, and does
+  not check the name, so any name or address of the credenza host works.
+  No session tickets.
+- Every request except `POST /v1/enroll` is signed with the client's key.
+  Headers: `Credenza-Key` (the client's fingerprint), `Credenza-Time`
+  (Unix seconds), `Credenza-Nonce` (16 random bytes, base64url without
+  padding) and `Credenza-Signature` (Ed25519, standard base64) over:
+
+  ```
+  "credenza-v1\n" + method + "\n" + path with query + "\n" + time + "\n"
+    + nonce + "\n" + hex(SHA-256 of the body) + "\n" + server fingerprint
+  ```
+
+  A request outside ±120 seconds of the server clock is refused
+  (`clock skew: server <time>, request <time>`, 401); a nonce is
+  remembered 240 seconds and a repeat is refused (401). An unknown key and
+  a bad signature both read `invalid signature`. A key still pending gets
+  403 with `"pending": true`.
+- Bodies up to 256 KiB. A client may hold 16 connections and 8 requests
+  in progress; 64 unauthenticated connections in total, 8 per source,
+  each closed after 10 seconds without a signed request.
+- Routes:
+
+| Route | Permission | What it does |
+|---|---|---|
+| `POST /v1/enroll` | none | register a key as pending |
+| `GET /v1/self` | enrolled | the client's name, permissions, default scope, proxy port, proxy secret and unlock hint |
+| `GET /v1/ca` | enrolled | the credenza CA, then the proxy CA (PEM) |
+| `POST /v1/leases` | `mint` | mint a lease: `{"scope", "envs", "presenters"}` |
+| `GET /v1/leases` | enrolled | the client's own live leases |
+| `POST /v1/leases/{id}/renew` | `mint` | renew a lease for other presenters |
+| `DELETE /v1/leases/{id}` | the lease's owner | revoke a lease |
+| `GET /v1/secrets` | `scopes` | the assigned secrets: name, hosts, header, type, profile, meta |
+| `PUT /v1/scopes` | `scopes` | `{"scopes": {...}}` becomes the whole set of scopes under the prefix |
+| `PUT /v1/hosts` | `hosts` | `{"hosts": [{"name", "from"}]}` becomes the whole set of host clients it created under the prefix |
+| `POST /v1/hosts/{name}/rekey` | `hosts` | a new proxy secret for one of its host clients |
+
+- The mint answer is `{"lease", "expires", "tokens", "unset",
+  "local_login"}`; each token is `{"env", "token", "type"}` plus
+  `"profile"` and `"meta"` for a renewable secret. Never a value.
+- When `serve` is stopped or still waiting for its passphrase nothing
+  listens; a client then prints the unlock hint, `credenza serve` by
+  default. `serve -unlock-hint <text>` sets any other text (for example a
+  tmux command); the default carries no path and no flag value.
+
+## Client: `credenza run`
+
+`credenza run [-scope <scope>] -- <command> [args...]` on an enrolled
+client with `mint` and `proxy`:
+
+1. Fetches both CAs and verifies, with a TLS handshake, that the proxy at
+   the host of the client's URL presents a certificate from the proxy CA
+   for that name. The proxy needs a DNS name: a client enrolled with an
+   IP address is refused.
+2. Asks a lease of the scope (or the default scope) for itself.
+3. Writes `ca.pem` (both CAs) and `bundle.pem` (the system roots, or an
+   inherited `SSL_CERT_FILE`, followed by both CAs) in a temporary
+   directory, and starts the command with `HTTPS_PROXY` and `https_proxy`
+   set to `https://<name>:<proxy secret>@<host>:<port>`, `NO_PROXY`
+   `localhost,127.0.0.1,::1`, `NODE_EXTRA_CA_CERTS` and
+   `GIT_PROXY_SSL_CAINFO` set to `ca.pem`, `GIT_SSL_CAINFO`,
+   `CODEX_CA_CERTIFICATE` and `SSL_CERT_FILE` set to `bundle.pem`, one
+   variable per token, and the grants' `unset` variables removed. Nothing
+   global changes and the CA is never installed in a system store.
+4. When the command ends, revokes the lease, removes the directory and
+   exits with the command's code (128 plus the signal when a signal ended
+   it; 127 when the command is not found, 126 when it cannot run).
+
+Signals: `SIGTERM` and `SIGHUP` are always passed on. `SIGINT` and
+`SIGQUIT` are passed on only when `run` does not share the terminal's
+foreground process group with the command, since the terminal already
+sent them to the whole group. Consequence: `nohup credenza run ...` does
+not shield the command from `SIGHUP`, because `run` passes it on.
+
+If a grant names `local_login` paths and one exists in the user's home,
+`run` notes that an agent started without `credenza run` would use that
+login. There is no renewal loop: the lease lasts `-max-self` and a lease
+left behind by a killed `run` lives until then.
+
+Verified with these client versions on macOS 26.7 (2026-12-05):
+
+- Claude Code 2.1.337 trusts the CAs through `NODE_EXTRA_CA_CERTS` and
+  works through the `https://` proxy with credentials in its URL, sent
+  up front. It refuses a proxy leaf carrying an IP address under a CA that
+  constrains IP addresses, which is why the proxy uses DNS names only.
+- codex-cli 0.174.0 trusts them through `CODEX_CA_CERTIFICATE` (or
+  `SSL_CERT_FILE`), sends proxy credentials up front, and works with a
+  WebSocket or with its HTTPS fallback through the intercepting proxy.
+- gh 2.105.0 trusts them through `SSL_CERT_FILE` with the bundle (on
+  macOS that variable replaces the system verifier since Go 1.27, so the
+  bundle keeps the system roots).
+- git 2.54.0 (Apple Git) needs `GIT_PROXY_SSL_CAINFO` for the proxy hop
+  and `GIT_SSL_CAINFO` for the intercepted host, and sends proxy
+  credentials only after a 407.
+- All four check the proxy certificate's name against the host of the
+  proxy URL.
+
+## CA
+
+- **credenza CA** (`credenza ca init`): ECDSA P-256, valid 10 years,
+  server authentication only. With `-domains` it carries critical DNS
+  name constraints and excludes every IPv4 and IPv6 address;
+  `-unconstrained` is the fallback for a client that rejects name
+  constraints. It signs a 7-day leaf for each intercepted host.
+- **`credenza ca add-domain <domain>`** reissues the CA certificate while
+  `serve` runs, with the same key, subject and validity and one more
+  permitted domain. Sessions already open keep validating the hosts they
+  already had; the new domain works for sessions started after. An
+  unconstrained CA has nothing to add to (409).
+- **Proxy CA**: a second CA, `credenza proxy CA`, made by `serve` and kept
+  in the store, name-constrained to the `-proxy-name` values (DNS names
+  only, default `localhost`) with every IP address excluded. It signs the
+  proxy listener's leaf, which carries DNS names only. A change of
+  `-proxy-name` makes a new proxy CA with a new key and writes a `ca`
+  audit event. It is valid 10 years and is never renewed, like the
+  credenza CA. No owner command prints it: clients get it from
+  `GET /v1/ca`.
+- `-proxy-name` accepts a single-label name (`localhost`, a bare host
+  name) and so also a top-level domain such as `com`. A proxy CA for `com`
+  could sign any host under it, and every client trusts it through
+  `bundle.pem`. Use full host names.
+- `credenza ca-cert` prints the credenza CA: from the running `serve`
+  without a passphrase, else from the store with it.
+
+## Renewable secrets
+
+A secret is `static` (a value, as above) or `refresh`: the owner loads an
+OAuth refresh token, and credenza renews the access token itself and
+injects the current one. The agent cannot tell the difference.
+
+### Model
+
+- A `refresh` secret stores the refresh token, the name of a profile and
+  public metadata (`meta`: up to 8 `key=value` pairs, keys
+  `^[a-z][a-z0-9_]{0,31}$`, values 1 to 256 printable ASCII bytes, not
+  secrets, such as an account id). It travels in `Authorization` only.
+- The access token and its expiry live only in memory. After a restart
+  the first use renews.
+- When the token endpoint rotates the refresh token, credenza writes the
+  new one to the store before it uses the access token that came with
+  it. If that write fails, the access token is not used and the renewal
+  counts as failed, so the only valid refresh token is never lost.
+- **Rotation writes are light**: the same lock, encryption and atomic
+  save, but no backup copy and no diff in the audit log, which records
+  only that it rotated. Consequence: a restored backup leaves each
+  renewable secret whose refresh token rotated after that backup at
+  "needs a new login" ([runbook.md](runbook.md), R17).
+
+### Profiles
+
+A profile says how to renew. Profiles are data, not code: one
+implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
+`grant_type=refresh_token`) serves all of them.
+
+| Field | Values |
+|---|---|
+| `token_url` | `https` URL with a lowercase DNS host, no port, user, query or fragment |
+| `client_id` | the application's public identifier, 1 to 128 printable ASCII bytes |
+| `encoding` | `json` or `form`, the body of the refresh request |
+| `extra` | up to 8 fixed body members; not `grant_type`, `client_id` or `refresh_token` |
+| `scheme` | the scheme the access token is injected with, such as `Bearer` |
+| `lifetime` | where the expiry comes from, first that gives one wins: `expires_in` of the answer, `jwt-exp` of the access token, or a duration up to 24h; none gives 10 minutes |
+| `margin` | how long before the expiry to renew, up to 1h; empty is 5 minutes |
+| `agent_refresh` | empty, `stub` or `deny`: what the proxy does when the agent renews on its own |
+| `agent_refresh_path` | the agent's refresh path on the `token_url` host; required with `agent_refresh`, no trailing `/` |
+| `meta` | the metadata keys a secret of this profile must carry |
+
+- The built-in profile `chatgpt-codex` renews a Codex login made with
+  ChatGPT: `token_url` `https://auth.openai.com/oauth/token`, Codex's
+  public client id, `json`, `Bearer`, `lifetime` `jwt-exp` then
+  `expires_in`, `margin` `5m`, `agent_refresh` `stub` on `/oauth/token`,
+  `meta` `account_id`. Built-in names are reserved.
+- The owner adds profiles with `credenza profile add <name> < profile.json`
+  (`-replace` to change one; a replace revokes the leases of the secrets
+  that use it and resets their renewal state). Only the owner creates or
+  changes profiles.
+- A profile never widens where a secret goes: the access token reaches
+  only the hosts of the secret's binding. The `token_url` host is
+  contacted by credenza itself and never forwarded to.
+- `secret add` and `profile add` check that the CA covers every binding
+  host and, for a profile with `agent_refresh`, the `token_url` host; if
+  not, they fail with the exact `credenza ca add-domain` command.
+
+### Renewer
+
+- On a request, a missing access token, or one inside the margin, is
+  renewed before the request goes on; concurrent requests wait for one
+  renewal.
+- In the background (a pass every 30 seconds) a secret is renewed before
+  its expiry only while a live lease holds a token for it. With no live
+  lease it is renewed once every 7 days, so the refresh token does not
+  lapse from disuse.
+- An upstream `401` on a request with the secret marks the access token
+  stale, so the next request renews; the request itself is not repeated.
+  At most one renewal per 401 every 30 seconds.
+- A `400` or `401` from the token endpoint is permanent: the secret moves
+  to **needs-login**. The proxy then answers `503` with
+  `credenza: secret <name> needs a new login`, a mint that would issue it
+  is refused with `409` and the same text, and `secret status` shows
+  `needs-login`. `secret add -replace` with a new login clears it, with
+  no restart.
+- Anything else (network, `5xx`, `429`) is transient: retries wait from 5
+  seconds up to 5 minutes, and the previous access token is used while it
+  is valid. A request that finds no usable token gets `503`
+  `credenza: secret <name> could not be renewed; try again`.
+- `credenza secret status` lists each renewable secret: profile, state
+  (`ok`, `idle`, `retrying`, `needs-login`), access token expiry, last
+  renewal and last error, never a value.
+
+### Agent side
+
+- The agent receives its credenza token where its tool expects the access
+  token. The proxy replaces it with the profile's scheme and the current
+  access token, as for a static secret.
+- **Adapters** in `credenza run`, one per tool, prepare what the tool
+  reads to log in. The adapter is chosen by the secret's profile and the
+  command's base name; with no adapter the token is exported as a
+  variable. A scope with two secrets for one adapter is refused.
+- **`codex-chatgpt`** (profile `chatgpt-codex`, command `codex`): makes a
+  temporary `CODEX_HOME` (0700) whose `auth.json` has `auth_mode`
+  `chatgpt`, the credenza token as both access and refresh token, an
+  unsigned `id_token` with only the account id (and plan type, when
+  `meta` has `plan_type`), the account id, and `last_refresh` now. It
+  removes `OPENAI_API_KEY` and `CODEX_API_KEY` from the environment. When
+  the user's Codex home (`$CODEX_HOME`, else `~/.codex`) exists, it links
+  its `config.toml`, `sessions/`, `archived_sessions/` and
+  `history.jsonl` into the temporary home, first creating a missing
+  `sessions/` or `archived_sessions/` (0700) or `history.jsonl` (0600),
+  so conversations can be resumed; `auth.json` is never linked. When the
+  user's Codex home does not exist, nothing is made or linked. The
+  directory is removed when `run` ends.
+- Limit: a `cli_auth_credentials_store` of `keyring` or `auto` in the
+  user's Codex `config.toml`, which the adapter links, may make Codex
+  ignore the adapter's `auth.json` or save the credenza token in the
+  operating system's keyring. Use the file store with `credenza run`.
+- **Agent refresh, intercepted.** For every client that may present a
+  token of a secret whose profile has `agent_refresh`, the `token_url`
+  host is intercepted (even when no scope allows it, and before direct
+  pass-through is considered), and nothing on it is ever forwarded:
+  - `POST` on the exact clean `agent_refresh_path`, with `stub`: the proxy
+    reads at most 16 KiB of the body, takes `refresh_token` from it (JSON
+    or form, as the profile's `encoding`), and answers `200` with
+    `{"access_token": <the same token>}` when it is a live credenza token
+    the client may present, of a secret of a `stub` profile with this
+    host and path. Anything else is `401`. With `deny` it is `403`. Reason
+    `agent-refresh`, allowed or denied.
+  - Any other request on that host is `403` `refresh-host` when no scope
+    allows the host. When a scope also allows the host, every variant of
+    the refresh path (trailing slash, case, subtree) is still `403`
+    `refresh-host`; other paths follow the scope.
+  - This is the one exception to "one credential header per request": a
+    request that ends in the proxy and is never forwarded exposes nothing
+    by carrying the token in its body.
+
+### Non-goals
+
+- No initial login: the owner logs in with the service's own tool and
+  loads the result.
+- No refresh outside RFC 6749, section 6 (custom signatures, cookies,
+  mTLS).
+- No external commands or scripts to obtain a token.
+- A refresh token is never shared with another installation: when the
+  service rotates it, one of the two is locked out.
+
+## Store, backup and unlock
+
+- One encrypted file, `<dir>/store.enc`, magic `CRZS`, format 3: secrets,
+  profiles, scopes, clients, the server's Ed25519 identity key, the
+  credenza CA and the proxy CA. AES-256-GCM with a key derived by
+  PBKDF2-HMAC-SHA256 (600 000 iterations).
+- `credenza init` creates the empty store and the identity key.
+  `credenza migrate` converts a credenza 2 store; it is the only way in
+  from version 2 (see [runbook.md](runbook.md), R14).
+- After every change `serve` saves the store and copies it to
+  `<dir>/backup/store-<UTC time>.enc` (0600), keeping the newest
+  `-backup-keep` (30 by default). Rotation writes make no copy.
+- The owner verbs need a running `serve` (they use the admin socket),
+  except four that work on the store file itself: `init` (no store yet),
+  and `passwd`, `ca init` and `migrate`, which refuse to run while
+  `serve` does.
+- `serve` asks for the passphrase at every start (three attempts) and
+  keeps it in memory to save changes. Core dumps are disabled
+  (`RLIMIT_CORE=0`; `PR_SET_DUMPABLE=0` on Linux). After a reboot
+  credenza stays down until it is unlocked (fails closed).
+- Stopping: `serve` closes the listeners, gives API requests in progress
+  up to 10 seconds, then waits for renewals in flight (each bounded by a
+  30-second exchange) so a rotated refresh token reaches the store before
+  the audit log closes. A stop can take about 40 seconds in the worst
+  case.
 
 ## Audit log
 
-Append-only (`chattr +a` on Linux). Per event: task, secret name, host,
-method, path, time, decision and reason. Events `mint`, `renew`, `revoke`,
-`proxy`, `secret` and `policy`. Never secret values. When an allow cannot
-be written, the request is refused (fails closed).
+`<dir>/audit.log`, JSON lines, mode 0600, append-only (`chattr +a` on
+Linux). An allow is synced to disk before the request is forwarded; when
+it cannot be written the request is refused with `503
+credenza: audit log unavailable` (fails closed).
+
+| Field | Content |
+|---|---|
+| `time` | UTC, RFC 3339 |
+| `event` | `mint`, `renew`, `revoke`, `proxy`, `direct`, `secret`, `scope`, `client`, `ca`, `enroll`, `refresh`, `profile` |
+| `actor` | the client that asked, or `owner` |
+| `lease`, `scope`, `secret` | ids and names, never a token or a value |
+| `host`, `method`, `path` | the request; the path without its query, `<redacted>` when it holds a live token |
+| `client`, `addr` | the proxy client and its address |
+| `decision` | `allow` or `deny` |
+| `reason` | a short code; see [policy.md](policy.md), "Reasons" |
+| `diff` | the change lines of a store change |
+
+`refresh` events record the trigger (`request`, `background`,
+`maintenance`, `stale`), whether the refresh token rotated and the new
+expiry on allow, and `needs-login <code>`, `transient` or `rotate-write`
+on deny. `profile` events record `add`, `replace revoked=<n>` or `rm`.
 
 ## Security model
 
-- Trust boundary: the credenza host and its service user. The agents and
-  the hosts they run on are untrusted; they hold only surrogates.
-- A stolen surrogate is worth only its scope (host, methods, paths) for
-  the remainder of its lease, and only from a listed client.
+- Trust boundary: the credenza host and its service user. Agents and the
+  machines they run on are untrusted; they hold only tokens.
+- A stolen token is worth only its scope (hosts, methods, paths), only
+  through the proxy, only presented by a client its lease names, and only
+  until its lease ends.
+- A stolen proxy secret alone gives nothing: the token still travels
+  inside the inner TLS.
+- A stolen client key gives that client's permissions until the owner
+  runs `client rm` or `client rekey`.
 - A stolen CA key can impersonate only the constrained domains, only for
-  server authentication, and never for an IP address.
-- The policy key can change the policy but cannot read secrets or mint;
-  the session key can mint but cannot change policy or secrets.
-- Out of scope: what a valid token does inside its scope (for example a
-  GraphQL mutation on an allowed `POST /graphql`). Branch protection and
-  the real secret's own scope cover that.
-
-## Moving parts
-
-One binary, one encrypted store, one policy file, one audit log.
+  server authentication, and never an IP address.
+- A client with `scopes` can only combine secrets the owner assigned it,
+  under its prefix, and never change where a secret goes.
+- **Known limit on a laptop.** When the agent runs as the same user that
+  holds the client configuration, the agent can read the client key and
+  ask for any token within that client's scopes. The real secret stays
+  protected and every use is audited; the only mitigation is to give that
+  client narrow scopes. credenza also protects on that laptop only the
+  credentials that are not stored there too. This is inherent to running
+  an agent outside a container.
+- Out of scope: what a valid token does inside its scope, such as a
+  GraphQL mutation on an allowed `POST /graphql`. The real secret's own
+  scope and the service's own protections cover that.
 
 ## Implementation
 
 - Go, standard library only, `CGO_ENABLED=0`, one static binary.
-- Targets: linux/arm (v7), linux/arm64, linux/amd64, darwin, freebsd. No
-  Windows.
-- Why not Python/FastAPI: Python's standard library has no AES and cannot
-  create certificates; FastAPI shipped 122 releases in 12 months and is
-  still 0.x. Go releases every six months, supports each release until two
-  newer ones exist, and keeps the Go 1 compatibility promise.
+- Targets: linux/arm (v7), linux/arm64, linux/amd64, darwin/arm64,
+  darwin/amd64, freebsd/amd64. No Windows.
 
 ## Hosting
 
 Any small Linux host that runs no LLM. The reference deployment is a
-Raspberry Pi 2 Model B (rev 1.1: 32-bit Cortex-A7, armhf, `GOARCH=arm
-GOARM=7`) with Raspberry Pi OS Lite:
-
-- CPU does not matter at personal scale: the 100 Mb/s Ethernet is the
-  bottleneck, as on a Pi 3B, and also the ceiling for large clones.
-- No Wi-Fi or Bluetooth on the board: less attack surface than a Pi 3B.
-- 1 GB of RAM. Expected footprint (estimate, not measured): tens of MB of
-  RAM, a binary of about 10 MB, a store of KB, logs of MB.
-- AES runs in software; credenza does not depend on AES instructions.
-- Store and audit log on a separate filesystem when possible (a USB stick),
-  with a backup of the encrypted store on another machine.
+Raspberry Pi 2 Model B (32-bit Cortex-A7, `GOARCH=arm GOARM=7`) with
+Raspberry Pi OS Lite, its store and audit log on a USB stick
+([runbook.md](runbook.md)).
 
 ## Non-HTTP secrets
 
 git always over HTTPS. Other protocols (SSH to servers, databases) are
-future work: credenza would run predefined, bounded actions instead of
-issuing tokens.
-
-## Integration
-
-credenza does not start agents. A launcher on your side does, and drives
-credenza over the two SSH channels. The reference integration:
-
-- The launcher, as user `launcher` on a controller host, calls `mint`,
-  `renew` (every 60 seconds) and `revoke` over the session channel for each
-  agent session container, and passes the minted variables into the
-  container's environment. A job that needs one secret only, such as a git
-  cache refresh, narrows its mint: `mint <task> <project> GH_TOKEN`.
-- A separate user, `policyadmin`, renders the policy from its own
-  configuration (lease `5m` by default) and loads it over the admin channel
-  (`ssh broker-admin policy-load`).
-- The only proxy client is the host that runs the agent containers: their
-  egress goes through credenza's proxy (`HTTPS_PROXY`), and the CA is in
-  every session image's system trust store.
-- Grants are `GH_TOKEN` (a fine-grained PAT per repository) and
-  `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`).
-
-The deployment steps are in [runbook.md](runbook.md).
+future work.
