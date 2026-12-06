@@ -37,7 +37,7 @@ import (
 // itself, in TestHelperProcess. Its behavior comes from the environment,
 // which run passes on.
 const (
-	helperMode      = "CRZ_RUN_HELPER"     // env, exit7, wait-signal, wait-signal-group or wait-file
+	helperMode      = "CRZ_RUN_HELPER"     // env, exit7, flow, wait-signal, wait-signal-group or wait-file
 	helperReport    = "CRZ_RUN_REPORT"     // file where the child writes what it saw
 	helperGo        = "CRZ_RUN_GO"         // file wait-file waits for
 	helperMain      = "CRZ_RUN_MAIN"       // "1": this process is credenza itself
@@ -64,6 +64,8 @@ type childReport struct {
 	// What the child reads in $CODEX_HOME, when it is set.
 	CodexConfig string `json:"codex_config"`
 	CodexAuth   string `json:"codex_auth"`
+	// The outcome of each request of the flow mode.
+	Flow []flowStep `json:"flow"`
 }
 
 // TestHelperProcess is not a test: it is the child of credenza run, or
@@ -147,6 +149,10 @@ func TestHelperProcess(t *testing.T) {
 	case "exit7":
 		write()
 		os.Exit(7)
+	case "flow":
+		rep.Flow = childFlow()
+		write()
+		os.Exit(0)
 	case "wait-file":
 		write()
 		tick := time.NewTicker(5 * time.Millisecond)
