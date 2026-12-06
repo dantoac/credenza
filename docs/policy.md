@@ -1,327 +1,421 @@
-# Policy reference
+# Scope and secret reference
 
-The policy says which secrets a project's tasks get on `mint`, as which
-environment variable, for how long, and which host, method and path each
-temporary token may reach through the proxy.
+The formats credenza 3 reads: a secret's binding, a scope, a renewable
+secret and a refresh profile, how requests are matched against them, and
+what each audit reason means. What they are for is in
+[spec.md](spec.md); the commands are in the [README](../README.md).
 
-## Location and ownership
+Everything here lives in the encrypted store. There is no policy file:
+the owner loads secrets, scopes and profiles with `credenza` commands on
+the credenza host while `serve` runs, and a client with the `scopes`
+permission sets scopes under its prefix through the API. Every change is
+live at once and written to the audit log.
 
-- File: `/srv/credenza/policy.json` (`<dir>/policy.json` with `-dir <dir>`).
-- Owner: the user running `credenza serve` (`credenza` in the reference
-  deployment), mode 0644.
-- `credenza` refuses the file when it is not a regular file, is not owned by
-  the user running `credenza`, or is group or world writable:
-  `credenza: policy: /srv/credenza/policy.json: group or world writable (mode 0664)`.
+## Secret binding
 
-Write it by hand as the service user (`sudo -iu credenza`), so the owner
-is right, or load it over the admin channel: `credenza ssh-admin` takes the
-policy on stdin, `serve` checks it and replaces `policy.json` itself, as
-its own user, mode 0644 (see [spec.md](spec.md), "Control plane").
+The owner fixes where a secret may go when loading it:
 
-The policy can also be generated from your own configuration and loaded
-with `ssh broker-admin policy-load < policy.json` (runbook R8). In that
-case edit your configuration, not `policy.json`: the next load overwrites
-any hand edit. "The launcher" below is whatever starts agent sessions and
-calls `mint`, `renew` and `revoke` for them (runbook R10).
+```sh
+credenza secret add -host api.example.com -deny-path /v1/admin example-api
+```
 
-## Format
-
-The decoding is strict: an unknown member, two member names that differ
-only in case, a duplicate member or trailing data is an error.
-
-### Policy
-
-| Field | Type | Rule |
+| Flag | JSON member | Rule |
 |---|---|---|
-| `version` | number | must be `1` |
-| `projects` | object | key: `owner/repo` (`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`); value: a list of grants |
+| `-host h1,h2` | `hosts` | required; lowercase DNS names with at least one dot, no port, no trailing dot, not an IP address, at most 253 bytes, no repeats |
+| `-header` | `header` | `Authorization` (default), `X-Api-Key` or `X-Auth-Key` |
+| `-deny-path p1,p2` | `deny_paths` | optional; paths as in "Path rules" |
+| `-replace` | | overwrite an existing secret |
 
-A project with an empty grant list, or a project missing from the file, is
-denied on `mint` (exit 4).
+- `Authorization` keeps the scheme the agent sent (`Bearer`, `token`,
+  `Basic` with the token as the password); `X-Api-Key` and `X-Auth-Key`
+  carry the raw value. `X-Auth-Key` is for APIs that pair it with a
+  non-secret `X-Auth-Email`, which passes untouched.
+- The value is asked without echo at `secret value: `, or read from
+  standard input when it is not a terminal (one final newline dropped, at
+  most 64 KiB).
+- `-replace` replaces the whole secret: give the value, the hosts, the
+  header and the deny paths again. It revokes every lease holding a token
+  for the secret.
+- Every host must be inside the CA's name constraints. Otherwise:
+
+  ```
+  credenza: host api.example.com is not covered by the CA; run: credenza ca add-domain api.example.com
+  ```
+
+  The command names the host; adding its parent domain (`example.com`)
+  covers its siblings too.
+
+### Deny paths
+
+A deny path covers itself, its trailing-slash form and its whole subtree,
+segment by segment and without regard to case:
+
+| Deny path | Denied | Not denied |
+|---|---|---|
+| `/v1/admin` | `/v1/admin`, `/v1/admin/`, `/v1/admin/keys`, `/V1/Admin/Keys` | `/v1/administrator`, `/v1/adm` |
+| `/v1/admin/` | the same as `/v1/admin` | the same |
+
+The comparison accepts any of the common case foldings an upstream may
+apply, so a deny path cannot be reached around by case or by a trailing
+slash. A request on a deny path is refused with reason `forbidden-path`,
+whatever the scope allows.
+
+## Scope
+
+A scope is JSON with one member, `grants`. The owner loads it with
+`credenza scope set <name> < scope.json`. Decoding is strict: an unknown
+member, a member name that differs in case, a duplicate member or data
+after the object is an error.
+
+Name: one to four `/`-separated parts, each starting with a letter or
+digit and holding letters, digits, `.`, `_` or `-`, at most 64 bytes a
+part (`laptop-dev`, `pool/app`, `pool/example/app`).
 
 ### Grant
 
-| Field | Type | Rule |
+| Member | Type | Rule |
 |---|---|---|
-| `env` | string | `^[A-Z_][A-Z0-9_]{0,63}$`, unique within the project; the variable name `mint` prints |
-| `secret` | string | name of a secret in the store, `^[a-z0-9][a-z0-9._-]{0,63}$` |
-| `ttl` | string | Go duration (`5m`, `30m`, `24h`), `0 < ttl <= 24h`; the lease, see "Choosing `ttl`" |
-| `token_prefix` | string | optional, `^[A-Za-z0-9_-]{0,32}$`; absent or empty means `fbt_` |
+| `env` | string | `^[A-Z_][A-Z0-9_]{0,63}$`, unique in the scope; the variable the token is exported as |
+| `secret` | string | a secret in the store, `^[a-z0-9][a-z0-9._-]{0,63}$` |
+| `ttl` | string | Go duration, `0 < ttl <= 24h`; the token's lifetime in a lease for other presenters (a lease for its own client lasts `serve -max-self`) |
+| `token_prefix` | string | optional, `^[A-Za-z0-9_-]{0,32}$`; empty means `crz_` |
 | `allow` | list | at least one rule |
+| `unset` | list | optional; variable names `credenza run` removes from the command's environment, such as a tool's own login variable |
+| `local_login` | list | optional; paths under the home directory (`~/...`, no `.` or `..` part) where the tool keeps a local login; `credenza run` notes the ones that exist |
 
-A temporary token is the prefix followed by 43 base64url characters
-(32 random bytes).
+A token is the prefix followed by 43 base64url characters (32 random
+bytes). Set `token_prefix` only when a tool checks the shape of its
+token, and then use a placeholder of the same shape, never a real one.
 
 ### Rule
 
-| Field | Type | Rule |
+| Member | Type | Rule |
 |---|---|---|
-| `host` | string | lowercase DNS name with at least one dot, no port, no trailing dot, not an IP address, at most 253 bytes |
+| `host` | string | a host of the grant's secret |
 | `methods` | list | at least one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` |
-| `paths` | list | at least one path; see below |
+| `paths` | list | at least one path, as in "Path rules" |
 
-A policy path starts with `/` and must not contain `?`, `#`, `%`, `\`, `;`,
-a control character, `//`, or a `.` or `..` segment.
+### Narrowing
 
-## Path matching
+A scope only narrows a secret's binding, never widens it. `scope set`
+refuses a scope when:
 
-- A rule path ending in `/` is a prefix: `/repos/example/app/` matches
-  `/repos/example/app/pulls`, but not `/repos/example/app` (list that one
-  separately) and not `/repos/example/app-evil/pulls`.
-- Any other rule path matches only the exact request path.
-- The query string is never part of the match.
-- A request path containing `..` or `.` segments, `//`, `%2F`, `%5C`, `\`,
-  `;`, a decoded `%` or a control character is always denied (reason
-  `path`), never normalized. The path that was checked is the path that is
-  forwarded.
+- a grant names a secret that does not exist, or one with no host;
+- a rule host is not one of the secret's hosts;
+- a rule path is a deny path of the secret or lies inside one.
 
-A request is allowed when its token is live and one rule of the token's
-grant has the exact host, the exact method and a matching path.
+A broad rule such as `/` is accepted: the proxy applies the deny paths
+again on every request. Every rule host must also be inside the CA, or
+mint fails. Replacing or removing a scope revokes every lease minted from
+it; a secret a scope uses cannot be removed.
 
-## When changes apply
+## Path rules
 
-- Each `mint` and each `renew` reads the file again, so a new policy needs
-  no restart. A new session gets it at its `mint`.
-- Live tokens get the new rules at their next `renew`: each token takes
-  the rules of its grant (same `env`) as the file has them then, and a
-  token whose grant is gone is dropped. The launcher renews every 60
-  seconds, so a tightened rule (a method, path or host removed) reaches
-  every open session within about a minute.
-- A project removed from the policy is revoked at its next `renew`, which
-  exits 4; the launcher then stops the session.
-- A renew that changes a token's rules or secret also ends that token's
-  requests in flight, so no stream keeps the old scope.
-- `revoke <task>` ends the task's requests in flight at once: a streamed
-  response is cut, not left to finish.
-- `policy-load` refuses a policy `serve` could not enforce (format,
-  missing secret, host outside the CA) and keeps the old file. A `serve`
-  restart drops every token; `serve` checks the policy at start and
-  refuses to start on any error.
+A path in a rule or a deny path starts with `/` and must not contain `?`,
+`#`, `%`, `\`, `;`, a control character, `//`, or a `.` or `..` part.
 
-## Choosing `ttl`
+**Allow paths** match narrowly:
 
-`ttl` is the lease: how long a token lives after its `mint` or its last
-`renew`. Each `renew` sets the expiry to `min(now + ttl, mint +
-max-session)` (`serve -max-session`, 24h by default). The reference launcher
-renews every 60 seconds while the session's container runs and revokes it
-when the container ends; if the launcher dies, nobody renews and the
-tokens lapse after one `ttl`. `5m` is a good default: long enough to ride out a few missed
-renews, short enough that a lost launcher leaves no live token for long.
-A session longer than `-max-session` ends; continue it in a new session.
+- a path ending in `/` is a prefix: `/v1/` matches `/v1/messages`, but not
+  `/v1` (list that one separately) and not `/v1-beta/messages`;
+- any other path matches only the same path;
+- the comparison is case-sensitive;
+- the query string is never part of the match.
 
-A request in flight, such as a streamed Claude Code reply or a long
-`git clone`, is not cut at the expiry it had when it started: it ends when
-its token is revoked, dropped or changed by a renew, or within 5 seconds
-after a lease that nobody renewed runs out.
+**Request paths** are checked before any match. A path that is not
+absolute, holds an encoded `/` or `\` (`%2F`, `%5C`), an empty part, a
+`.` or `..` part, or, once decoded, a `%`, `\`, `;` or control character
+is refused with reason `path`, never normalized. The path checked is the
+path forwarded.
 
-The broker holds at most 1024 live tokens. A `mint` beyond that exits 1
-with `credenza: token limit reached (1024 live tokens); revoke finished tasks`
-and writes nothing to the audit log. Expired tokens do not count. Every
-`mint` adds one token per grant until `revoke` or the end of its lease;
-the launcher revokes each session when its container ends.
+A request is allowed when its token is live, the client may present it,
+the token is in the secret's header and nowhere else, the path is clean
+and not denied, and one rule of the grant has the exact host, the exact
+method and a matching path.
 
-## Hosts and the CA
+A WebSocket opening is a `GET` with `Upgrade: websocket`: the same `GET`
+rule allows it, with every check above, and its allow line has reason
+`websocket`. There is no separate WebSocket permission.
 
-Every policy host must be inside the CA's name constraints
-(`credenza ca init -domains github.com,anthropic.com`). A constrained CA
-also excludes every IPv4 and IPv6 address, because DNS constraints alone
-say nothing about IP names, and every CA is limited to server
-authentication: a stolen CA key cannot sign a certificate for an IP
-address or for client or code signing that a client accepts. Otherwise `serve`
-refuses to start and `mint` exits 1, both with:
+## Examples
 
-```
-credenza: policy: host "<host>" not permitted by the CA: ...
-```
-
-Every grant's `secret` must also exist in the store when `serve` starts
-(`credenza: policy: secret "<name>" not in store`) and when a policy is
-loaded (`credenza: invalid policy: secret "<name>" not in store`, exit 1,
-old file kept). `policy-load` refuses a host outside the CA the same way
-(`credenza: invalid policy: host "<host>" not permitted by the CA: ...`).
-
-Add the secret before applying a policy that names it: `credenza secret add
-<name>` on the credenza host while `serve` runs makes it live at once, with no
-restart (runbook R7); then load the policy (runbook R8). To retire a secret, apply a
-policy without it first, then `credenza secret rm` it.
-
-## Checking the file
+The owner, on the credenza host, binds a secret and writes a scope for a
+laptop:
 
 ```sh
-credenza policy check            # -dir /srv/credenza is the default
+credenza secret add -host api.example.com -deny-path /v1/admin example-api
+credenza scope set laptop-dev < laptop-dev.json
+credenza client set -mint laptop-dev -default-scope laptop-dev laptop
 ```
 
-Prints `policy ok: <n> project(s)` and exits 0, or one `credenza: policy: ...`
-line and exit 1. `policy check` checks the file's owner, mode and format
-only; the CA and store checks above run in `serve`, `policy-load`, `mint`
-and `renew`.
-
-## Widening a rule from audit denials
-
-```sh
-sudo grep '"decision":"deny"' /srv/credenza/audit.log | tail -n 20      # as admin; or without sudo as credenza
-```
-
-Each line has `host`, `method`, `path` (no query) and `reason`. The proxy
-answers `403 credenza: denied (<reason>)`, except where the table says
-otherwise:
-
-| Reason | Meaning |
-|---|---|
-| `port` | `CONNECT` to a port other than 443, or to a host that is not a valid policy host (an IP address, a single-label name) |
-| `host` | no live token allows the `CONNECT` host |
-| `tls` | after `200 Connection Established`, the client's TLS handshake failed, timed out or named another host (SNI); the connection is closed with no HTTP error. A client that does not trust the credenza CA ends here |
-| `host-mismatch` | the request's `Host` differs from the `CONNECT` host |
-| `upgrade` | protocol upgrade (WebSocket and similar) |
-| `no-token` | no `Authorization` header; answered 401, not 403 |
-| `token` | unknown, expired, revoked or malformed token, or more than one `Authorization` header |
-| `path` | request path refused by the rules under "Path matching" |
-| `scope` | the token's rules do not allow this host, method and path |
-| `secret` | the grant's secret is missing or empty in the running store |
-| `rate-limited` | the client sent more than one denied request a second on average (bursts of 200); the request was denied for one of the reasons above, and this line marks where the broker stopped writing that client's denials until its rate drops. The skipped ones are counted on the broker's stderr (runbook R11). Every agent on one host shares that host's rate |
-
-A `no-token` line before each git operation is normal: git first sends no
-credentials, gets 401 and retries with them.
-
-The 20th denied request on one tunnel is answered with `Connection:
-close` and ends the tunnel; the client opens a new one. Allowed requests
-are always written, whatever the rate.
-
-Skip the requests listed under "Expected denials at startup": they stay
-denied on purpose.
-
-To allow a `scope` denial, add its method and path to the matching rule
-of the policy, as narrowly as the request needs, and load it (runbook R8). New sessions get it at `mint` and open sessions at their
-next `renew` (see "When changes apply").
-
-Other events have their own reasons: `renew` denies with `gone` (no live
-tokens), `max-session` or `project` (the policy no longer grants the
-project), and a `policy` event (one per `policy-load`) has `sha256=<hex>`
-of the loaded body on `allow`, and `invalid sha256=<hex>` (refused body)
-or `failed sha256=<hex>` (the file could not be written; the old one is
-kept) on `deny`.
-
-## Example
-
-Identical to `internal/policy/testdata/valid.json`, which the tests use:
+`laptop-dev.json`:
 
 ```json
 {
-  "version": 1,
-  "projects": {
-    "example/app": [
-      {
-        "env": "GH_TOKEN",
-        "secret": "github-app",
-        "ttl": "5m",
-        "allow": [
-          {"host": "api.github.com", "methods": ["GET"],
-           "paths": ["/repos/example/app/", "/repos/example/app"]},
-          {"host": "api.github.com", "methods": ["POST"],
-           "paths": ["/graphql"]},
-          {"host": "github.com", "methods": ["GET", "POST"],
-           "paths": ["/example/app.git/info/refs", "/example/app.git/git-upload-pack", "/example/app.git/git-receive-pack",
-                     "/example/app/info/refs", "/example/app/git-upload-pack", "/example/app/git-receive-pack"]}
-        ]
-      },
-      {
-        "env": "CLAUDE_CODE_OAUTH_TOKEN",
-        "secret": "claude-oauth",
-        "ttl": "5m",
-        "token_prefix": "sk-ant-oat01-",
-        "allow": [
-          {"host": "api.anthropic.com", "methods": ["GET", "HEAD", "POST"],
-           "paths": ["/v1/messages", "/v1/messages/count_tokens", "/api/hello", "/api/oauth/", "/api/event_logging/"]}
-        ]
-      }
-    ]
+  "grants": [
+    {
+      "env": "EXAMPLE_API_TOKEN",
+      "secret": "example-api",
+      "ttl": "30m",
+      "allow": [
+        {"host": "api.example.com", "methods": ["GET", "HEAD"], "paths": ["/v1/"]},
+        {"host": "api.example.com", "methods": ["POST"], "paths": ["/v1/messages", "/v1/messages/count"]}
+      ],
+      "unset": ["EXAMPLE_API_KEY"],
+      "local_login": ["~/.config/example/credentials.json"]
+    }
+  ]
+}
+```
+
+On the laptop, `credenza run -- example-tool` starts the tool with
+`EXAMPLE_API_TOKEN=crz_...`, without `EXAMPLE_API_KEY`. `GET /v1/models`
+and `POST /v1/messages` reach the API with the real secret; `GET
+/v1/admin/keys` is refused (`forbidden-path`) although `/v1/` allows it;
+`DELETE /v1/messages` is refused (`scope`).
+
+A backend client with `scopes` keeps its own scopes under `pool/`. The
+owner approves it once:
+
+```sh
+credenza client approve -perm mint,scopes,hosts -from 192.0.2.10/32 \
+  -scope-prefix pool/ -scope-secrets example-api -host-prefix worker- \
+  backend AAAA-BBBB-CCCC-DDDD
+```
+
+The backend then sends the whole set of its scopes in one signed request,
+`PUT /v1/scopes`:
+
+```json
+{
+  "scopes": {
+    "pool/app": {
+      "grants": [
+        {"env": "EXAMPLE_API_TOKEN", "secret": "example-api", "ttl": "5m",
+         "allow": [{"host": "api.example.com", "methods": ["GET"], "paths": ["/v1/"]}]}
+      ]
+    }
   }
 }
 ```
 
-`mint <task> example/app` prints two lines, sorted by name:
+The answer lists the change (`{"diff": [...]}`). Scopes under `pool/`
+that the request leaves out are deleted and their leases revoked;
+`{"scopes": {}}` deletes them all. `pool/app` joins the backend's own mint
+list. With `PUT /v1/hosts` (`{"hosts": [{"name": "worker-1", "from":
+["192.0.2.20/32"]}]}`) it creates `worker-1`, a client with only `proxy`
+that accepts the backend's tokens, and gets its proxy secret once. A
+lease for `worker-1` is `POST /v1/leases` with `{"scope": "pool/app",
+"presenters": ["worker-1"]}`; each token lasts the grant's `ttl` and the
+backend renews it with `POST /v1/leases/<id>/renew`.
 
+## Renewable secrets
+
+A renewable secret holds an OAuth refresh token instead of a value:
+
+```sh
+credenza secret add -type refresh -profile example-oauth \
+  -meta account_id=EXAMPLE-ACCOUNT -host api.example.com example-login < refresh-token.txt
 ```
-CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
-GH_TOKEN=fbt_...
-```
 
-### Why these hosts, methods and paths
-
-The example grants only what the deliverable needs, a draft PR:
-`gh pr create --draft`, git smart HTTP and the model API.
-
-- `gh pr create --draft --title T --body B` on a repo the token can push
-  to sends every API request as `POST https://api.github.com/graphql` and
-  pushes the branch with `git push`. The only REST write on that path is
-  `POST .../forks`, used only when a fork is needed. `gh pr close` is
-  GraphQL too. `gh api <path>` is `GET` without fields. So REST gets `GET`
-  only, and `POST` is limited to `/graphql`.
-- No `PUT`, `PATCH` or `DELETE` anywhere:
-  `PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge` (and
-  `.../merge-async`) merges a PR, `DELETE /repos/{owner}/{repo}` deletes the
-  repo, and `POST /repos/{owner}/{repo}/merges` merges a branch without a
-  PR. `gh pr close --delete-branch` therefore fails on its REST
-  `DELETE .../git/refs/heads/<branch>`; delete branches with
-  `git push origin --delete <branch>` instead.
-- git smart HTTP: the exact paths `info/refs`, `git-upload-pack` and
-  `git-receive-pack`, with and without `.git`. The query
-  (`?service=...`) is never part of the match.
-- Claude Code: `/v1/messages` (sent as `/v1/messages?beta=true`), the
-  optional `/v1/messages/count_tokens`, `HEAD /api/hello`, and the
-  `/api/oauth/` and `/api/event_logging/` prefixes seen at startup. The
-  WebFetch domain safety check also calls `api.anthropic.com`, on a path no
-  source documents: it gets 403 `scope` here. Either set
-  `skipWebFetchPreflight: true` in the Claude Code settings of the image,
-  or add the path from the audit denials.
-- `token_prefix` `sk-ant-oat01-` keeps the temporary token shaped like the
-  OAuth token, because no source says whether Claude Code checks the
-  prefix.
-
-### Expected denials at startup
-
-With the example policy, every Claude Code start leaves these denials in
-the audit log. Claude Code starts and answers with them denied (runbook
-R12), so they stay denied unless the check below shows a lost feature. Do
-not widen a rule for them.
-
-| Request | Reason | Why it stays denied |
+| Flag | JSON member | Rule |
 |---|---|---|
-| `GET api.anthropic.com /api/claude_code/settings` | `scope` | No source documents the path. The name suggests the server-managed settings fetch (1), which can push server-side hooks, environment variables and permission rules (2) into unattended agents. That fetch also repeats hourly (1), so a long session may leave more of these lines. Claude Code continues without it unless a managed source sets `forceRemoteSettingsRefresh` (3). |
-| `GET api.anthropic.com /api/claude_code/policy_limits` | `scope` | No source documents the path. |
-| `GET api.anthropic.com /api/claude_cli/bootstrap` | `scope` | No source documents the path. |
-| `GET api.anthropic.com /api/model_selector/cc` | `scope` | No source documents the path. |
-| `POST api.anthropic.com /api/eval/sdk-...` (paths starting with `/api/eval/sdk-`) | `scope` | No source documents the path. The name suggests feature-flag evaluation (4). |
-| `CONNECT http-intake.logs.us5.datadoghq.com` | `host` | Optional operational telemetry (5, 6). Allowing it needs a new CA with `datadoghq.com` in `-domains` ("Hosts and the CA"), which optional telemetry does not justify. |
-| `GET github.com /anthropics/claude-plugins-official.git/info/refs` | `scope`, after a `no-token` probe | Seen at every interactive start in the 1.1.0 deploy smoke (2026-11-04: 2 `no-token` and 2 `scope` lines). The path is the official plugin marketplace repository; `git` first asks without credentials (`no-token`), then with the session's GitHub token, which the project grant does not cover (`scope`). Claude Code keeps working. Either turn the marketplace fetch off in the agent's settings or allow the path. |
+| `-type` | `type` | `static` (default) or `refresh` |
+| `-profile` | `profile` | required with `refresh`; a built-in or stored profile |
+| `-meta key=value` | `meta` | repeatable, at most 8; key `^[a-z][a-z0-9_]{0,31}$`, value 1 to 256 printable ASCII bytes; public data, never a secret; every key the profile lists in `meta` is required |
+| `-import codex-auth` | | read a Codex `auth.json` from standard input: its refresh token and its `account_id`; implies `-type refresh -profile chatgpt-codex` |
 
-None of the five `api.anthropic.com` paths appears in the network-config,
-data-usage or server-managed-settings pages of the Claude Code docs, nor
-in the research notes (section "Sources" at the end of this page). The
-purposes above are guesses from the names. Allow one of them only if a
-test shows a lost feature: add the one path to the policy, `mint` a test
-task, start `claude --debug`, and compare the behavior (model list,
-feature flags) with and without it; then remove the path and `revoke` the
-test task.
+- A renewable secret travels in `Authorization` only; `-header` other
+  than that is refused.
+- The refresh token is asked at `refresh token: ` without echo, or read
+  from standard input. `-import codex-auth` refuses a terminal and never
+  writes the file anywhere.
+- `-host` lists where the access token goes, as for a static secret. The
+  profile's `token_url` host is not a destination.
+- The mint answer describes each token's secret with `type` (`static` or
+  `refresh`) and, for a renewable one, `profile` and `meta`, so the
+  client can pick an adapter. Never a value.
+- `secret list` shows `TYPE`, `PROFILE` and `META`; `secret status` shows
+  each renewable secret's state.
 
-Not known yet: which process sends the Datadog `CONNECT` and
-`POST /api/eval/sdk-...`. The reference launchers set
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which the docs say disables
-both Datadog hosts (6) and feature-flag evaluation (4), yet both requests
-still reach the broker. Either the variable does not reach
-the process that sends them, or these requests are not what the docs
-describe. It matters because a process that misses the variable may send
-other non-essential traffic too, and because a `host` denial is written
-before any token is looked up, so its audit line has no `task` or
-`project` to name the sender. If a later check stops either request,
-remove it from the table.
+## Refresh profiles
+
+A profile is JSON, loaded with `credenza profile add <name> <
+profile.json` (`-replace` to change a stored one). The name follows the
+secret name rule; built-in names are reserved. Decoding is strict.
+
+```json
+{
+  "token_url": "https://auth.example.com/oauth/token",
+  "client_id": "example-cli",
+  "encoding": "form",
+  "extra": {"audience": "api.example.com"},
+  "scheme": "Bearer",
+  "lifetime": ["expires_in", "1h"],
+  "margin": "5m",
+  "agent_refresh": "stub",
+  "agent_refresh_path": "/oauth/token",
+  "meta": ["account_id"]
+}
+```
+
+| Member | Rule |
+|---|---|
+| `token_url` | `https`, a lowercase DNS host with a dot, no port, no user, no query, no fragment |
+| `client_id` | 1 to 128 printable ASCII bytes; the application's public identifier |
+| `encoding` | `json` or `form`: how the refresh request body is sent |
+| `extra` | optional, at most 8 printable ASCII members added to the body; not `grant_type`, `client_id` or `refresh_token` |
+| `scheme` | `^[A-Za-z][A-Za-z0-9-]{0,31}$`; the access token is injected as `<scheme> <token>` |
+| `lifetime` | at least one of `expires_in` (the answer's), `jwt-exp` (the access token's `exp`) or a duration above 0 and at most 24h; the first that gives an expiry wins; none gives 10 minutes |
+| `margin` | optional duration above 0 and at most 1h; empty is 5 minutes |
+| `agent_refresh` | optional: empty, `stub` or `deny` |
+| `agent_refresh_path` | required with `agent_refresh` and empty without it; a path as in "Path rules", not ending in `/` |
+| `meta` | optional list of metadata keys a secret of this profile must carry |
+
+- The refresh request is `POST token_url` with `grant_type=refresh_token`,
+  `client_id`, `refresh_token` and `extra`, as JSON or form. A `400` or
+  `401` is permanent (the secret needs a new login); anything else is
+  retried.
+- With `agent_refresh`, `profile add` also needs the CA to cover the
+  `token_url` host (here `credenza ca add-domain example.com` covers both
+  `auth.example.com` and `api.example.com`).
+- `profile show <name>` prints a profile; `profile list` marks each one
+  `builtin` or `stored`. `profile rm` refuses a profile a secret uses.
+- The built-in `chatgpt-codex`:
+
+  ```json
+  {
+    "token_url": "https://auth.openai.com/oauth/token",
+    "client_id": "<Codex's public client id; see credenza profile show chatgpt-codex>",
+    "encoding": "json",
+    "scheme": "Bearer",
+    "lifetime": ["jwt-exp", "expires_in"],
+    "margin": "5m",
+    "agent_refresh": "stub",
+    "agent_refresh_path": "/oauth/token",
+    "meta": ["account_id"]
+  }
+  ```
+
+## Reasons
+
+Each audit line has a `reason`. The proxy answers a refused request with
+`credenza: denied (<reason>)` and the status in the table.
+
+**At `CONNECT`**
+
+| Reason | Status | Meaning |
+|---|---|---|
+| `client` | 407 | no valid `Proxy-Authorization` (missing, wrong secret, client without `proxy`, address outside its `-from`). Counted, not written; see "Two meanings of `client`" |
+| `not-connect` | 403 | a request other than `CONNECT` on the proxy. Counted, not written |
+| `tls-handshake` | none | the TLS handshake with the proxy listener failed: the client does not trust the proxy CA or the proxy name does not match. Counted, not written. A client that sends clear text to the proxy port gets Go's plain-HTTP 400 instead, neither written nor counted |
+| `conn-limit` | 429 or none | over the client's connection limit (written, 429), or over the global or unauthenticated limits at accept (counted, closed without answer) |
+| `port` | 403 | the host is not a valid DNS name (an IP address, a single label), or the port is not 443 for a client without `-direct` |
+| `host` | 403 | no live token the client may present allows the host, and the client has no `-direct`; for a client with `-direct`, a port other than 443 |
+| `tls` | none | the inner TLS handshake failed or timed out: the client does not trust the credenza CA, or sent another name (SNI) |
+| `direct-dns` | 502 | direct pass-through: the name did not resolve |
+| `direct-addr` | 403 | direct pass-through: no resolved address is public |
+| `direct-dial` | 502 | direct pass-through: no vetted address answered |
+
+**Inside the tunnel**
+
+| Reason | Status | Meaning |
+|---|---|---|
+| `client` | 403 | the client's record no longer admits the tunnel (removed, lost `proxy`, new proxy secret, address outside `-from`); the tunnel is closed |
+| `host-mismatch` | 403 | the request's `Host` differs from the `CONNECT` host |
+| `refresh-host` | 403 | a request on a host intercepted for agent refresh that is not the refresh itself; see [spec.md](spec.md), "Agent side" |
+| `agent-refresh` | 200, 401 or 403 | the agent's own refresh, answered by the proxy (allow or deny) |
+| `upgrade` | 403 | a protocol upgrade other than a WebSocket `GET` |
+| `no-token` | 401 | no credential header at all |
+| `token` | 403 | no live token in the credential headers, a header with two values, tokens in two headers, or a token revoked meanwhile |
+| `presenter` | 403 | the client is not a presenter of the token's lease, or no longer accepts its owner |
+| `header` | 403 | the token is in a header other than its secret's |
+| `token-elsewhere` | 403 | the token also appears in another header, in the path or in the query; the path is written `<redacted>` |
+| `bad-query` | 403 | the query does not decode, so it cannot be searched for the token |
+| `path` | 403 | the request path is refused by "Path rules" |
+| `forbidden-path` | 403 | the path is a deny path of the secret |
+| `scope` | 403 | no rule of the grant allows this host, method and path |
+| `secret` | 403 | the secret is missing or has no value |
+| `needs-login` | 503 | the renewable secret needs a new login: `credenza: secret <name> needs a new login` |
+| `refresh` | 503 | the renewable secret could not be renewed now: `credenza: secret <name> could not be renewed; try again` |
+| `rate-limited` | as above | the client's denials went over one a second on average (bursts of 200): this line is the first of the episode, the rest are counted |
+
+Allowed lines: `proxy` with no reason, or `websocket` for a WebSocket
+opening; `direct` with `target=<ip:port>`.
+
+The 20th denied request on one tunnel is answered with `Connection:
+close`. A `no-token` line before each git operation is normal: git first
+asks without credentials, gets 401 and repeats with them.
+
+### Two meanings of `client`
+
+- At `CONNECT`, `client` is a failed proxy login. It is answered 407 and
+  only counted, in `serve`'s summary line, because an unauthenticated
+  peer could otherwise fill the log:
+  `credenza: proxy: <n> unaudited denials (client <a>, not-connect <b>, conn-limit <c>, rate-limited <d>, tls-handshake <e>) since <time>`,
+  at most once a minute.
+- Inside a tunnel, `client` is written to the audit log: an authenticated
+  client whose record changed after the tunnel opened. Look for a
+  `client` event of the owner just before it.
+
+### Other events
+
+| Event | Reasons |
+|---|---|
+| `mint` | allow: one line per grant, with the lease; deny: `perm`, `scope`, `env`, `presenter`, `needs-login` |
+| `renew` | allow; deny: `gone` (no such lease), `max-session`, `perm`, `scope`, `presenter` |
+| `revoke` | allow |
+| `secret` | `add`, `replace revoked=<n>`, `rm revoked=<n>` |
+| `scope` | `revoked=<n>` on a replace or removal; deny: `perm`, `prefix`, `secret` |
+| `client` | `revoked=<n>` on `client set`; deny: `perm`, `prefix` |
+| `ca` | allow with `host`, the domain `ca add-domain` added; `proxy-ca new`, `proxy-ca reissue` when `serve` makes the proxy CA; deny: `invalid-domain`, `unconstrained` |
+| `enroll` | `fp=<fingerprint>` with `addr`; deny: `source` (too many pending from one source), `full` (16 pending) |
+| `refresh` | allow: `trigger=<request\|background\|maintenance\|stale> rotated=<yes\|no> expires=<time>`; deny: `needs-login <code>`, `transient`, `rotate-write` |
+| `profile` | `add`, `replace revoked=<n>`, `rm` |
+
+A change of the store also carries `diff`, one line per change, never a
+value.
+
+## Widening a rule from audit denials
+
+```sh
+sudo grep '"decision":"deny"' /srv/credenza/audit.log | tail -n 20
+```
+
+For a `scope` denial, add its method and path to the matching rule, as
+narrowly as the request needs, and load the scope again with
+`credenza scope set`. The change revokes the scope's leases; new ones get
+the new rules. A `host` denial needs a new rule host, which must be a
+host of the secret: change the secret first (`secret add -replace`, with
+the value again) and check the CA covers it.
+
+## Notes for Claude Code
+
+Claude Code sends several requests at startup that a narrow scope for
+`api.anthropic.com` (`/v1/messages`, `/v1/messages/count_tokens`, `HEAD
+/api/hello`, `/api/oauth/`, `/api/event_logging/`) leaves denied with
+`scope`. It starts and answers with them denied; allow one only if a test
+shows a lost feature.
+
+| Request | Why it stays denied |
+|---|---|
+| `GET /api/claude_code/settings` | No source documents the path. The name suggests the server-managed settings fetch (1), which can push hooks, environment variables and permission rules (2) into an unattended agent; it repeats hourly (1). Claude Code continues without it unless a managed source sets `forceRemoteSettingsRefresh` (3). |
+| `GET /api/claude_code/policy_limits` | No source documents the path. |
+| `GET /api/claude_cli/bootstrap` | No source documents the path. |
+| `GET /api/model_selector/cc` | No source documents the path. |
+| `POST /api/eval/sdk-...` | No source documents the path. The name suggests feature-flag evaluation (4). |
+
+The WebFetch domain check also calls `api.anthropic.com` on an
+undocumented path: set `skipWebFetchPreflight: true` in the agent's
+settings, or allow the path from the audit denials. A client without
+`-direct` also sees `host` denials for its optional telemetry host (5,
+6). The purposes above are guesses from the names.
 
 Sources:
 
 1. https://code.claude.com/docs/en/server-managed-settings: "Claude Code
    fetches settings from Anthropic's servers at startup and polls for
-   updates hourly during active sessions." The page names the host
-   `api.anthropic.com`, not the path.
+   updates hourly during active sessions."
 2. Same page: "All settings available in `settings.json` are supported
    except those restricted to OS-level policy delivery; see Current
    limitations for that short list. This includes hooks, environment
@@ -345,11 +439,9 @@ Sources:
    operational telemetry, and setting
    `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` disables both."
 
-### Limit: GraphQL
+## Limit: GraphQL
 
-`POST /graphql` carries reads and writes alike, including
-`mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`,
-`createCommitOnBranch` and `updateRefs`. The broker matches method and
-path, never the body, so a token that may `POST /graphql` can merge. Protect
-the default branch on GitHub instead (runbook R16).
-
+`POST /graphql` carries reads and writes alike, including merges. The
+proxy matches method and path, never the body, so a token allowed to
+`POST /graphql` can merge. Protect the default branch on the service
+instead ([runbook.md](runbook.md), R16).
