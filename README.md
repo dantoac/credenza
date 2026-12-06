@@ -1,6 +1,6 @@
 # credenza
 
-A credential broker for LLM agents: an encrypted store, per-task temporary tokens, and a TLS-intercepting proxy that swaps each temporary token for the real secret on the way out, so the agent never sees a real credential. Go, standard library only, one static binary.
+A credential broker for LLM agents: an encrypted store, named clients enrolled by key fingerprint, temporary tokens per scope, and a TLS-intercepting proxy that swaps each temporary token for the real secret on the way out, so the agent never sees a real credential. Go, standard library only, one static binary.
 
 The name: a credenza was the cabinet where a servant tasted food for poison before it was served (from Latin *credere*, to trust).
 
@@ -16,45 +16,46 @@ Watch it work — 20 seconds: [docs/credenza-launch.mp4](docs/credenza-launch.mp
 
 ## Commands
 
-Every subcommand takes `-dir <dir>` (default `/srv/credenza`). Flags go before positional arguments.
+Owner commands run on the credenza host and take `-dir <dir>` (default `/srv/credenza`). Flags go before positional arguments. `secret`, `scope`, `client`, `profile` and `ca add-domain` talk to the running `serve` over `<dir>/run/admin.sock` and take effect at once; `init`, `passwd`, `ca init` and `migrate` work on the store and refuse to run while `serve` does.
 
 | Command | What it does |
 |---|---|
-| `credenza init` | create an empty encrypted store, `<dir>/store.enc`; asks for a new passphrase twice (at least 12 bytes) |
-| `credenza secret add [-replace] <name>` | add a secret, or overwrite one with `-replace`; asks for the value without echo. With `serve` running it goes to the admin socket and is live at once (`saved; live`, no passphrase); otherwise it asks for the passphrase and writes the store (`used at next serve start`) |
-| `credenza secret rm <name>` | remove a secret; live through the admin socket when `serve` runs, as for `add` |
-| `credenza secret list` | print the secret names, never the values |
-| `credenza ca init [-force] [-name <cn>] (-domains d1,d2 \| -unconstrained)` | create the credenza CA, name-constrained to the listed domains; `-name` sets its common name (default `credenza CA`); `-force` replaces an existing CA |
-| `credenza ca-cert` | print the CA certificate (PEM) |
+| `credenza init` | create the encrypted store `<dir>/store.enc` and the server's identity key; asks for a new passphrase twice (at least 12 bytes) |
 | `credenza passwd` | change the store passphrase |
-| `credenza policy check` | validate `<dir>/policy.json` and print `policy ok: <n> project(s)` |
-| `credenza serve [-listen :8888] [-max-session 24h] -clients <cidr,...>` | unlock the store and run the proxy and two control sockets, `<dir>/run/broker.sock` (`mint`, `renew`, `revoke` only) and `<dir>/run/admin.sock` (`secret-set`, `secret-rm`, `policy-load` only), both 0600; `-max-session` (1m to 720h) bounds how long `renew` can keep a task's tokens alive after its mint |
-| `credenza ssh-command` | forced command of the session key: `mint <task-id> <project> [<env>...]` (env names narrow the mint to those grants, at most 3), `renew <task-id>` or `revoke <task-id>`, on `broker.sock` only |
-| `credenza ssh-admin` | forced command of the policy key: `policy-load` with the policy on stdin (at most 256 KiB), on `admin.sock` only; `serve` validates it (format, secrets in the store, hosts inside the CA) and replaces `policy.json` atomically |
+| `credenza ca init [-force] [-name <cn>] (-domains d1,d2 \| -unconstrained)` | create the credenza CA, name-constrained to the listed domains |
+| `credenza ca add-domain <domain>` | add a domain to the running CA, same key, no restart |
+| `credenza ca-cert` | print the credenza CA certificate (PEM) |
+| `credenza serve [-proxy-listen :8888] [-api-listen :8443] [-proxy-name <name>]... [-max-self 12h] [-max-session 24h] [-backup-keep 30] [-unlock-hint <text>]` | unlock the store and run the TLS proxy, the signed API and the admin socket |
+| `credenza secret add [-replace] [-type static\|refresh] [-profile <p>] [-meta k=v]... [-import codex-auth] -host h1[,h2] [-header Authorization\|X-Api-Key\|X-Auth-Key] [-deny-path p1,p2] <name>` | add or replace a secret bound to its hosts; the value (or refresh token) is asked without echo or read from standard input |
+| `credenza secret rm\|list\|status` | remove a secret; list secrets without values; show the state of renewable secrets |
+| `credenza profile add [-replace] <name> < profile.json`, `profile rm\|list\|show` | manage refresh profiles |
+| `credenza scope set <name> < scope.json`, `scope rm\|list\|show` | manage scopes |
+| `credenza client pending\|approve\|set\|rm\|rekey\|list` | admit enrolled keys as named clients and manage their permissions |
+| `credenza migrate [-policy <file>]` | convert a credenza 2 store and policy into credenza 3, offline |
+| `credenza enroll [-config <file>] [-force] <https-url>` | on a client: create its key, enroll it and wait for the owner's approval |
+| `credenza run [-config <file>] [-scope <scope>] -- <command> [args...]` | on a client: run a command with the scope's temporary tokens, the proxy and the CAs in its environment only |
 | `credenza version` | print the build version |
 
-Errors are one line starting `credenza: ` on stderr. Admin commands exit 0 ok, 1 error, 2 usage; `mint`, `renew` and `revoke` also exit 3 when the broker is locked or not running and 4 when the policy denies the project (`renew` then revokes the task); `renew` exits 5 when the task has no live tokens or reached `-max-session`. `policy-load` exits 0 ok, 1 invalid (`credenza: invalid policy: <reason>`, old file kept) or failed (`write policy: ...`, old file kept; or `write audit log: ...`, new policy already in force), 2 usage, 3 locked or not running.
-
-`renew` re-reads the policy and applies the task's current grants to its live tokens: each token gets its grant's rules and a new expiry, `min(now + ttl, mint + max-session)`; a token whose grant is gone is dropped. A request in flight, such as a long streamed response, ends when its token is revoked, dropped, changed by a renew (new rules or secret) or left to expire (within 5 seconds of the expiry), not at the expiry it had when the request started. One task id holds tokens of one project: a `mint` for another project while the task has live tokens exits 1.
+Errors are one line starting `credenza: ` on stderr. Exit codes: 0 ok, 1 error, 2 usage; `run` exits with the command's code. Details: [docs/spec.md](docs/spec.md), [docs/policy.md](docs/policy.md) and [docs/user-manual.md](docs/user-manual.md).
 
 ## Test and build
 
 ```sh
-go test -race ./...
+go test -race -timeout 30m ./...
 sh scripts/build.sh
 ```
 
-Tests run on macOS with `-race`. On Linux the race detector needs cgo and a C compiler; `TestHardenNotDumpable` runs only on Linux and passes without `-race`, for example in a rootless Podman `golang:1.27.3` container.
+Tests run on macOS with `-race`. `go test -race` of `cmd/credenza` takes several minutes, more than `go test`'s default 10-minute timeout on a slow machine, hence `-timeout 30m`. On Linux the race detector needs cgo and a C compiler; `TestHardenNotDumpable` runs only on Linux and passes without `-race`, for example in a rootless Podman `golang:1.27.3` container.
 
 `scripts/build.sh` refuses a Go older than go1.27.3, builds static binaries (`CGO_ENABLED=0`) for linux/armv7, linux/arm64, linux/amd64, darwin/arm64, darwin/amd64 and freebsd/amd64 into `dist/credenza-<os>-<arch>`, and writes `dist/SHA256SUMS`.
 
 ## Docs
 
-- [docs/user-manual.md](docs/user-manual.md): the user manual: what you can do with credenza, task by task, with a FAQ and a glossary.
+- [docs/user-manual.md](docs/user-manual.md): the user manual: what the owner and a laptop user do, task by task, with troubleshooting, a FAQ and a glossary.
+- [docs/spec.md](docs/spec.md): what credenza 3 does and guarantees: clients, secrets, scopes, leases, network, CA, renewable secrets, store, audit log, security model.
+- [docs/policy.md](docs/policy.md): the scope, secret and profile formats, path matching and every audit reason.
+- [docs/runbook.md](docs/runbook.md): the reference deployment on a Raspberry Pi: install, start after a reboot, enroll a laptop, smoke test, backup, upgrade and migration, audit log rotation, recovery of a lost host and renewable secrets.
 - [docs/credenza-launch.mp4](docs/credenza-launch.mp4): the 20-second launch video (animated preview at the top of this page).
-- [docs/spec.md](docs/spec.md): what credenza does and guarantees: tokens and leases, control and data planes, store, audit log, security model.
-- [docs/policy.md](docs/policy.md): the policy file format, when changes apply, the lease (`ttl`), path matching and how to widen a rule.
-- [docs/runbook.md](docs/runbook.md): the reference deployment on a Raspberry Pi: install, unlock after a reboot, smoke test, backup, upgrade and audit log rotation.
 - [CHANGELOG.md](CHANGELOG.md).
 - [SECURITY.md](SECURITY.md): how to report a vulnerability.
 
