@@ -1,33 +1,29 @@
 # Deploy runbook
 
-The reference deployment: credenza on a Raspberry Pi 2 Model B serving a
-small set of LLM agent hosts on a home network. The host names, users,
-addresses (from the documentation range 192.0.2.0/24) and the
-`launcher`/`policyadmin` callers below are examples; adapt them to your
-network. For what credenza does, see [spec.md](spec.md).
-
-The launcher is whatever starts agent sessions on your side: it mints a
-task's tokens, renews them every 60 seconds while the session runs and
-revokes them when it ends ([spec.md](spec.md), "Integration").
+The reference deployment of credenza 3: `serve` on a Raspberry Pi 2
+Model B in a home network, used by a laptop that runs agents with
+`credenza run`. The host names, users and addresses below (from the
+documentation ranges 192.0.2.0/24 and 198.51.100.0/24) are examples;
+adapt them to your network. For what credenza does, see
+[spec.md](spec.md); for the formats, [policy.md](policy.md).
 
 For the user to run by hand. Every step lists exact commands and a check.
-Steps R1 to R12 and R16 run once, before the first agent task, with R13
-(backup) right after R8 and R16 after R12 (R12 deletes its test branches,
-which R16 forbids). R16 is the only guard against a merge through GraphQL
-and against a token deleting or rewriting branches; do not skip it. R11 runs again after every reboot. R13 to R15 are
-maintenance.
+First installation: R1 to R7, R9, R11, then R8, R10 and R12, and R16 after
+R12 (R12 deletes its test branches, which R16 forbids). R16 is the only
+guard against a merge through GraphQL and against a token deleting or
+rewriting branches; do not skip it. R11 runs again after every reboot.
+R13 to R15 are maintenance; R17 and R18 are run when needed.
 
-`/srv/credenza` is mode 0700, owned by `credenza`, so the admin account reads
-anything in it only through `sudo`.
+`/srv/credenza` is mode 0700, owned by `credenza`, so the admin account
+reads anything in it only through `sudo`.
 
 Hosts:
 
 | Host | Role | Address |
 |---|---|---|
-| Mac | builds the binary, keeps backups, admin SSH | reserved in R2 |
-| Pi 2 Model B rev 1.1 | runs `credenza` | reserved in R2 |
-| controller | mints, renews and revokes tokens as `launcher` (R10); loads the policy as `policyadmin` (R8); not a proxy client | 192.0.2.10 (to reserve in R2) |
-| agent-host | the only proxy client: the agent session containers reach credenza through it | 192.0.2.20 (to reserve in R2) |
+| Mac | builds the binary, keeps off-host backups, admin SSH | reserved in R2 |
+| Pi 2 Model B rev 1.1 | runs `credenza serve` as `credenza-host` | reserved in R2 |
+| laptop | runs agents with `credenza run`; enrolled in R10 (it may be the Mac) | in the LAN (192.0.2.0/24) or the VPN range (198.51.100.0/24) |
 
 Set these once per shell, on every host where a step uses them:
 
@@ -37,25 +33,29 @@ ADMIN=<admin user created in R1>
 MAC_IP=<address reserved for the Mac in R2>
 ```
 
+The laptop reaches credenza by a DNS name, here
+`credenza-host.example.com`: the proxy's certificate carries DNS names
+only, so a client enrolled with an IP address cannot use the proxy. Make
+the name resolve to the Pi on every network the laptop uses (the router's
+DNS, the VPN's DNS, or `/etc/hosts`).
+
 Conventions of the `credenza` command:
 
-- `-dir` defaults to `/srv/credenza`; every subcommand accepts it.
-- Flags go before positional arguments: `credenza secret add -replace github-app`,
-  not `credenza secret add github-app -replace`.
-- Errors are one line starting `credenza: ` on stderr. Admin commands exit 0
-  ok, 1 error, 2 usage. `mint`, `renew` and `revoke` exit 0 ok, 1 error,
-  2 usage, 3 broker locked or not running, 4 policy denies the project
-  (`renew` then revokes the task); `renew` exits 5 when the task has no
-  live tokens or reached `-max-session`. `policy-load` exits 0 ok,
-  1 invalid or failed, 2 usage, 3 broker locked or not running.
-- `serve` reads the store once, at start. While it runs, `secret add` and
-  `secret rm` go to the admin socket and take effect at once (R7), and
-  `policy-load` replaces the policy at once (R8). `passwd` and
-  `ca init -force` work while it runs, but take effect only after a
-  `serve` restart (R14 steps 2 and 4); after `passwd`, live secret writes
-  fail until that restart.
-- A `serve` restart drops every token. Each open session's next `renew`
-  then exits 5 and the launcher stops it; start it again.
+- `-dir` defaults to `/srv/credenza`; every owner command accepts it.
+- Flags go before positional arguments: `credenza secret add -replace
+  -host api.github.com github-app`, not `credenza secret add github-app
+  -replace`.
+- Errors are one line starting `credenza: ` on stderr. Exit 0 ok, 1
+  error, 2 usage.
+- The owner commands (`secret`, `scope`, `client`, `profile`,
+  `ca add-domain`) talk to the running `serve` over
+  `/srv/credenza/run/admin.sock` and take effect at once, with no
+  passphrase. Without `serve` they print
+  `credenza: credenza is not running on /srv/credenza; start credenza serve`.
+- `init`, `passwd`, `ca init` and `migrate` work on the store file and
+  refuse to run while `serve` runs.
+- A `serve` restart drops every token: agents started with `credenza run`
+  lose access and are started again.
 
 ## R1 Flash the SD card (Mac)
 
@@ -72,35 +72,34 @@ The SD card stays the boot device: the Pi 2 rev 1.1 cannot boot from USB.
 Check: `ssh $ADMIN@credenza-host.local true` from the Mac (or the Pi's
 address from the DHCP leases) exits 0 without a password prompt.
 
-## R2 Network (DHCP server and router)
+## R2 Network (DHCP server, DNS and router)
 
 Reserve fixed leases for:
 
 - the Pi (its MAC: `ssh $ADMIN@credenza-host.local ip link`);
 - the Mac (its address: `ipconfig getifaddr en0`, or the interface that
-  `route -n get default` names; R3's firewall admits SSH only from it and
-  controller). If the Mac uses a private Wi-Fi address that changes, the
-  reservation stops matching and R3 locks it out: keep one address for
-  this network;
-- the controller (192.0.2.10 in the examples);
-- the agent host (192.0.2.20 in the examples).
+  `route -n get default` names; R3's firewall admits SSH only from it).
+  If the Mac uses a private Wi-Fi address that changes, the reservation
+  stops matching and R3 locks it out: keep one address for this network.
+
+Add a DNS name for the Pi's reserved address, `credenza-host.example.com`
+in this runbook, on the LAN's DNS and on the VPN's DNS if the laptop
+reaches the Pi through a VPN.
 
 Firewall rules, which take effect only if the Pi is moved to its own
 interface or VLAN, because a router cannot filter traffic between hosts on
 the same subnet:
 
-- allow TCP 8888 to the Pi from agent-host;
-- allow TCP 22 to the Pi from controller and the Mac;
+- allow TCP 8888 and 8443 to the Pi from the LAN and the VPN range;
+- allow TCP 22 to the Pi from the Mac;
 - block everything else to the Pi.
 
-Until then, the Pi's own firewall (R3), the broker's `-clients` list (R11)
-and the tokens are the gates.
-
-If a reserved address differs from the ones above, use it in R3 (firewall),
-R8 and R10 (`from=`) and R11 (`-clients`).
+Until then, the Pi's own firewall (R3), the clients' proxy secrets and
+keys, and the tokens are the gates.
 
 Check: after a reboot of each host, `ip -4 addr` on it shows the reserved
-address.
+address; `ping -c 1 credenza-host.example.com` from the laptop answers
+from the Pi's address.
 
 ## R3 Base system (Pi, as admin)
 
@@ -125,7 +124,7 @@ Check:
 
 Why swap is off: the image swaps through `rpi-swap` (no `dphys-swapfile`).
 Its default mechanism `auto` means `zram+file`, which writes idle zram
-pages to `/var/swap` on the SD card, so secrets in the broker's memory
+pages to `/var/swap` on the SD card, so secrets in credenza's memory
 could reach the card. `Mechanism=none` is the documented way to turn it
 off; it removes `/var/swap` and needs a reboot. Do not purge `rpi-swap`:
 `systemd-zram-generator` would then turn zram0 back on. Run
@@ -133,13 +132,13 @@ off; it removes `/var/swap` and needs a reboot. Do not purge `rpi-swap`:
 
 ### R3 firewall (Mac, after the reboot above)
 
-A host on the LAN can open connections to the Pi faster than `credenza`
-can refuse them, and the Pi has no swap: an out-of-memory kill leaves the
-broker locked until someone types the passphrase again. The firewall drops
-everything except SSH from controller and the Mac, the proxy port from the
-`-clients` host of R11 (agent-host only), loopback, replies to the Pi's own connections,
-DHCP replies and IPv6 neighbour discovery. In a shell on the Mac with
-`MAC_IP` set:
+A host can open connections to the Pi faster than `credenza` can refuse
+them, and the Pi has no swap: an out-of-memory kill leaves credenza
+locked until someone types the passphrase again. The firewall drops
+everything except SSH from the Mac, the proxy and API ports from one rule
+per network range (the LAN and the VPN range, never one rule per
+client), loopback, replies to the Pi's own connections, DHCP replies and
+IPv6 neighbour discovery. In a shell on the Mac with `MAC_IP` set:
 
 ```sh
 ssh $ADMIN@$PI "cat > nftables.conf" <<EOF
@@ -154,8 +153,8 @@ table inet filter {
 		ct state established,related accept
 		icmpv6 type { nd-neighbor-solicit, nd-router-advert, nd-neighbor-advert } accept
 		udp sport 67 udp dport 68 accept
-		ip saddr { 192.0.2.10, $MAC_IP } tcp dport 22 accept
-		ip saddr 192.0.2.20 tcp dport 8888 accept
+		ip saddr $MAC_IP tcp dport 22 accept
+		ip saddr { 192.0.2.0/24, 198.51.100.0/24 } tcp dport { 8888, 8443 } accept
 	}
 }
 EOF
@@ -175,36 +174,41 @@ ssh -o ControlMaster=no -o ControlPath=none $ADMIN@$PI true && ssh -t $ADMIN@$PI
   fails, the rules lock the Mac out: power-cycle the Pi (the rules are not
   loaded at boot yet), fix `MAC_IP` and run the block again. Only after it
   succeeds does `systemctl enable` make the rules load at every boot.
-- The two address lists must match R8 and R10 (`from=`) and R11 (`-clients`);
-  `8888` must match R11's `-listen` port. Change all of them together.
+- `8888` and `8443` must match R11's `-proxy-listen` and `-api-listen`.
+  Adding a client never changes this file; adding a network does.
 
 Check, after the reboot:
 
 - From the Mac: `ssh -t $ADMIN@$PI sudo nft list ruleset` shows the table
   with `policy drop`.
-- From agent-host (a proxy client, not an SSH host), port 22 is closed:
-  `timeout 5 bash -c "</dev/tcp/$PI/22" && echo open || echo closed`
-  prints `closed`. Once R11 runs, the same line with `8888` prints `open`.
-- From the Mac and from controller (SSH hosts, not proxy clients), once R11
-  runs: `nc -z -w 5 $PI 8888 && echo open || echo closed` prints `closed`.
+- From a host in the LAN other than the Mac, port 22 is closed:
+  `nc -z -w 5 $PI 22 && echo open || echo closed` prints `closed`. Once
+  R11 runs, the same line with `8888` and with `8443` prints `open`.
 
 ## R4 Service user (Pi, as admin)
 
 ```sh
 sudo adduser --disabled-password --comment "credenza" credenza
 echo 'set-option -g remain-on-exit on' | sudo -u credenza tee /home/credenza/.tmux.conf
+echo "$USER ALL=(credenza) NOPASSWD: /usr/local/bin/credenza" | sudo tee /etc/sudoers.d/20-credenza-owner
+sudo chmod 0440 /etc/sudoers.d/20-credenza-owner && sudo visudo -c
 ```
 
-Not `--disabled-login` or `--system`: both set the shell to
-`/usr/sbin/nologin`, and sshd runs the forced command of R10 through the
-login shell.
-
-`remain-on-exit` keeps the broker's tmux pane open after `serve` exits, so
-its last error line stays readable. tmux reads the file only when its
-server starts.
+- Not `--disabled-login` or `--system`: both set the shell to
+  `/usr/sbin/nologin`, and `sudo -iu credenza` runs the login shell.
+- `remain-on-exit` keeps credenza's tmux pane open after `serve` exits, so
+  its last error line stays readable. tmux reads the file only when its
+  server starts.
+- The sudoers line lets the admin account run `credenza`, and only
+  `credenza`, as `credenza` without a password, so an owner command can
+  take its input from the Mac over SSH
+  (`ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope set laptop-dev' < laptop-dev.json`).
+  The admin account already has full `sudo`; this adds nothing it could
+  not do.
 
 Check: `getent passwd credenza` ends in `/bin/bash`;
-`sudo -u credenza cat /home/credenza/.tmux.conf` shows the line.
+`sudo -u credenza cat /home/credenza/.tmux.conf` shows the line;
+`visudo -c` prints `parsed OK` for every file.
 
 ## R5 USB stick (Pi, as admin; destroys the stick's contents)
 
@@ -227,8 +231,8 @@ Check:
 
 `nofail` lets the Pi boot without the stick. The SD-card directory under
 the mount point stays root-owned, so without the stick `credenza` cannot
-write there, and both `credenza init` and `credenza serve` stop before creating
-anything.
+write there, and both `credenza init` and `credenza serve` stop before
+creating anything.
 
 ## R6 Binary (Mac, then Pi)
 
@@ -247,7 +251,9 @@ printf '%s\n' "$SUM" | sha256sum -c && sudo install -o root -g root -m 0755 cred
 ```
 
 `build.sh` refuses a Go older than go1.27.3 (crypto/x509 security fixes)
-and writes six binaries plus `dist/SHA256SUMS`.
+and writes six binaries plus `dist/SHA256SUMS`. The laptop gets its own
+binary the same way (`dist/credenza-darwin-arm64` for an Apple silicon
+Mac), installed anywhere on its `PATH`.
 
 The binary waits in the admin's home, not in the world-writable `/tmp`,
 and `install` runs only when `sha256sum -c` prints
@@ -258,129 +264,108 @@ prints the build version (`git describe --tags --always --dirty` at build
 time: the tag, or the commit hash when there is no tag; `-dirty` means
 uncommitted changes).
 
-## R7 Store, secrets and CA (Pi)
+## R7 Store and CA (Pi)
 
 ```sh
 sudo -iu credenza
 credenza init
-credenza ca init -domains github.com,anthropic.com
-credenza secret add github-app      # fine-grained PAT for example/app: Contents RW, Pull requests RW, no Workflows
-credenza secret add claude-oauth    # output of `claude setup-token`
-credenza secret list
+credenza ca init -domains github.com
 exit
-sudo -u credenza credenza ca-cert > ~/credenza-ca.pem     # back as admin; asks for the passphrase
 ```
 
 - `init` asks `new passphrase: ` and `repeat passphrase: ` (at least 12
-  bytes) and prints `credenza: store created at /srv/credenza/store.enc`.
-  Without the stick it stops with `credenza: state directory /srv/credenza not
-  found (is its filesystem mounted?)` or a permission error.
-- `ca init` needs exactly one of `-domains` or `-unconstrained`. Every
-  policy host must fall inside the domains. `-name <cn>` sets the
-  certificate's common name, `credenza CA` by default: the label trust
-  stores and `openssl x509 -subject` show (1 to 64 characters, no control
-  characters, no leading or trailing space). It prints
+  bytes), creates the store with the server's identity key and prints
+  `credenza: store created at /srv/credenza/store.enc`. Without the stick
+  it stops with `credenza: state directory /srv/credenza not found (is its
+  filesystem mounted?)` or a permission error.
+- `ca init` asks the passphrase and needs exactly one of `-domains` or
+  `-unconstrained`. Every host a secret is bound to must fall inside the
+  domains; more can be added later, live, with `credenza ca add-domain`
+  (R8, R18). `-name <cn>` sets the certificate's common name, `credenza
+  CA` by default (1 to 64 characters, no control characters, no leading
+  or trailing space). It prints
   `credenza: CA created; export it with credenza ca-cert and rebuild every image`.
-- `secret add` asks `passphrase: `, then `secret value: `; nothing is
-  echoed. It refuses an empty value, a control character and leading or
-  trailing spaces. Use `secret add -replace <name>` to overwrite.
-- `secret list` prints the names only.
-- Later, with `serve` running, `secret add [-replace] <name>` and
-  `secret rm <name>` go to `serve`'s admin socket: no passphrase prompt
-  (only `secret value: ` for `add`) and no restart. `serve` saves the
-  store with the passphrase it was unlocked with and uses the new value
-  for the next request, also for tokens already minted. They print
-  `credenza: secret <name> saved; live` or `credenza: secret <name> removed; live`.
-  Without `serve`, they ask for the passphrase, write the store and print
-  `... used at next serve start`. Add a secret before applying a policy
-  that names it (R8); remove one only after a policy without it is
-  applied. Back up after each change (R13).
+  With `credenza run` there is nothing to install: `run` fetches the CA
+  from the API.
 
-Then on the Mac:
+Keep the passphrase somewhere other than the Pi and the Mac's backups:
+without it neither the store nor any backup opens.
+
+Check: `ls -l /srv/credenza` (with `sudo`) shows `store.enc`, mode
+`-rw-------`, owner `credenza`.
+
+## R8 Secrets and scopes (Pi, with serve running)
+
+Secrets and scopes live in the store and change while `serve` runs (R11).
+On the Pi:
 
 ```sh
-scp $ADMIN@$PI:credenza-ca.pem ~/code/credenza/dist/credenza-ca.pem
-openssl x509 -in ~/code/credenza/dist/credenza-ca.pem -noout -subject
+sudo -iu credenza
+credenza secret add -host api.github.com,github.com github-app     # fine-grained PAT for example/app: Contents RW, Pull requests RW, no Workflows
+credenza secret list
+exit
 ```
 
-The certificate is public. Install it in the system trust store of every
-agent session image (never through `SSL_CERT_FILE`), or pass it as the CA
-file of a single command (for git, `http.sslCAInfo`).
+- `secret add` asks `secret value: ` without echo. It refuses an empty
+  value, a control character and leading or trailing spaces. `-header`
+  is `Authorization` (default), `X-Api-Key` or `X-Auth-Key`;
+  `-deny-path` lists paths the secret is never sent to (each covers its
+  subtree, any case). It prints `credenza: secret github-app saved`.
+- A host outside the CA fails with
+  `credenza: host <host> is not covered by the CA; run: credenza ca add-domain <host>`;
+  run that command (it reissues the CA live, with the same key) and add
+  the secret again.
+- `secret add -replace` replaces the whole secret (value, hosts, header,
+  deny paths) and revokes its leases: give everything again.
+- `secret list` prints `NAME TYPE PROFILE HOSTS HEADER META`, never a
+  value.
 
-Check: `secret list` prints `claude-oauth` and `github-app`; `openssl`
-shows `CN=credenza CA` (`openssl` prints `subject=CN=credenza CA`
-or `subject= /CN=credenza CA` depending on its version).
+Then a scope for the laptop. Write it on the Mac as `laptop-dev.json`
+(format and an annotated example in [policy.md](policy.md)), for example
+for `example/app`:
 
-## R8 Policy (Mac, then Pi; then controller as `policyadmin`)
+```json
+{
+  "grants": [
+    {
+      "env": "GH_TOKEN",
+      "secret": "github-app",
+      "ttl": "30m",
+      "allow": [
+        {"host": "api.github.com", "methods": ["GET"], "paths": ["/repos/example/app/", "/repos/example/app"]},
+        {"host": "api.github.com", "methods": ["POST"], "paths": ["/graphql"]},
+        {"host": "github.com", "methods": ["GET", "POST"],
+         "paths": ["/example/app.git/info/refs", "/example/app.git/git-upload-pack", "/example/app.git/git-receive-pack",
+                   "/example/app/info/refs", "/example/app/git-upload-pack", "/example/app/git-receive-pack"]}
+      ],
+      "local_login": ["~/.config/gh/hosts.yml"]
+    }
+  ]
+}
+```
 
-`serve` refuses to start without a valid policy, so the first one is
-installed by hand. Write it on the Mac as
-`~/code/credenza/dist/policy.json`, starting from the example in
-`docs/policy.md` (it covers `example/app`; `ttl` is the lease, `5m`, as
-that file explains), then:
+and load it from the Mac (R4's sudoers line):
 
 ```sh
-scp ~/code/credenza/dist/policy.json $ADMIN@$PI:policy.json
-ssh -t $ADMIN@$PI 'sudo install -o credenza -g credenza -m 0644 policy.json /srv/credenza/policy.json && rm policy.json && sudo -u credenza credenza policy check'
+ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope set laptop-dev' < laptop-dev.json
+ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope show laptop-dev'
 ```
 
-`credenza` refuses a policy file not owned by the user running it, or group
-or world writable; `install -o credenza -m 0644` sets both.
+- `scope set` prints `credenza: scope laptop-dev saved`, or one line
+  naming the field to fix. It refuses a rule host that is not a host of
+  the secret, and a rule path inside one of the secret's deny paths.
+- Loading a scope again replaces it and revokes the leases minted from
+  it; agents started from it are started again.
+- Why these paths: REST gets `GET` only; `gh pr create` and `gh pr close`
+  are `POST /graphql`; git smart HTTP needs `info/refs`,
+  `git-upload-pack` and `git-receive-pack`, with and without `.git`. No
+  `PUT`, `PATCH` or `DELETE`: `PUT .../pulls/{n}/merge` merges and
+  `DELETE /repos/{owner}/{repo}` deletes the repository. GraphQL can
+  merge anyway: R16.
 
-Check: `policy ok: 1 project(s)`.
-
-Then run R13 (backup).
-
-After R10 and R11, later policies are loaded remotely, by the user
-`policyadmin` on the controller, over a second SSH key that can only load a
-policy. `launcher` does not hold that key. On controller, as `policyadmin`, with `PI` set:
-
-```sh
-ssh-keygen -t ed25519 -f ~/.ssh/id_broker_admin -N '' -C policyadmin@controller
-cat ~/.ssh/id_broker_admin.pub
-printf 'Host broker-admin\n\tHostName %s\n\tUser credenza\n\tIdentityFile ~/.ssh/id_broker_admin\n\tIdentitiesOnly yes\n' "$PI" >> ~/.ssh/config
-```
-
-On the Pi, as admin, append the line printed above to the file R10
-writes (R10's `tee` replaces the file: after rerunning R10, append this
-line again):
-
-```sh
-KEY='ssh-ed25519 AAAA... policyadmin@controller'      # paste the whole line
-echo "restrict,from=\"192.0.2.10/32\",command=\"/usr/local/bin/credenza ssh-admin -dir /srv/credenza\" $KEY" | sudo tee -a /home/credenza/.ssh/authorized_keys
-```
-
-- `restrict` is required, as in R10: a forced command alone does not stop
-  `ssh -L` from forwarding to a Unix socket.
-- `credenza ssh-admin` accepts only `policy-load` (a leading `credenza`, or the legacy `broker`, is
-  also accepted) with the policy on stdin, at most 256 KiB, and passes it
-  to `/srv/credenza/run/admin.sock`. It never reaches `mint`, `renew`,
-  `revoke` or the secret verbs, and R10's key never reaches `policy-load`.
-- `serve` parses the body with the same strict rules as `policy check`,
-  requires every grant's secret in the store and every host inside the
-  CA's domains, then replaces `policy.json` atomically (temp file, fsync,
-  rename; owner `credenza`, mode 0644). A refused policy prints one line,
-  `credenza: invalid policy: <reason>`, exit 1, and keeps the old file; a
-  failed write prints `credenza: write policy: ...`, exit 1, and keeps it
-  too. The audit log gets a `policy` event with the body's sha256. If
-  only that audit write fails (`credenza: write audit log: ...`, exit 1),
-  the new policy is already in force: fix the log (R11, R15) and load the
-  policy again.
-- No restart is needed: the next `mint` and each session's next `renew`
-  use the new policy (`docs/policy.md`, "When changes apply").
-
-Check, as `policyadmin` on controller, with `serve` running (R11):
-
-```sh
-ssh broker-admin policy-load < /dev/null; echo "exit $?"
-ssh broker-admin mint x y < /dev/null; echo "exit $?"
-```
-
-The first prints `credenza: invalid policy: ...` and `exit 1`; the second
-prints `usage: policy-load < policy.json` and `exit 2`. Then run
-`ssh broker-admin policy-load < policy.json` with a valid policy and check
-that it exits 0. After a policy change, run
-R13 again.
+Check: `credenza secret list` shows `github-app` with its two hosts;
+`scope show laptop-dev` prints the scope; the audit log has a `secret`
+line (`add`) and a `scope` line, both with `"actor":"owner"`.
 
 ## R9 Audit log append-only (Pi, as admin)
 
@@ -404,53 +389,58 @@ Check: `ls -l` shows `-rw-------` and owner `credenza`; `lsattr` shows `a`.
   `credenza: warning: audit log /srv/credenza/audit.log is not append-only; run sudo chattr +a on it (runbook R9)`
   before its serving line. It still starts; stop it and run this step.
 
-## R10 Mint key (controller as launcher, then Pi as admin)
+## R10 Enroll a client (laptop, then Pi)
 
-On controller, as `launcher`:
-
-```sh
-ssh-keygen -t ed25519 -f ~/.ssh/id_broker -N '' -C launcher-mint@controller
-cat ~/.ssh/id_broker.pub
-```
-
-On the Pi, as admin, with the line printed above in `KEY`:
+On the laptop, with the binary of R6 installed:
 
 ```sh
-KEY='ssh-ed25519 AAAA... launcher-mint@controller'      # paste the whole line
-sudo install -d -o credenza -g credenza -m 0700 /home/credenza/.ssh
-echo "restrict,from=\"192.0.2.10/32\",command=\"/usr/local/bin/credenza ssh-command -dir /srv/credenza\" $KEY" | sudo tee /home/credenza/.ssh/authorized_keys
-sudo chown credenza:credenza /home/credenza/.ssh/authorized_keys && sudo chmod 0600 /home/credenza/.ssh/authorized_keys
+credenza enroll https://credenza-host.example.com:8443
 ```
 
-- `restrict` disables port, agent and X11 forwarding and the pty.
-- `from=` accepts the key only from controller's reserved address (CIDR
-  allowed). Use the reserved address from R2 if it differs.
-- `command=` runs `credenza ssh-command` whatever the client asked; the
-  client's command reaches it as `SSH_ORIGINAL_COMMAND`. It accepts only
-  `mint <task-id> <project> [<env>...]`, `renew <task-id>` and
-  `revoke <task-id>` (a leading `credenza`, or the legacy `broker`, is also accepted), on `/srv/credenza/run/broker.sock`,
-  and refuses the admin verbs (`secret-set`, `secret-rm`, `policy-load`)
-  with exit 2 before connecting.
-- `restrict` is required, not only tidy: a forced command alone does not
-  stop `ssh -L` from forwarding to `/srv/credenza/run/admin.sock`.
-- The launcher calls `mint` once per session, `renew` every 60 seconds
-  while the session's container runs, and `revoke` when it ends. A job
-  that needs only one secret, such as a git cache refresh, calls
-  `mint <task-id> <project> GH_TOKEN`: env names narrow the mint to those
-  grants (at most 3, each one a grant of the project, else exit 4 and an
-  audit `deny` with reason `env`), so that mint never issues
-  `claude-oauth`. A narrowed mint never widens: `renew` only extends the
-  tokens the mint issued.
+It prints, then waits up to 14 minutes 30 seconds:
 
-Admin work and `scp` always use the admin account, never this key.
+```
+client key: AAAA-BBBB-CCCC-DDDD
+server key: EEEE-FFFF-GGGG-HHHH
+on the credenza host run: credenza client approve <name> AAAA-BBBB-CCCC-DDDD
+```
 
-Check, from controller as `launcher`, before R11:
+On the Pi, while it waits:
 
 ```sh
-ssh -i ~/.ssh/id_broker credenza@$PI revoke r10-check; echo "exit $?"
+sudo -iu credenza
+credenza client pending
+credenza client approve -perm mint,proxy -mint laptop-dev -default-scope laptop-dev -direct laptop AAAA-BBBB-CCCC-DDDD
+exit
 ```
 
-Prints `credenza: broker is locked or not running` and `exit 3`.
+- `client pending` lists `FINGERPRINT ADDR SINCE` for each waiting key.
+- `client approve` prints `server key: ...` and `client key: ...` and
+  asks `type yes to approve: `. Approve only when its server key is the
+  one `enroll` printed on the laptop and the client key is the one you
+  approve; anything but `yes` changes nothing.
+- `-mint` needs the scope to exist (R8). `-direct` lets the laptop's
+  agents reach hosts no token covers (updates, documentation) through
+  credenza without interception; leave it out to refuse them. `-from
+  192.0.2.0/24,198.51.100.0/24` would limit the laptop to those networks;
+  a laptop usually has none.
+- On the laptop `enroll` ends with
+  `credenza: enrolled as laptop; configuration saved to <path>`: the
+  client key, the server's pinned key, the proxy secret and the proxy
+  port, in `client.json` (mode 0600, directory 0700) under the user's
+  configuration directory (`~/Library/Application Support/credenza/` on
+  macOS, `~/.config/credenza/` on Linux), or `$CREDENZA_CONFIG`.
+- The URL's host is also the proxy's host for `credenza run`. It must be
+  a DNS name listed in `serve -proxy-name` (R11); with an IP address
+  `run` refuses: `the proxy needs a DNS name; enroll with a name, not <ip>`.
+- To change a client later: `credenza client set` with only the flags to
+  change. To take it away: `credenza client rm laptop` (its leases are
+  revoked and its connections closed at once). A new laptop key:
+  `enroll -force` on the laptop, then `credenza client rekey laptop
+  <fingerprint>`.
+
+Check: `credenza client list` on the Pi prints a `laptop` line with
+`PERMS` `mint,proxy` and `MINT` `laptop-dev`.
 
 ## R11 Start after every reboot (Pi)
 
@@ -463,62 +453,66 @@ mountpoint -q /srv/credenza || { echo 'USB stick not mounted: do not start'; exi
 df -h /srv/credenza && sudo du -h /srv/credenza/audit.log
 sudo lsattr /srv/credenza/audit.log
 sudo -iu credenza
-tmux new-session -A -s credenza '/usr/local/bin/credenza serve -dir /srv/credenza -listen :8888 -clients 192.0.2.20/32'
+tmux new-session -A -s credenza '/usr/local/bin/credenza serve -dir /srv/credenza -proxy-listen :8888 -api-listen :8443 -proxy-name credenza-host.example.com -unlock-hint "ssh to the credenza host, then: sudo -iu credenza tmux attach -t credenza"'
 ```
 
 1. `df -h` must show at least 20% of the stick free; otherwise run R15
    first. A full stick makes every `allow` audit write fail, so the proxy
    answers 503 (`credenza: audit log unavailable`) to every request it would
-   otherwise allow, and `mint` exits 1 (fail closed). While it runs,
-   `serve` checks once a minute and prints
+   otherwise allow (fail closed). While it runs, `serve` checks once a
+   minute and prints
    `credenza: warning: <n>% free on the filesystem of /srv/credenza/audit.log, below 20%; rotate the audit log (runbook R15)`
    when the space drops below 20%, then once an hour while it stays low.
-2. `lsattr` must show `a`; otherwise run R9 first. `serve` also checks it
-   and warns (R9).
-3. `-clients` is a comma-separated CIDR list with no spaces. An empty list
-   is refused. Only the agent host is a client: its sessions reach the
-   broker through it. The controller only uses SSH (R8, R10). Use the reserved address from R2
-   if it differs. `-max-session` (default `24h`, from `1m` to `720h`)
-   bounds how long `renew` can keep a session's tokens alive after its
-   `mint`; the session then ends and continues in a new one.
-4. Type the passphrase at `passphrase: ` (three attempts).
-5. Wait for one line starting `credenza: serving proxy on`, with no
+2. `lsattr` must show `a`; otherwise run R9 first.
+3. `-proxy-name` is the DNS name clients use (R10), repeatable; the
+   default is `localhost`, which only a client on the Pi itself can use.
+   Use a full host name: the proxy CA is limited to these names and every
+   client trusts it, so a top-level name such as `com` would let it sign
+   any host under it. Changing the names makes a new proxy CA, which
+   clients fetch by themselves at their next `run`.
+4. `-unlock-hint` is the line a client prints when it finds credenza
+   locked or stopped; without it clients print `credenza serve`.
+   `-max-self` (default `12h`) is the lifetime of a `credenza run` lease;
+   `-max-session` (default `24h`) bounds renewed leases for other
+   presenters; both from `1m` to `720h`. `-backup-keep` (default `30`)
+   is the number of automatic backups kept (R13).
+5. Type the passphrase at `passphrase: ` (three attempts).
+6. Wait for one line starting `credenza: serving proxy on`, with no
    `credenza: warning:` line before it, for example
-   `credenza: serving proxy on [::]:8888, control on /srv/credenza/run/broker.sock, admin on /srv/credenza/run/admin.sock`
-   (`0.0.0.0:8888` when IPv6 is off).
-6. Detach with `Ctrl-b d`. `-A` reattaches when the session already
+   `credenza: serving proxy on [::]:8888, api on [::]:8443 (key EEEE-FFFF-GGGG-HHHH), admin on /srv/credenza/run/admin.sock`.
+   The key is the server fingerprint `enroll` shows (R10).
+7. Detach with `Ctrl-b d`. `-A` reattaches when the session already
    exists.
 
-The broker's later lines (unaudited denial counts, free-space warnings,
-upstream errors) go to the same pane, without timestamps; read them with
-tmux scrollback (`Ctrl-b [`). The count line reads
-`credenza: proxy: <n> unaudited denials (client <a>, not-connect <b>, conn-limit <c>, rate-limited <d>) since <time>`,
+Until the passphrase is typed nothing listens: a client's `run` fails
+with `credenza at https://credenza-host.example.com:8443 does not answer;
+it may be locked or stopped. On the credenza host: <unlock hint>`.
+
+The later lines of `serve` (unaudited denial counts, free-space warnings,
+renewal and upstream errors) go to the same pane, without timestamps;
+read them with tmux scrollback (`Ctrl-b [`). The count line reads
+`credenza: proxy: <n> unaudited denials (client <a>, not-connect <b>, conn-limit <c>, rate-limited <d>, tls-handshake <e>) since <time>`,
 at most once a minute:
 
-- `client`: a connection from outside `-clients`, closed at accept with
-  no answer (the R3 firewall normally drops these first);
-- `not-connect`: a plain HTTP request instead of `CONNECT`;
-- `conn-limit`: a connection over 256 open in total or 32 open from one
-  address, closed at accept;
-- `rate-limited`: a denied request from a listed client over one audited
-  deny a second on average (bursts of 200), answered as usual but not
-  written to the audit log, so a looping client adds at most about 60 MB
-  a day. The first deny of such an episode is written, with reason
-  `rate-limited` in place of its own.
+- `client`: a `CONNECT` without a valid `Proxy-Authorization`, answered
+  407. Each `git` operation makes one (git sends its credentials only
+  after a 407). Inside an open tunnel `client` has another meaning and is
+  written to the audit log ([policy.md](policy.md), "Two meanings of
+  `client`");
+- `not-connect`: a request other than `CONNECT`;
+- `conn-limit`: a connection over the global limit (256) or over the
+  limit of connections not yet authenticated (64, 8 per address), closed
+  at accept;
+- `rate-limited`: a client's denials over one a second on average
+  (bursts of 200), answered as usual but not written, so a looping
+  client adds at most about 60 MB a day. The first of an episode is
+  written with reason `rate-limited`;
+- `tls-handshake`: a failed TLS handshake with the proxy listener, such
+  as a client that does not trust the proxy CA or uses a name not in
+  `-proxy-name`.
 
-Both limits are per address, and every agent on controller shares
-controller's address: its 32 connections and its deny rate are for all of
-them together. A growing `rate-limited` or `conn-limit` count points at a
-client stuck in a loop, or at more agents than 32 connections serve; the
-audit log's `deny` lines from it just before its `rate-limited` line name
-the reason.
-
-A streamed response is cut when its token is revoked, dropped or changed
-by a `renew`, or within 5 seconds after a lease that nobody renewed runs
-out. A cut at the end of a lease shows
-`httputil: ReverseProxy read error during body copy: context canceled`
-in the pane (the task is not named; the audit log's `allow` line is). A
-cut by `revoke` writes no line.
+A clear-text request to the proxy port gets Go's plain-HTTP 400 and is
+not counted.
 
 If `serve` exits, the pane stays open, marked dead, with the error line
 visible (`remain-on-exit`, R4). Common lines:
@@ -527,178 +521,198 @@ visible (`remain-on-exit`, R4). Common lines:
 |---|---|
 | `credenza: store not found at /srv/credenza/store.enc (is its filesystem mounted?)` | stick missing; nothing was created |
 | `credenza: wrong passphrase or corrupted store` | three wrong passphrases |
-| `credenza: policy: ...` | policy error, a secret missing from the store, or a host outside the CA's domains |
+| `credenza: store is from credenza 2; run credenza migrate` | R14, "Migrate from credenza 2" |
+| `credenza: no CA in store; run credenza ca init` | R7 not done |
 | `credenza: audit log ...` | `audit.log` mode or type wrong (R9) |
-| `credenza: another credenza serve is running on /srv/credenza/run/broker.sock` | a `serve` already runs (same for `admin.sock`) |
+| `credenza: another credenza serve is running on /srv/credenza/run/admin.sock` | a `serve` already runs |
+| `credenza: invalid -proxy-name (want a lowercase DNS name such as localhost, not an IP address); usage: ...` | `-proxy-name` holds an address or uppercase letters |
 
 Fix the cause, then press `Ctrl-b :` and type `respawn-pane` to start
 `serve` again with the same command.
 
-Stopping: the first `Ctrl-c` in the pane stops cleanly (socket removed,
-audit log closed, exit 0). A second `Ctrl-c` during that shutdown kills the
-process at once; the next `serve` removes the stale sockets. A restart
-drops every token: each open session's next `renew` exits 5, the launcher
-stops the session, and it continues in a new one.
+Stopping: the first `Ctrl-c` in the pane stops cleanly: the listeners
+close, API requests in progress get up to 10 seconds, renewals of
+refresh tokens in flight finish so a rotated token reaches the store, and
+the audit log closes; exit 0. It can take about 40 seconds in the worst
+case. A second `Ctrl-c` kills the process at once; the next `serve`
+removes the stale socket. A restart drops every token: agents started
+with `credenza run` get `token` denials and are started again.
+
+If you run `serve` under a service manager instead of tmux (the
+passphrase must still be typed on a terminal at start), its stop timeout
+must allow the 40 seconds above (for systemd, `TimeoutStopSec=60s` or more),
+or a renewal can be cut after it spent the refresh token and before its
+rotation was saved.
 
 Check after logging out and back in:
 `sudo -iu credenza tmux has-session -t credenza && echo running`. logind keeps
 user processes after logout by default; if the session still dies,
 `sudo loginctl enable-linger credenza`.
 
-## R12 Smoke test (controller as launcher, then a session on agent-host)
+## R12 Smoke test (laptop)
 
-Run it before R16's rulesets: with them in place, the two branch deletions
-below are refused and the branches stay until removed as R16 describes.
-Only the agent host is a proxy client (R11), so the proxy checks run inside
-an agent session started by your launcher.
-
-Session verbs, on controller as `launcher`:
+Run it before R16's rulesets: with them in place, the two branch
+deletions below are refused and the branches stay until removed as R16
+describes. On the laptop, enrolled in R10:
 
 ```sh
-ssh -i ~/.ssh/id_broker credenza@$PI mint smoke-1 example/app; echo "exit $?"
-ssh -i ~/.ssh/id_broker credenza@$PI renew smoke-1; echo "exit $?"
-ssh -i ~/.ssh/id_broker credenza@$PI revoke smoke-1; echo "exit $?"
-ssh -i ~/.ssh/id_broker credenza@$PI renew smoke-1; echo "exit $?"
-ssh -i ~/.ssh/id_broker credenza@$PI uptime; echo "exit $?"
-ssh -i ~/.ssh/id_broker credenza@$PI policy-load < /dev/null; echo "exit $?"
+credenza run -- gh api repos/example/app --jq .full_name
+credenza run -- git ls-remote https://github.com/example/app.git HEAD
+credenza run -- gh api -X DELETE repos/example/app/git/refs/heads/r12-check; echo "exit $?"
+credenza run -- sh -c 'echo "$HTTPS_PROXY" | sed "s/:[^:@]*@/:<redacted>@/"'
 ```
 
 Check:
 
-- `mint` exits 0 and prints two lines, `CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...`
-  and `GH_TOKEN=fbt_...`.
-- The first `renew` prints nothing and exits 0; `revoke` exits 0; the
-  second `renew` prints `credenza: no live tokens` and exits 5.
-- `uptime` and `policy-load` print
-  `usage: mint <task-id> <project> [<env>...] | renew <task-id> | revoke <task-id>`
-  and exit 2: the session key reaches no other verb.
+- `gh api` prints `example/app`; `git ls-remote` prints one hash and
+  `HEAD`. `run` fetched both CAs, checked the proxy's certificate for
+  `credenza-host.example.com`, asked a lease of `laptop-dev`, and revoked
+  it when the command ended.
+- The `DELETE` fails with HTTP 403 and a non-zero exit: no rule allows
+  it.
+- The last line prints
+  `https://laptop:<redacted>@credenza-host.example.com:8888`.
+- On the Pi, `sudo tail -n 40 /srv/credenza/audit.log` shows, for each
+  `run`, a `mint` line, `proxy` lines with `"client":"laptop"` and
+  `"secret":"github-app"`, and a `revoke` line; the `DELETE` as a `deny`
+  with reason `scope`. Secret names only, never values.
 
-Then start a session for `example/app` with your launcher, note its task
-id as `S`, and attach to it on the agent host. In the session's Claude Code, prefix each
-line with `!` to run it as a shell command:
+Then the deliverable path, a draft PR, in a scratch clone:
 
 ```sh
-gh api repos/example/app --jq .full_name
-git ls-remote https://github.com/example/app.git HEAD
 W=$(mktemp -d) && B=smoke-$(date +%Y%m%d%H%M%S)
-git clone https://github.com/example/app.git $W/app && cd $W/app
-git switch -c $B && git commit --allow-empty -m 'chore: credenza smoke test' && git push -u origin $B
-gh pr create --draft --head $B --title 'credenza smoke test' --body 'credenza smoke test; close without merging'
-gh pr close $B && git push origin --delete $B
+credenza run -- git clone https://github.com/example/app.git $W/app && cd $W/app
+git switch -c $B && git commit --allow-empty -m 'chore: credenza smoke test'
+credenza run -- git push -u origin $B
+credenza run -- gh pr create --draft --head $B --title 'credenza smoke test' --body 'credenza smoke test; close without merging'
+credenza run -- gh pr close $B && credenza run -- git push origin --delete $B
 git switch -c $B-wf && mkdir -p .github/workflows
 printf 'name: smoke\non: workflow_dispatch\njobs: {}\n' > .github/workflows/credenza-smoke.yml
 git add .github/workflows/credenza-smoke.yml && git commit -m 'ci: credenza workflow push check'
-git push origin $B-wf; echo "exit $?"
+credenza run -- git push origin $B-wf; echo "exit $?"
 cd - && rm -rf $W
 ```
 
-Check, the session deliverable path (a draft PR) through the broker:
-
-- Claude Code answers in the session: the `CLAUDE_CODE_OAUTH_TOKEN`
-  surrogate works. Its start also leaves the `scope` and `host` denials
-  listed in `docs/policy.md`, "Expected denials at startup". They are
-  expected: do not widen the policy for them.
-- `gh api` prints `example/app`.
-- `git ls-remote` prints one hash and `HEAD`.
-- The clone, the empty-commit push, `gh pr create --draft` (prints the PR
-  URL), `gh pr close` and the branch delete all succeed. `gh pr create` is
-  GraphQL plus `git push`; the branch is deleted with git, not with
-  `gh pr close --delete-branch`, whose REST `DELETE` the example policy
-  denies.
-
-Workflow check:
-
+- The clone, the push, `gh pr create --draft` (prints the PR URL), `gh pr
+  close` and the branch delete all succeed. The branch is deleted with
+  git, not with `gh pr close --delete-branch`, whose REST `DELETE` the
+  scope denies.
 - The push of `$B-wf` must fail with a non-zero exit and a message like
   ``refusing to allow a Personal Access Token to create or update workflow `.github/workflows/credenza-smoke.yml` ...``.
   This wording comes from community sources only; the GitHub docs tie
   editing workflow files to the separate Workflows permission but do not
-  describe `git push`.
-- If the push succeeds, the PAT can change CI: delete the branch at once
-  (`git push origin --delete $B-wf` from the session), regenerate the PAT
-  without the Workflows permission, store it with
-  `credenza secret add -replace github-app` on the Pi (live, R7).
+  describe `git push`. If the push succeeds, the PAT can change CI:
+  delete the branch at once, regenerate the PAT without the Workflows
+  permission and load it with `credenza secret add -replace -host
+  api.github.com,github.com github-app` on the Pi.
+- `no-token` deny lines before git requests are normal: git first asks
+  without credentials and gets 401. Each git operation also adds one to
+  the `client` count of the pane (its first `CONNECT` has no proxy
+  credentials and gets 407).
 
-Revoke and lease check, with the session still open: on controller as
-`launcher`, `ssh -i ~/.ssh/id_broker credenza@$PI revoke $S; echo "exit $?"`,
-then in the session `! gh api repos/example/app --jq .full_name; echo "exit $?"`.
+Removal check: start a long command, `credenza run -- sh -c 'sleep 60; gh
+api repos/example/app --jq .full_name'`, and meanwhile on the Pi run
+`credenza client set -perm mint -direct=false laptop` (as `credenza`;
+`-direct` needs `proxy`). The `gh api` fails: the laptop lost `proxy`,
+so its `CONNECT` is refused with 407. Give it back with `credenza client
+set -perm mint,proxy -direct laptop`; the audit log shows two `client`
+lines with `"actor":"owner"`, and the laptop keeps its proxy secret.
 
-- `revoke` exits 0.
-- `gh api` then fails with `Forbidden` and a non-zero exit. The revoked
-  surrogate is refused at `CONNECT api.github.com`, before any request is
-  read, so the audit line has reason `host` (no `task`), not `token`
-  (seen 2026-10-31 and 2026-11-04). A request whose `CONNECT` is already
-  open, such as a `POST /v1/messages` right after the revoke, is denied
-  with reason `token`.
-- Within about a minute the launcher's next `renew` exits 5, it stops the
-  container and the session ends.
-- On the Pi, `sudo tail -n 40 /srv/credenza/audit.log` shows `mint`,
-  `renew`, `proxy` and `revoke` lines with secret names and no values, and
-  the `deny` line of the `gh api` above (reason `host`), besides any expected startup
-  denials of `claude`. `no-token` deny lines before git requests are
-  normal (git first asks without credentials and gets 401).
+The `gh`, `git` and Claude Code clients trust the CAs through the
+variables `run` sets ([spec.md](spec.md), "Client: `credenza run`"). If a
+client rejects the name-constrained CA, run `credenza ca init -force
+-unconstrained` with `serve` stopped and start it again. An
+unconstrained CA lets a stolen CA key impersonate any site to every
+client, so prefer fixing the client.
 
-The `git` and `claude` lines also confirm that GnuTLS (git) and Claude Code
-accept the name-constrained CA. If one rejects it, run
-`credenza ca init -force -unconstrained`, restart `serve`, export the new
-certificate with `credenza ca-cert`, reinstall it and rebuild the images. An
-unconstrained CA lets a stolen CA key impersonate any site to every agent
-host, so prefer fixing the client.
+## R13 Backup of the encrypted store
 
-## R13 Backup of the encrypted store (Mac)
+`serve` copies the store after every change to
+`/srv/credenza/backup/store-<UTC time>.enc` (mode 0600) and keeps the
+newest 30 (`-backup-keep`). A rotation of a renewable secret's refresh
+token is saved without a copy. Those copies are on the same stick: keep
+another one off the host.
 
-After R8, and after every `secret add`, `secret rm`, `passwd`, policy change or
-`ca init`:
+On the Mac, after a change of secrets, scopes, clients, profiles or the
+CA, and at least once a week:
 
 ```sh
-ssh -t $ADMIN@$PI 'sudo install -o '"$ADMIN"' -m 0600 /srv/credenza/store.enc ~/store.enc && sudo install -o '"$ADMIN"' -m 0600 /srv/credenza/policy.json ~/policy.json'
+ssh -t $ADMIN@$PI 'sudo install -o '"$ADMIN"' -m 0600 /srv/credenza/store.enc ~/store.enc && sha256sum store.enc'
 mkdir -p ~/backups/credenza && cd ~/backups/credenza && TS=$(date +%Y%m%d-%H%M%S)
-scp $ADMIN@$PI:store.enc store-$TS.enc && scp $ADMIN@$PI:policy.json policy-$TS.json
-ssh $ADMIN@$PI 'sha256sum store.enc && rm store.enc policy.json'
+scp $ADMIN@$PI:store.enc store-$TS.enc && ssh $ADMIN@$PI 'rm store.enc'
 shasum -a 256 store-$TS.enc
 ```
 
-Check: the two hashes match. The store is encrypted with the passphrase;
-without the passphrase the backup is useless, so keep the passphrase
-somewhere else.
+Check: the two hashes match. The copy is `store.enc` itself, which holds
+the newest refresh tokens; `install` reads the file `serve` replaces
+atomically, so it gets one whole version. The store is encrypted with the
+passphrase; without the passphrase the backup is useless, so keep the
+passphrase somewhere else.
 
-Restore (Pi, as admin, with `serve` stopped and the stick mounted, after
-copying the backups to `~/store.enc` and `~/policy.json` with `scp`):
-
-```sh
-sudo install -o credenza -g credenza -m 0600 ~/store.enc /srv/credenza/store.enc && rm ~/store.enc
-sudo install -o credenza -g credenza -m 0644 ~/policy.json /srv/credenza/policy.json && rm ~/policy.json
-```
-
-On a new stick, run R5 and R9 first.
-
-Then start as in R11.
+To restore, see R17.
 
 ## R14 Upgrade the binary
 
 1. On the Mac, build and copy as in R6, up to and including the `scp`.
 2. On the Pi, as admin, attach with `sudo -iu credenza tmux attach -t credenza`,
-   press `Ctrl-c` once (the pane stays, marked dead), then detach with
-   `Ctrl-b d`.
+   press `Ctrl-c` once and wait for the pane to be marked dead (up to
+   about 40 seconds), then detach with `Ctrl-b d`.
 3. Still as admin, with the new `SHA256SUMS` line in `SUM` as in R6:
    `printf '%s\n' "$SUM" | sha256sum -c && sudo install -o root -g root -m 0755 credenza-linux-armv7 /usr/local/bin/credenza && rm credenza-linux-armv7 && credenza version`.
 4. Attach again with `sudo -iu credenza tmux attach -t credenza`, press
    `Ctrl-b :`, type `respawn-pane`, type the passphrase as in R11, and
-   detach with `Ctrl-b d`. Only when `-clients` (or another `serve` flag)
-   stays the same: `respawn-pane` reruns the pane's old command. To change
-   a flag, kill the session instead
-   (`sudo -iu credenza tmux kill-session -t credenza`) and start it as in R11
-   with the new command (`new-session`).
+   detach with `Ctrl-b d`. Only when the `serve` flags stay the same:
+   `respawn-pane` reruns the pane's old command. To change a flag, kill
+   the session instead (`sudo -iu credenza tmux kill-session -t
+   credenza`) and start it as in R11 with the new command.
 
-Check: `sha256sum -c` prints `credenza-linux-armv7: OK`; `credenza version` prints the new
-version; the pane shows `credenza: serving proxy on ...`. A restart
-invalidates every token: open sessions stop at their next `renew` (exit 5)
-and continue in new ones. Upgrade when no session is open, or close them
-first.
+Check: `credenza version` prints the new version; the pane shows
+`credenza: serving proxy on ...`. A restart invalidates every token:
+upgrade when no agent runs, or start them again after.
+
+### Migrate from credenza 2
+
+The only way from a credenza 2 store to credenza 3 is `credenza
+migrate`, offline. Tokens of the running credenza 2 are lost.
+
+1. Stop the credenza 2 `serve` (step 2 above) and install the credenza 3
+   binary (steps 1 and 3).
+2. On the Pi:
+
+   ```sh
+   sudo -iu credenza
+   credenza migrate
+   ```
+
+   It asks `passphrase: ` (the store's) and prints one line per scope,
+   `scope <name>: <n> grant(s)`, then `server fingerprint:
+   EEEE-FFFF-GGGG-HHHH` and `credenza: migrated to credenza 3; the
+   credenza 2 files are kept as /srv/credenza/store.enc.v2 and
+   /srv/credenza/policy.json.v2`.
+3. What it did: each project of the credenza 2 policy is now a scope of
+   the same name; each secret is bound to the hosts of the rules that use
+   it, in `Authorization`; a secret no rule used has no host, and its
+   `unused:` line gives the command that binds it (the value is asked
+   again). Grants without `token_prefix` now mint `crz_` tokens; its
+   `note:` line counts them. The store gets a server identity key; the CA
+   is kept. There are no clients yet.
+4. Remove the two forced-command lines of credenza 2 (the session key and
+   the policy key) from `/home/credenza/.ssh/authorized_keys`: nothing
+   uses them now.
+5. Replace the firewall with R3's (ports 8888 and 8443, one rule per
+   range), start `serve` as in R11 (the credenza 2 client list flag is
+   gone), and enroll each client (R10) with its scopes in `-mint`.
+6. Once everything works and an off-host backup of the new store exists
+   (R13), delete `store.enc.v2` and `policy.json.v2`.
+
+A crash during `migrate` leaves a complete store at every instant; run
+`credenza migrate` again.
 
 ## R15 Audit log space and rotation (Pi, as admin, in one SSH session)
 
 When `df -h /srv/credenza` shows less than 20% free or `serve` prints the
-free-space warning (R11), and at least once a month. Rotation stops the credenza: open sessions stop at their next `renew` and continue in new ones afterwards.
+free-space warning (R11), and at least once a month. Rotation stops
+credenza: agents lose access until it runs again.
 
 ```sh
 df -h /srv/credenza && sudo du -h /srv/credenza/audit.log
@@ -713,8 +727,9 @@ echo $TS
 ```
 
 `list-panes` must print `1` (the pane is dead) before `chattr -a`; if it
-prints `0`, wait a second and run it again. Never clear `a` while `serve`
-runs: the log would stop being append-only for an open descriptor.
+prints `0`, wait a few seconds (a stop can take about 40) and run it
+again. Never clear `a` while `serve` runs: the log would stop being
+append-only for an open descriptor.
 
 On the Mac, with `TS` set to the value printed above:
 
@@ -736,11 +751,12 @@ the space back; the first `mint` after the restart appears in the new log.
 
 ## R16 Protect the branches and tags (GitHub, once per project)
 
-The broker cannot stop a merge through GraphQL in 1.0.0: every GraphQL
-request is `POST /graphql`, including `mergePullRequest`,
-`enablePullRequestAutoMerge`, `mergeBranch` and `createCommitOnBranch`, and
-the broker does not read request bodies. A temporary token can therefore
-merge the agent's own draft PR or write to `main` unless GitHub refuses it.
+credenza cannot stop a merge through GraphQL: every GraphQL request is
+`POST /graphql`, including `mergePullRequest`,
+`enablePullRequestAutoMerge`, `mergeBranch` and `createCommitOnBranch`,
+and credenza does not read request bodies. A temporary token can
+therefore merge the agent's own draft PR or write to `main` unless GitHub
+refuses it.
 
 In the repository settings of `example/app`, add a branch protection rule
 (or a ruleset) for the default branch with:
@@ -759,7 +775,7 @@ PRs normally.
 
 A temporary token can also delete or force-push any branch or tag the
 PAT can write: `git push origin --delete` and `git push --force` are plain
-`POST .../git-receive-pack` requests, which the policy must allow for
+`POST .../git-receive-pack` requests, which the scope must allow for
 pushes. In Settings, Rules, Rulesets of the same repository add:
 
 1. "New branch ruleset": name `no-delete-no-force-push`; enforcement status
@@ -794,11 +810,137 @@ Check:
   branches and one all tags, each with "Restrict deletions" and "Block
   force pushes", and an empty bypass list (or only the user, with a
   machine account owning the PAT).
-- In a session opened as in R12, in its clone:
-  `git push origin HEAD:refs/heads/r16-check` succeeds,
-  and then `git push origin --delete r16-check; echo "exit $?"` prints a
-  non-zero exit. Remove `r16-check` as
-  described above.
+- In a clone on the laptop:
+  `credenza run -- git push origin HEAD:refs/heads/r16-check` succeeds,
+  and then `credenza run -- git push origin --delete r16-check; echo "exit $?"`
+  prints a non-zero exit. Remove `r16-check` as described above.
+
+## R17 Recover a lost credenza host
+
+The store holds everything credenza knows: secrets, profiles, scopes,
+clients, the server's identity key, the CA and the proxy CA. Restoring
+it brings all of them back; clients are not enrolled again, because their
+keys and the server key they pinned are in it.
+
+1. Prepare the replacement as in R1 to R6 and R9 (with a new stick, R5).
+   Give it the same DNS name (`credenza-host.example.com`) on every
+   network, or the name the clients enrolled with: their `client.json`
+   holds that URL and `run` reaches the proxy by its host.
+2. Copy the newest backup to it: the old stick's `store.enc` if the
+   stick survived (or, if that file does not open, its newest
+   `backup/store-*.enc`), else the newest off-host copy from the Mac
+   (R13). On the Pi, as admin, with the file in
+   `~/store.enc`:
+
+   ```sh
+   sudo install -o credenza -g credenza -m 0600 ~/store.enc /srv/credenza/store.enc && rm ~/store.enc
+   ```
+
+3. Start `serve` as in R11 and type the passphrase of that store.
+4. The firewall of R3 must admit the same ranges, and the name must
+   resolve to the replacement's address.
+
+Check: the serving line shows the same `key` as before (clients compare
+it with the key they pinned); `credenza client list` lists every client;
+on the laptop `credenza run -- gh api repos/example/app --jq .full_name`
+works.
+
+**Renewable secrets after a restore.** A rotation of a refresh token is
+saved without a backup copy (R13). If the service rotated a refresh token
+after the backup you restored, that copy holds a token the service no
+longer accepts: the first renewal fails for good and the secret shows
+`needs-login` in `credenza secret status`. Recover it with a new
+dedicated login and `secret add -replace`, as in R18. Never run two
+installations with the same refresh token at once (an old host brought
+back, a test copy of the store): when the service rotates it, one of the
+two is locked out, and may get the other locked out too.
+
+## R18 Load a renewable secret
+
+Some tools log in with OAuth and renew their access token with a refresh
+token. credenza can hold that refresh token and renew the access token
+itself; the agent gets a credenza token in its place
+([spec.md](spec.md), "Renewable secrets"). The example is Codex logged
+in with ChatGPT, profile `chatgpt-codex`. Before loading a login of a
+service into credenza, check that the service's terms allow it; that is
+the reader's responsibility.
+
+The login must be dedicated to credenza: not the one the laptop uses.
+When the service rotates the refresh token, a second user of the same
+token is locked out.
+
+1. On the Pi, cover the destination and the refresh host:
+
+   ```sh
+   sudo -iu credenza
+   credenza ca add-domain chatgpt.com
+   credenza ca add-domain openai.com
+   exit
+   ```
+
+   Each prints `credenza: CA domain <domain> added; clients get the new
+   CA with credenza ca-cert`; `credenza run` fetches it at its next start.
+   `chatgpt.com` is where Codex sends the access token; `openai.com`
+   covers `auth.openai.com`, the refresh host the proxy intercepts.
+2. On the laptop, log in to Codex in a temporary home that nothing else
+   uses, and load it without writing the file anywhere else:
+
+   ```sh
+   export CODEX_HOME=$(mktemp -d)
+   printf 'cli_auth_credentials_store = "file"\n' > "$CODEX_HOME/config.toml"
+   codex login
+   ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza secret add -host chatgpt.com -import codex-auth codex-chatgpt' < "$CODEX_HOME/auth.json"
+   rm -rf "$CODEX_HOME" && unset CODEX_HOME
+   ```
+
+   The `config.toml` line makes Codex save the login in
+   `$CODEX_HOME/auth.json`, not in the system keyring.
+   `-import codex-auth` reads the `auth.json` from standard input, keeps
+   its refresh token and its `account_id` (as public `meta`), and uses
+   the profile `chatgpt-codex`. It prints `credenza: secret codex-chatgpt
+   saved`. Never use that login on the laptop again.
+3. Give it its own scope, so a `needs-login` never blocks the other
+   tools: on the Mac write `laptop-codex.json`,
+
+   ```json
+   {
+     "grants": [
+       {"env": "CODEX_TOKEN", "secret": "codex-chatgpt", "ttl": "30m",
+        "allow": [{"host": "chatgpt.com", "methods": ["GET", "POST"], "paths": ["/backend-api/"]}],
+        "local_login": ["~/.codex/auth.json"]}
+     ]
+   }
+   ```
+
+   load it as in R8 (`scope set laptop-codex`), and on the Pi add it to
+   the laptop's mint list: `credenza client set -mint
+   laptop-dev,laptop-codex laptop`. The access token goes only to
+   `chatgpt.com`; Codex also sends metrics to other hosts, which a laptop
+   with `-direct` reaches without interception.
+4. On the laptop: `credenza run -scope laptop-codex -- codex`. The `codex-chatgpt` adapter
+   gives Codex a temporary `CODEX_HOME` whose `auth.json` holds only the
+   credenza token, and links the user's `config.toml`, `sessions/`,
+   `archived_sessions/` and `history.jsonl` so conversations can be
+   resumed. If the user's Codex `config.toml` sets
+   `cli_auth_credentials_store` to `keyring` or `auto`, Codex may ignore
+   that `auth.json` or save the credenza token in the system keyring: set
+   it to `file` for use with `credenza run`.
+
+Check, on the Pi: `credenza secret status` prints a `codex-chatgpt` line
+with `PROFILE` `chatgpt-codex` and, after the first Codex request, `STATE`
+`ok`, an `EXPIRES` time and a `LAST-REFRESH` time. The audit log has
+`refresh` lines (`trigger=request rotated=yes|no expires=...`), never a
+token.
+
+**`needs-login`.** When the token endpoint refuses the refresh token for
+good (it was revoked, expired, or used by another installation),
+`secret status` shows `needs-login` and its `LAST-ERROR`, Codex gets
+`503 credenza: secret codex-chatgpt needs a new login`, and `credenza
+run` cannot mint the scope (`secret codex-chatgpt needs a new login`).
+Repeat step 2 with `secret add -replace -host chatgpt.com -import
+codex-auth codex-chatgpt`: it works at once, without restarting `serve`.
+A `retrying` state is transient (network, server errors) and clears by
+itself.
 
 ## Sources
 
@@ -812,13 +954,12 @@ Each row quotes the source behind a step.
 | R3 | `auto` swap writes to a file | https://github.com/raspberrypi/rpi-swap/blob/main/man/man5/swap.conf.5: "auto: Automatically selects the most appropriate mechanism. At present, this defaults to "zram+file"" |
 | R3 | `none` removes the swap file | same page: "none: No swap is configured. Any existing swap file will be removed to free up disk space." |
 | R4 | `--disabled-login` sets nologin | https://manpages.debian.org/trixie/adduser/adduser.8.en.html: "--disabled-login will additionally set the shell to /usr/sbin/nologin." |
-| R4, R10 | forced command runs through the login shell | https://man.openbsd.org/sshd.8: "All commands are run under the user's login shell as specified in the system password database." |
 | R4, R11 | `remain-on-exit` | https://man.openbsd.org/tmux.1: "A pane with this flag set is not destroyed when the program running in it exits." |
 | R5 | `LABEL=` in fstab | https://man7.org/linux/man-pages/man5/fstab.5.html: "LABEL=<label> or UUID=<uuid> may be given instead of a device name." |
 | R5 | `noexec` | https://man7.org/linux/man-pages/man8/mount.8.html: "Do not permit direct execution of any binaries on the mounted filesystem." |
 | R3 | nftables input chain with policy drop | https://wiki.nftables.org/wiki-nftables/index.php/Simple_ruleset_for_a_workstation: "type filter hook input priority 0; policy drop;" and "iif lo accept" and "ct state established,related accept" |
 | R3 | IPv6 needs neighbour discovery | same page: "# accept neighbour discovery otherwise IPv6 connectivity breaks" and "icmpv6 type { nd-neighbor-solicit, nd-router-advert, nd-neighbor-advert } accept" |
-| R3 | anonymous sets of addresses | https://www.netfilter.org/projects/nftables/manpage.html: "nft add rule filter input ip saddr { 10.0.0.0/8, 192.168.0.0/16 } tcp dport { 22, 443 } accept" |
+| R3 | anonymous sets of addresses and ports | https://www.netfilter.org/projects/nftables/manpage.html: "nft add rule filter input ip saddr { 10.0.0.0/8, 192.168.0.0/16 } tcp dport { 22, 443 } accept" |
 | R3 | `nft -c` | same page: "Check commands validity without actually applying the changes." |
 | R3 | `drop` policy | same page: "Supported policy values are accept (which is the default) or drop." |
 | R3 | `/etc/nftables.conf` and the service | https://wiki.debian.org/nftables: "By default, rules are located in /etc/nftables.conf." and "# systemctl enable nftables.service" |
@@ -828,13 +969,8 @@ Each row quotes the source behind a step.
 | R6 | `GOARM=7` | https://go.dev/doc/install/source: "GOARM=7: use VFPv3; usually Cortex-A cores" |
 | R9 | `a` does not affect open descriptors | https://man7.org/linux/man-pages/man1/chattr.1.html: "Setting 'a' and 'i' attributes will not affect the ability to write to already existing file descriptors." |
 | R9 | append-only files cannot be deleted | https://man7.org/linux/man-pages/man2/unlink.2.html: "EPERM The file to be unlinked is marked immutable or append-only." |
-| R10 | `restrict` | https://man.openbsd.org/sshd.8: "Enable all restrictions, i.e. disable port, agent and X11 forwarding, as well as disabling PTY allocation and execution of ~/.ssh/rc." |
-| R10 | `from=` with CIDR | same page: "a from stanza may match IP addresses using CIDR address/masklen notation." |
-| R10 | `command=` | same page: "The command originally supplied by the client is available in the SSH_ORIGINAL_COMMAND environment variable." |
 | R11 | `new-session -A` | https://man.openbsd.org/tmux.1: "The -A flag makes new-session behave like attach-session if session-name already exists;" |
 | R11 | logind keeps processes | https://manpages.debian.org/trixie/systemd/logind.conf.5.en.html: KillUserProcesses "Defaults to "no"" |
-| R12 | OAuth token variable | https://code.claude.com/docs/en/authentication: "`CLAUDE_CODE_OAUTH_TOKEN` environment variable. A long-lived OAuth token generated by `claude setup-token`." |
-| R12 | proxy variables | https://code.claude.com/docs/en/network-config: "Claude Code uses the first one that's set in the order `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`." |
 | R12 | `gh pr create` is GraphQL | https://github.com/cli/cli/blob/9490d204a2ba95434153dedce99898ce9f281426/api/queries_pr.go#L493: "createPullRequest(input: $input) {" |
 | R12 | `--delete-branch` uses REST `DELETE` | https://github.com/cli/cli/blob/9490d204a2ba95434153dedce99898ce9f281426/api/queries_pr.go#L877: "client.REST(repo.RepoHost(), "DELETE", path.String(), nil, nil)" |
 | R12 | Workflows permission | https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps: "Grants the ability to add and update GitHub Actions workflow files." |
