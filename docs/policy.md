@@ -370,7 +370,7 @@ asks without credentials, gets 401 and repeats with them.
 | `client` | `revoked=<n>` on `client set`; deny: `perm`, `prefix` |
 | `ca` | allow with `host`, the domain `ca add-domain` added; `proxy-ca new`, `proxy-ca reissue` when `serve` makes the proxy CA; deny: `invalid-domain`, `unconstrained` |
 | `enroll` | `fp=<fingerprint>` with `addr`; deny: `source` (too many pending from one source), `full` (16 pending) |
-| `refresh` | allow: `trigger=<request\|background\|maintenance\|stale> rotated=<yes\|no> expires=<time>`; deny: `needs-login <code>`, `transient`, `rotate-write` |
+| `refresh` | allow: `trigger=<request\|background\|maintenance\|stale> rotated=<yes\|no> expires=<time>`, or `trigger=<t> rotated=<yes\|no> result=discarded` for a renewal that finished after its secret or profile was replaced (access token dropped, a rotated refresh token still saved); deny: `needs-login <code>`, `transient`, `rotate-write` |
 | `profile` | `add`, `replace revoked=<n>`, `rm` |
 
 A change of the store also carries `diff`, one line per change, never a

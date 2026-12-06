@@ -211,9 +211,14 @@ A client with only `proxy` never reaches the API.
   consequences: a host leaves interception when the client's last live
   token for it expires, from then on its `CONNECT` goes direct and the
   placeholder token the agent still holds reaches the upstream, worthless;
-  and NAT64 prefixes of the client's own network and the credenza host's
-  own public address are public addresses, so they are reachable through
-  a direct tunnel.
+  and the address check runs on the credenza host, where the well-known
+  NAT64 prefix `64:ff9b::/96` is refused but a network-specific NAT64
+  prefix of the credenza host's own network (inside `2000::/3`) and the
+  credenza host's own public address pass as public. A network-specific
+  NAT64 prefix maps to IPv4 addresses, private ones included, so on a
+  credenza host whose network has one, a direct tunnel can reach private
+  IPv4 hosts through it, around the rule above. Do not give `-direct` on
+  such a network, or filter the prefix on the credenza host.
 - Limits: 256 open connections in total; 64 not yet authenticated, 8 per
   source, each for at most 30 seconds; 32 per client unless `-max-conns`
   says otherwise; the 20th denied request on one tunnel closes it; a
@@ -430,7 +435,12 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
   `credenza: secret <name> could not be renewed; try again`.
 - `credenza secret status` lists each renewable secret: profile, state
   (`ok`, `idle`, `retrying`, `needs-login`), access token expiry, last
-  renewal and last error, never a value.
+  renewal and last error, never a value. The last error is `transient`,
+  `rotate-write` (the rotated refresh token could not be saved),
+  `rotate-stale` (a renewal result was dropped and its refresh token is
+  never sent again; the state stays `retrying` until the store holds
+  another refresh token) or the code of a permanent refusal
+  (`permanent` when the endpoint gave no known code).
 
 ### Agent side
 
@@ -535,7 +545,10 @@ credenza: audit log unavailable` (fails closed).
 `refresh` events record the trigger (`request`, `background`,
 `maintenance`, `stale`), whether the refresh token rotated and the new
 expiry on allow, and `needs-login <code>`, `transient` or `rotate-write`
-on deny. `profile` events record `add`, `replace revoked=<n>` or `rm`.
+on deny. An allow with `result=discarded` in place of the expiry is a
+renewal that finished after its secret or profile was replaced: the
+access token is dropped, and a rotated refresh token is still saved.
+`profile` events record `add`, `replace revoked=<n>` or `rm`.
 
 ## Security model
 

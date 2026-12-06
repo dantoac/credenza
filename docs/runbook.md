@@ -190,8 +190,8 @@ Check, after the reboot:
 ```sh
 sudo adduser --disabled-password --comment "credenza" credenza
 echo 'set-option -g remain-on-exit on' | sudo -u credenza tee /home/credenza/.tmux.conf
-echo "$USER ALL=(credenza) NOPASSWD: /usr/local/bin/credenza" | sudo tee /etc/sudoers.d/20-credenza-owner
-sudo chmod 0440 /etc/sudoers.d/20-credenza-owner && sudo visudo -c
+echo "$USER ALL=(credenza) NOPASSWD: /usr/local/bin/credenza" > credenza-owner.sudoers
+sudo visudo -cf credenza-owner.sudoers && sudo install -o root -g root -m 0440 credenza-owner.sudoers /etc/sudoers.d/20-credenza-owner && rm credenza-owner.sudoers
 ```
 
 - Not `--disabled-login` or `--system`: both set the shell to
@@ -199,16 +199,23 @@ sudo chmod 0440 /etc/sudoers.d/20-credenza-owner && sudo visudo -c
 - `remain-on-exit` keeps credenza's tmux pane open after `serve` exits, so
   its last error line stays readable. tmux reads the file only when its
   server starts.
-- The sudoers line lets the admin account run `credenza`, and only
-  `credenza`, as `credenza` without a password, so an owner command can
-  take its input from the Mac over SSH
+- The sudoers line lets the admin account run `/usr/local/bin/credenza`
+  as `credenza` without a password, so an owner command can take its
+  input from the Mac over SSH
   (`ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope set laptop-dev' < laptop-dev.json`).
-  The admin account already has full `sudo`; this adds nothing it could
-  not do.
+  It is not a narrow rule: `credenza run -- <command>` executes any
+  command, and the owner verbs include `client approve`, so the line
+  equals running anything as `credenza`, every owner action included.
+  Where the admin account's `sudo` already asks for no password it adds
+  nothing; where it asks for one, this line removes that prompt for all
+  owner actions. Leave it out if you want the prompt, and run the owner
+  commands in an interactive `sudo -iu credenza` session instead.
+- The file is checked with `visudo -cf` before it is installed: a broken
+  file in `/etc/sudoers.d` can lock `sudo` out.
 
 Check: `getent passwd credenza` ends in `/bin/bash`;
 `sudo -u credenza cat /home/credenza/.tmux.conf` shows the line;
-`visudo -c` prints `parsed OK` for every file.
+`sudo visudo -c` prints `parsed OK` for every file.
 
 ## R5 USB stick (Pi, as admin; destroys the stick's contents)
 
@@ -397,12 +404,13 @@ On the laptop, with the binary of R6 installed:
 credenza enroll https://credenza-host.example.com:8443
 ```
 
-It prints, then waits up to 14 minutes 30 seconds:
+It prints, then waits:
 
 ```
 client key: AAAA-BBBB-CCCC-DDDD
 server key: EEEE-FFFF-GGGG-HHHH
 on the credenza host run: credenza client approve <name> AAAA-BBBB-CCCC-DDDD
+waiting up to 14m30s for the approval; compare the server key with the one approve shows
 ```
 
 On the Pi, while it waits:
@@ -553,7 +561,37 @@ user processes after logout by default; if the session still dies,
 
 Run it before R16's rulesets: with them in place, the two branch
 deletions below are refused and the branches stay until removed as R16
-describes. On the laptop, enrolled in R10:
+describes.
+
+**Prerequisite: git takes its GitHub credential from gh.** `credenza
+run` exports the token as `GH_TOKEN` and sets only proxy and CA
+variables for git; git does not read `GH_TOKEN`. Once on the laptop:
+
+```sh
+git config --global --add credential.https://github.com.helper ''
+git config --global --add credential.https://github.com.helper '!gh auth git-credential'
+git config --global --get-all credential.https://github.com.helper
+```
+
+The last line must print an empty line, then `!gh auth git-credential`,
+and nothing else. The empty value drops every helper configured before
+it for `github.com`, such as the keychain helper that Apple's git sets in
+its own configuration, so a stored GitHub password or token never goes
+into the proxy; then gh answers. Under `credenza run`, gh gives git the
+credenza token from `GH_TOKEN` (user `x-access-token`), which credenza
+swaps for the real secret. `gh auth setup-git` writes equivalent lines,
+with gh's full path. Outside `credenza run` gh gives its own login, if
+it has one; under `credenza run` with a scope that has no `GH_TOKEN` it
+would too, and credenza refuses it (`token`) without forwarding it.
+
+Without the prerequisite, git gets the proxy's `401` (`no-token`), then
+asks its other helpers (on macOS the keychain helper, which can send the
+user's own stored GitHub credential to credenza, refused as `token`) or
+the terminal: `Username for 'https://github.com':`, or with prompts off
+`fatal: could not read Username for 'https://github.com': terminal
+prompts disabled`. The audit log then shows only the `no-token` deny.
+
+On the laptop, enrolled in R10:
 
 ```sh
 credenza run -- gh api repos/example/app --jq .full_name
@@ -810,7 +848,7 @@ Check:
   branches and one all tags, each with "Restrict deletions" and "Block
   force pushes", and an empty bypass list (or only the user, with a
   machine account owning the PAT).
-- In a clone on the laptop:
+- In a clone on the laptop, with R12's git prerequisite:
   `credenza run -- git push origin HEAD:refs/heads/r16-check` succeeds,
   and then `credenza run -- git push origin --delete r16-check; echo "exit $?"`
   prints a non-zero exit. Remove `r16-check` as described above.
@@ -882,8 +920,10 @@ token is locked out.
    CA with credenza ca-cert`; `credenza run` fetches it at its next start.
    `chatgpt.com` is where Codex sends the access token; `openai.com`
    covers `auth.openai.com`, the refresh host the proxy intercepts.
-2. On the laptop, log in to Codex in a temporary home that nothing else
-   uses, and load it without writing the file anywhere else:
+2. On the Mac (the `ssh` step needs R3's SSH rule, which admits only the
+   Mac; a laptop that is another machine cannot run it), log in to Codex
+   in a temporary home that nothing else uses, and load it without
+   writing the file anywhere else:
 
    ```sh
    export CODEX_HOME=$(mktemp -d)
@@ -893,8 +933,9 @@ token is locked out.
    rm -rf "$CODEX_HOME" && unset CODEX_HOME
    ```
 
-   The `config.toml` line makes Codex save the login in
-   `$CODEX_HOME/auth.json`, not in the system keyring.
+   `file` is already Codex's default (codex-cli 0.174.0); the
+   `config.toml` line keeps the login in `$CODEX_HOME/auth.json`, not in
+   the system keyring, even if a default elsewhere says otherwise.
    `-import codex-auth` reads the `auth.json` from standard input, keeps
    its refresh token and its `account_id` (as public `meta`), and uses
    the profile `chatgpt-codex`. It prints `credenza: secret codex-chatgpt

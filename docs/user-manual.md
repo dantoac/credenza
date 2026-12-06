@@ -213,9 +213,10 @@ Run `credenza enroll https://credenza-host.example.com:8443`, with the credenza 
 client key: AAAA-BBBB-CCCC-DDDD
 server key: EEEE-FFFF-GGGG-HHHH
 on the credenza host run: credenza client approve <name> AAAA-BBBB-CCCC-DDDD
+waiting up to 14m30s for the approval; compare the server key with the one approve shows
 ```
 
-and waits up to 14 minutes 30 seconds for the owner. Leave it running.
+and waits for the owner. Leave it running.
 
 ### On the credenza host
 
@@ -274,6 +275,15 @@ What the agent sees:
 - `HTTPS_PROXY` pointing at credenza, and the variables that make common tools trust credenza's certificates: `NODE_EXTRA_CA_CERTS` (Claude Code and other Node.js tools), `SSL_CERT_FILE` (gh and other Go tools), `GIT_SSL_CAINFO` and `GIT_PROXY_SSL_CAINFO` (git), `CODEX_CA_CERTIFICATE` (Codex).
 - A request outside the scope is answered `credenza: denied (<reason>)`; see [Inside an agent](#inside-an-agent).
 - The tokens last at most 12 hours (`serve -max-self`) and are cancelled when the command ends. A long agent is started again after that.
+
+**git and GitHub.** git does not read `GH_TOKEN`. For `credenza run -- git ...` against GitHub, make git ask gh for its credential, once per machine:
+
+```sh
+git config --global --add credential.https://github.com.helper ''
+git config --global --add credential.https://github.com.helper '!gh auth git-credential'
+```
+
+The empty first value drops any helper configured before it for `github.com` (on macOS, the keychain helper of Apple's git), so a stored GitHub password never goes into the proxy. Under `credenza run`, gh then hands git the credenza token. Without it, git fails after credenza's `401` with `could not read Username for 'https://github.com'` or a username prompt, or sends your own stored credential, which credenza refuses (`token`). Details: [runbook.md](runbook.md), R12.
 
 If a grant lists a local login file of the tool and that file exists, `run` prints `credenza: note: <path> holds a local login; an agent started without credenza run would use it`: an agent started without `credenza run` would use your own login instead of credenza.
 
@@ -338,7 +348,7 @@ Run `credenza secret status`. One line per renewable secret: `NAME`, `PROFILE`, 
 |---|---|---|
 | `ok` | It has a valid access token. | None. |
 | `idle` | No access token yet (nothing used it since the start). | None; the first use renews it. |
-| `retrying` | The last renewal failed for a reason that may pass (network, server error). | Wait; it retries by itself. If it lasts, check the credenza host's network. |
+| `retrying` | The last renewal failed for a reason that may pass. `LAST-ERROR` says which: `transient` (network, server error), `rotate-write` (the new refresh token could not be saved) or `rotate-stale` (a renewal result was dropped; its refresh token is never sent again). | Wait; it retries by itself. If it lasts, check the credenza host's network and disk; for `rotate-stale`, load the login again with `-replace`. |
 | `needs-login` | The service refused the refresh token for good. | Load a new login with `-replace` (below). |
 
 ### After `needs-login`
