@@ -238,7 +238,7 @@ Options of `client approve` and `client set`:
 | `-accept c1,c2` | Clients whose tokens it may present (for proxy-only machines driven by a backend). |
 | `-scope-prefix p`, `-scope-secrets a,b` | With `scopes`: the prefix of its scope names and the secrets its scopes may use. |
 | `-host-prefix p` | With `hosts`: the prefix of the proxy-only clients it may create. |
-| `-yes` | `approve` only: do not ask; use it only after comparing the keys another way. |
+| `-yes` | `approve` (and `client rekey`) only: do not ask; use it only after comparing the keys another way. |
 
 <details>
 <summary>Technical Details</summary>
