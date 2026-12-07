@@ -566,6 +566,29 @@ func (h *harness) rawRequest(host, raw string) *http.Response {
 	return resp
 }
 
+// TestHandshakeLogPlainHTTPNotCounted: a plain HTTP request on the TLS
+// port is answered by Go with a 400 and must not be counted as a failed
+// TLS handshake.
+func TestHandshakeLogPlainHTTPNotCounted(t *testing.T) {
+	h := newHarness(t)
+	lg := handshakeLog{h: h.handler, next: log.New(h.errLog, "", 0)}
+	if _, err := lg.Write([]byte("http: TLS handshake error from 192.0.2.1:1: " + plainHTTPServer + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if lines := h.unauditedLines(); len(lines) != 0 {
+		t.Fatalf("plain HTTP request counted as a handshake: %q", lines)
+	}
+	if got := h.errLog.String(); strings.Contains(got, plainHTTPServer) {
+		t.Fatalf("plain HTTP request text logged: %q", got)
+	}
+	if _, err := lg.Write([]byte("http: TLS handshake error from 192.0.2.1:2: EOF\n")); err != nil {
+		t.Fatal(err)
+	}
+	if lines := h.unauditedLines(); len(lines) != 1 || !strings.Contains(lines[0], "tls-handshake 1") {
+		t.Fatalf("failed handshake not counted: %q", lines)
+	}
+}
+
 func (h *harness) unauditedLines() []string {
 	var out []string
 	for line := range strings.SplitSeq(h.errLog.String(), "\n") {

@@ -133,12 +133,22 @@ type handshakeLog struct {
 
 func (w handshakeLog) Write(p []byte) (int, error) {
 	if strings.HasPrefix(string(p), "http: TLS handshake error") {
+		if strings.Contains(string(p), plainHTTPServer) {
+			// Go answers a plain HTTP request on the TLS port with a
+			// 400. That is the client using the wrong scheme, not a
+			// failed handshake, so it is neither logged nor counted.
+			return len(p), nil
+		}
 		w.h.count(reasonHandshake)
 		return len(p), nil
 	}
 	w.next.Print(string(p))
 	return len(p), nil
 }
+
+// plainHTTPServer is the net/http text of a plain HTTP request sent to
+// a TLS listener.
+const plainHTTPServer = "client sent an HTTP request to an HTTPS server"
 
 // dropLine is the ErrorLog text of a response header dropped because it
 // carried a credential; the header's name is remote text and is not logged.
