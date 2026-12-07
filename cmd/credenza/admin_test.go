@@ -219,7 +219,7 @@ func parseCert(t *testing.T, out string) *x509.Certificate {
 func TestCAInitAndCert(t *testing.T) {
 	dir := initStore(t)
 	f := credenza(t, 0, []string{pass}, "ca", "init", "-dir", dir, "-domains", "example.com,api.example.com")
-	if !strings.Contains(f.errb.String(), "credenza: CA created; export it with credenza ca-cert and rebuild every image") {
+	if !strings.Contains(f.errb.String(), "credenza: CA created; clients fetch it from credenza serve") {
 		t.Fatalf("stderr %q", f.errb)
 	}
 	first := credenza(t, 0, []string{pass}, "ca-cert", "-dir", dir).out.String()

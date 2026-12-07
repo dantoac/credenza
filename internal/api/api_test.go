@@ -55,6 +55,16 @@ func (fakeCA) CheckHost(string) error                     { return nil }
 func (fakeCA) CertPEM() []byte                            { return []byte("EXAMPLE-CA-PEM\n") }
 func (fakeCA) AddDomain(string, func([]byte) error) error { return nil }
 
+// uncoveredCA refuses every host outside its name constraints, as the
+// real CA does for a host the owner never added.
+type uncoveredCA struct{ fakeCA }
+
+func (uncoveredCA) CheckHost(host string) error {
+	return fmt.Errorf("CA cannot serve %s: %w", host, x509.CertificateInvalidError{
+		Reason: x509.CANotAuthorizedForThisName, Detail: fmt.Sprintf("DNS name %q is not permitted by any constraint", host),
+	})
+}
+
 // syncBuffer is a log sink safe for the server's goroutines.
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -443,6 +453,32 @@ func TestUnauthConnLimit(t *testing.T) {
 	}
 }
 
+// TestNetworkTLSHandshakeErrorFiltered: a failed handshake carrying a
+// peer ALPN name is logged as one fixed line, never with that text.
+func TestNetworkTLSHandshakeErrorFiltered(t *testing.T) {
+	e := newTestEnv(t, nil)
+	const canary = "canary-alpn"
+	raw, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	c := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{canary}})
+	if err := c.Handshake(); err == nil {
+		t.Fatal("handshake with an unsupported ALPN protocol succeeded")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(e.logs.String(), "credenza: api: TLS handshake failed") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no filtered handshake line in %q", e.logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(e.logs.String(), canary) {
+		t.Fatalf("log carries the peer's ALPN text: %q", e.logs.String())
+	}
+}
+
 // keepAlive sends a signed GET /v1/self on a raw TLS connection and
 // returns the connection, still open.
 func (e *testEnv) keepAlive(t *testing.T, key ed25519.PrivateKey) (*tls.Conn, *bufio.Reader) {
@@ -757,6 +793,19 @@ func TestLeaseLifecycle(t *testing.T) {
 	}
 	if code, out = e.do(t, key, "POST", "/v1/leases", `{"scope":`); code != http.StatusBadRequest {
 		t.Fatalf("bad json: %d %s, want 400", code, out)
+	}
+}
+
+func TestMintUncoveredHost(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.svc.CA = uncoveredCA{}
+	key := e.approve(t, "laptop", laptopSpec)
+	code, out := e.do(t, key, "POST", "/v1/leases", map[string]any{})
+	if code != http.StatusBadRequest {
+		t.Fatalf("mint with an uncovered host: %d %s, want 400", code, out)
+	}
+	if want := "host api.example.com is not covered by the CA; run: credenza ca add-domain api.example.com"; !strings.Contains(string(out), want) {
+		t.Fatalf("mint answer %s, want the add-domain hint %q", out, want)
 	}
 }
 

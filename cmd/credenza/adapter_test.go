@@ -350,6 +350,43 @@ func TestCodexEntryStatError(t *testing.T) {
 	assertLink(t, filepath.Join(ch, "history.jsonl"), filepath.Join(src, "history.jsonl"))
 }
 
+// TestCodexHomeStatError: a Codex home that cannot be read (a loop or a
+// dangling link) is skipped with one note, and nothing is linked.
+func TestCodexHomeStatError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T, src string)
+	}{
+		{"link loop", func(t *testing.T, src string) {
+			if err := os.Symlink(src, src); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dangling link", func(t *testing.T, src string) {
+			if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), src); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			src := filepath.Join(home, ".codex")
+			tc.make(t, src)
+			dir, _, _, notes, err := prepareCodexNotes(t, codexToken(map[string]string{"account_id": adapterAccount}), time.Now(), map[string]string{"CODEX_HOME": src}, home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"cannot read the Codex home; not linked"}; !slices.Equal(notes, want) {
+				t.Fatalf("notes %q, want %q", notes, want)
+			}
+			ch := filepath.Join(dir, "codex-home")
+			for _, n := range codexLinked {
+				assertNotExist(t, filepath.Join(ch, n))
+			}
+		})
+	}
+}
+
 func TestCodexMissingAccountID(t *testing.T) {
 	for _, meta := range []map[string]string{nil, {"plan_type": "plus"}, {"account_id": ""}} {
 		dir, set, unset, err := prepareCodex(t, codexToken(meta), time.Now(), nil, t.TempDir())

@@ -1396,3 +1396,173 @@ func TestCloseWaitsForRotation(t *testing.T) {
 	}
 	m.Close() // a second Close returns at once
 }
+
+// TestCloseWritesHeldRotation: a rotation whose write failed before Close
+// is written once during Close, with the held old/new pair, and no
+// Exchange runs again.
+func TestCloseWritesHeldRotation(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(_ int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full")}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token after a failed rotate write = %v, want ErrUnavailable", err)
+	}
+	e.mu.Lock()
+	before := len(e.rotations)
+	e.mu.Unlock()
+	if before != 1 {
+		t.Fatalf("rotations before Close = %d, want 1", before)
+	}
+	m.Close()
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	e.mu.Lock()
+	rotations := append([][3]string(nil), e.rotations...)
+	e.mu.Unlock()
+	if len(rotations) != 2 || rotations[1] != want {
+		t.Fatalf("rotations = %v, want one write during Close with %v", rotations, want)
+	}
+	if n := e.calls(); n != 1 {
+		t.Fatalf("Exchange calls = %d, want 1", n)
+	}
+	if st := status(t, m); st.State != "ok" {
+		t.Fatalf("State after the final write = %q, want ok", st.State)
+	}
+}
+
+// TestCloseSkipsDiscardedHeldRotation: a rotation discarded by a profile
+// replacement is not written by Close, while another held rotation of the
+// same Manager is written once.
+func TestCloseSkipsDiscardedHeldRotation(t *testing.T) {
+	const discarded = "example-discarded"
+	e := newEnv()
+	e.mu.Lock()
+	e.secrets[discarded] = Entry{RefreshToken: "EXAMPLE-REFRESH-D1", Profile: testProfile()}
+	e.mu.Unlock()
+	e.exchange = func(_ int, refresh string, now time.Time) (Result, error) {
+		switch refresh {
+		case "EXAMPLE-REFRESH-1":
+			return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+		case "EXAMPLE-REFRESH-D1":
+			return Result{AccessToken: "EXAMPLE-ACCESS-D1", RefreshToken: "EXAMPLE-REFRESH-D2", Expires: now.Add(time.Hour)}, nil
+		}
+		return Result{}, fmt.Errorf("unexpected refresh token")
+	}
+	e.rotateErr = []error{errors.New("disk full"), errors.New("disk full")}
+	m := New(e.config())
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token of %s = %v, want ErrUnavailable", secretName, err)
+	}
+	if _, err := m.Token(context.Background(), discarded); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Token of %s = %v, want ErrUnavailable", discarded, err)
+	}
+	// The owner loads another login for the discarded secret before Close.
+	e.mu.Lock()
+	en := e.secrets[discarded]
+	en.RefreshToken = "EXAMPLE-REFRESH-D9"
+	e.secrets[discarded] = en
+	e.mu.Unlock()
+	m.Forget(discarded)
+	e.mu.Lock()
+	before := len(e.rotations)
+	e.mu.Unlock()
+	m.Close()
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	e.mu.Lock()
+	rotations := append([][3]string(nil), e.rotations...)
+	e.mu.Unlock()
+	if len(rotations) != before+1 || rotations[before] != want {
+		t.Fatalf("rotations = %v, want the held write of %s after the two failed writes", rotations, secretName)
+	}
+	for _, r := range rotations[before:] {
+		if r[0] == discarded {
+			t.Fatalf("Close wrote a rotation of the discarded profile: %v", rotations)
+		}
+	}
+}
+
+// TestCloseWritesHeldAfterActiveFlightOnce: Close waits for a retry flight
+// that fails its write, then writes the remaining held rotation once. A
+// second Close does not write it again.
+func TestCloseWritesHeldAfterActiveFlightOnce(t *testing.T) {
+	e := newEnv()
+	e.exchange = func(_ int, _ string, now time.Time) (Result, error) {
+		return Result{AccessToken: "EXAMPLE-ACCESS-1", RefreshToken: "EXAMPLE-REFRESH-2", Expires: now.Add(time.Hour)}, nil
+	}
+	e.rotateErr = []error{errors.New("disk full"), errors.New("disk full")}
+	cfg := e.config()
+	rotate := cfg.Rotate
+	var calls atomic.Int64
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cfg.Rotate = func(name, old, new string) error {
+		if calls.Add(1) == 2 {
+			close(entered)
+			<-release
+		}
+		return rotate(name, old, new)
+	}
+	m := New(cfg)
+	if _, err := m.Token(context.Background(), secretName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("first Token = %v, want ErrUnavailable", err)
+	}
+	e.advance(minWait)
+	retry := make(chan error, 1)
+	go func() {
+		_, err := m.Token(context.Background(), secretName)
+		retry <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry write never started")
+	}
+	closed := make(chan struct{})
+	go func() {
+		m.Close()
+		close(closed)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !m.closing() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close never began")
+		}
+		runtime.Gosched()
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the retry flight was held")
+	default:
+	}
+	e.mu.Lock()
+	before := len(e.rotations)
+	e.mu.Unlock()
+	if before != 1 {
+		t.Fatalf("rotations before the retry wrote = %d, want 1", before)
+	}
+	close(release)
+	if err := <-retry; !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("retry Token = %v, want ErrUnavailable", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the retry flight")
+	}
+	want := [3]string{secretName, "EXAMPLE-REFRESH-1", "EXAMPLE-REFRESH-2"}
+	e.mu.Lock()
+	rotations := append([][3]string(nil), e.rotations...)
+	e.mu.Unlock()
+	if len(rotations) != 3 || rotations[2] != want {
+		t.Fatalf("rotations = %v, want exactly one final write with %v", rotations, want)
+	}
+	m.Close()
+	e.mu.Lock()
+	again := len(e.rotations)
+	e.mu.Unlock()
+	if again != 3 {
+		t.Fatalf("rotations after a second Close = %d, want 3", again)
+	}
+}

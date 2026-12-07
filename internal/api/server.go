@@ -86,6 +86,9 @@ func New(cfg Config) *Server {
 	if cfg.MaxPerClient <= 0 {
 		cfg.MaxPerClient = defaultMaxPerClient
 	}
+	if cfg.ErrorLog == nil {
+		cfg.ErrorLog = log.Default()
+	}
 	s := &Server{
 		cfg:           cfg,
 		svc:           cfg.Service,
@@ -97,6 +100,7 @@ func New(cfg Config) *Server {
 		slots:         newClientSlots(cfg.MaxPerClient),
 	}
 	s.network = s.httpServer(s.networkRoutes())
+	s.network.ErrorLog = log.New(handshakeErrorLog{next: cfg.ErrorLog}, "", 0)
 	s.network.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		if tc, ok := c.(*tls.Conn); ok {
 			if t, ok := tc.NetConn().(*trackedConn); ok {

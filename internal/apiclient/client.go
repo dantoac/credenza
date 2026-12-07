@@ -79,6 +79,19 @@ func (e *UnreachableError) Error() string {
 	return "credenza at " + e.URL + " does not answer; it may be locked or stopped. On the credenza host: " + e.Hint
 }
 
+// BadAnswerError reports a 2xx answer whose body is not the expected
+// JSON: the server answered, so this is not a transport failure.
+type BadAnswerError struct {
+	URL string
+	Err error
+}
+
+func (e *BadAnswerError) Error() string {
+	return fmt.Sprintf("credenza at %s: answer is not the expected JSON", e.URL)
+}
+
+func (e *BadAnswerError) Unwrap() error { return e.Err }
+
 // Client sends signed requests to one credenza.
 type Client struct {
 	cfg      *Config
@@ -148,9 +161,9 @@ func (c *Client) hint() string {
 // client's configuration. It keeps asking through the pending and the
 // busy answer and through network failures (a dropped connection, a
 // timeout, a credenza restarting), and returns at once any other error
-// answer, a changed server key and an approval that is not valid. A
-// non-nil failing is called once, at the first network failure, with a
-// short cause that holds no secret. When ctx ends first it returns a
+// answer, a changed server key, a 2xx answer that does not decode and an
+// approval that is not valid. A non-nil failing is called once, at the
+// first network failure, with a short cause that holds no secret. When ctx ends first it returns a
 // *WaitEndedError, which matches ctx's error and carries the network
 // failure of the last attempt if that one failed.
 func (c *Client) WaitApproved(ctx context.Context, every time.Duration, failing func(cause string)) error {
@@ -170,6 +183,7 @@ func (c *Client) WaitApproved(ctx context.Context, every time.Duration, failing 
 		}
 		err := c.Do(ctx, "GET", "/v1/self", nil, &self)
 		var apiErr *APIError
+		var bad *BadAnswerError
 		switch {
 		case err == nil:
 			if err := checkApproval(self.Name, self.ProxySecret, self.ProxyPort); err != nil {
@@ -186,6 +200,8 @@ func (c *Client) WaitApproved(ctx context.Context, every time.Duration, failing 
 			}
 			last = nil
 		case errors.Is(err, ErrServerKeyChanged):
+			return err
+		case errors.As(err, &bad):
 			return err
 		case ctx.Err() != nil:
 			return waitEnded(ctx, last)
@@ -406,7 +422,7 @@ func send(hc *http.Client, req *http.Request, base, hint string, out any) (*tls.
 		return resp.TLS, nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return nil, fmt.Errorf("credenza at %s: answer is not the expected JSON: %v", base, err)
+		return nil, &BadAnswerError{URL: base, Err: err}
 	}
 	return resp.TLS, nil
 }

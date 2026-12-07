@@ -339,8 +339,8 @@ func (s *Service) checkHosts(grants []policy.Grant) error {
 				continue
 			}
 			checked[r.Host] = true
-			if err := s.CA.CheckHost(r.Host); err != nil {
-				return fmt.Errorf("host %q not permitted by the CA: %v", r.Host, err)
+			if err := s.checkCovered(r.Host); err != nil {
+				return err
 			}
 		}
 	}

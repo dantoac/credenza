@@ -10,7 +10,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"log"
 	"math/big"
+	"strings"
 	"time"
 )
 
@@ -47,6 +49,21 @@ func Certificate(key ed25519.PrivateKey, now time.Time) (tls.Certificate, error)
 		return tls.Certificate{}, fmt.Errorf("credenza: certificate: %w", err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, nil
+}
+
+// handshakeErrorLog filters a failed TLS handshake from the network
+// server's log: the error may quote the protocol names the peer offered.
+// It is the API counterpart of the proxy's handshakeLog; the API keeps a
+// fixed line instead of counting a deny.
+type handshakeErrorLog struct{ next *log.Logger }
+
+func (w handshakeErrorLog) Write(p []byte) (int, error) {
+	if strings.HasPrefix(string(p), "http: TLS handshake error") {
+		w.next.Print("credenza: api: TLS handshake failed")
+		return len(p), nil
+	}
+	w.next.Print(string(p))
+	return len(p), nil
 }
 
 // tlsConfig is the network listener's TLS configuration: TLS 1.3 only,
