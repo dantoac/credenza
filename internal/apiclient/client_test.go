@@ -399,6 +399,7 @@ type enrollServer struct {
 	busy     int            // answers 503 to the next busy polls
 	drops    int            // closes the connection of the next drops polls
 	refuse   int            // answers every poll with this status, not pending
+	bad      bool           // answers an approved poll with undecodable JSON
 	self     map[string]any // members that replace those of the approval
 	polls    int
 	dropped  int
@@ -450,6 +451,10 @@ func newEnrollServer(t *testing.T) *enrollServer {
 			}
 			if !e.approved {
 				writeJSON(w, http.StatusForbidden, map[string]any{"pending": true, "error": "credenza: enrollment pending the owner's approval"})
+				return
+			}
+			if e.bad {
+				io.WriteString(w, "{")
 				return
 			}
 			self := map[string]any{
@@ -596,6 +601,37 @@ func TestWaitApprovedSurvivesDroppedConnection(t *testing.T) {
 	}
 	if want := "context canceled; last attempt: " + ended.Last.Error(); err.Error() != want {
 		t.Fatalf("WaitApproved = %q, want %q", err, want)
+	}
+}
+
+// TestWaitApprovedBadAnswer: a 2xx answer that does not decode ends the
+// wait as a bad answer, not as a network failure to keep waiting on.
+func TestWaitApprovedBadAnswer(t *testing.T) {
+	e := newEnrollServer(t)
+	cfg, _, _, err := Enroll(context.Background(), e.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.approved, e.bad = true, true
+	e.mu.Unlock()
+	notes := 0
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err = c.WaitApproved(ctx, time.Millisecond, func(string) { notes++ })
+	var bad *BadAnswerError
+	if !errors.As(err, &bad) {
+		t.Fatalf("WaitApproved = %v, want *BadAnswerError", err)
+	}
+	if notes != 0 {
+		t.Fatalf("bad answer reported as a network failure %d times", notes)
+	}
+	if cfg.Name != "" || cfg.ProxySecret != "" {
+		t.Fatalf("bad answer filled the config: %+v", cfg)
 	}
 }
 

@@ -6,10 +6,15 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dantoac/credenza/internal/api"
 	"github.com/dantoac/credenza/internal/apiclient"
 	"github.com/dantoac/credenza/internal/service"
 	"github.com/dantoac/credenza/internal/sign"
@@ -338,6 +344,44 @@ func TestEnrollDirSyncWarning(t *testing.T) {
 	if _, err := apiclient.LoadConfig(path); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestEnrollBadAnswer: a 2xx answer that does not decode ends enroll
+// with the bad answer, not with the misleading cannot-reach note.
+func TestEnrollBadAnswer(t *testing.T) {
+	old := enrollTimeout
+	enrollTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { enrollTimeout = old })
+	_, identity, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := api.Certificate(identity, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := sign.Fingerprint(identity.Public().(ed25519.PublicKey))
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/enroll":
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprintf(w, `{"server":%q}`, fp)
+		case "/v1/self":
+			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, "{")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	path := filepath.Join(privateDir(t), "client.json")
+	f := credenza(t, 1, nil, "enroll", "-config", path, srv.URL)
+	if got := f.errb.String(); strings.Contains(got, "cannot reach") || !strings.Contains(got, "answer is not the expected JSON") {
+		t.Fatalf("stderr %q, want the bad answer and no cannot-reach note", got)
+	}
+	assertNotExist(t, path)
 }
 
 // TestEnrollNotesUnreachable: when the credenza stops during the wait,
