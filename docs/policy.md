@@ -299,8 +299,12 @@ secret name rule; built-in names are reserved. Decoding is strict.
 
 ## Reasons
 
-Each audit line has a `reason`. The proxy answers a refused request with
-`credenza: denied (<reason>)` and the status in the table.
+Denied lines carry a `reason`; it is omitted when empty, as on an
+allowed `proxy` line. The proxy answers a refused request with
+`credenza: denied (<reason>)` and the status in the table, except the
+407 `client` answer (`credenza: proxy authentication required`), the
+`needs-login` and `refresh` 503 bodies, which name the secret, and
+`tls`, which gets no answer.
 
 **At `CONNECT`**
 

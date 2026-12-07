@@ -85,7 +85,7 @@ Agents send their requests to credenza instead of directly to GitHub or to the L
 1. List the domains your secrets will be sent to, for example `github.com`. A domain covers its subdomains: `github.com` covers `api.github.com`.
 2. Run `credenza ca init -domains github.com` (commas between domains, no spaces) and type the passphrase.
 
-credenza prints `credenza: CA created; export it with credenza ca-cert and rebuild every image`. With `credenza run` you install nothing: it fetches the CA itself.
+credenza prints `credenza: CA created; clients fetch it from credenza serve`. With `credenza run` you install nothing: it fetches the CA itself.
 
 Options of `credenza ca init`:
 
@@ -152,7 +152,7 @@ credenza prints `credenza: secret github-app saved`. The secret is in use at onc
 |---|---|
 | `-host h1,h2` | Required. The hosts the secret may be sent to. Each must be inside the CA's domains. |
 | `-header <name>` | `Authorization` (default), `X-Api-Key` or `X-Auth-Key`: the header the agent's tool puts its credential in. |
-| `-deny-path p1,p2` | Paths the secret is never sent to, such as an API's key-management path. Each covers its whole subtree, in any letter case. |
+| `-deny-path p1,p2` | Paths the secret is never sent to, such as an API's key-management path. Each covers the path itself, its trailing-slash form and its subtree, without regard to case. |
 | `-replace` | Replace an existing secret. |
 
 If a host is outside the CA, credenza prints the command that fixes it: `credenza: host <host> is not covered by the CA; run: credenza ca add-domain <host>`.
@@ -418,7 +418,7 @@ Find the line credenza printed in the tables below. Parts written `<like this>` 
 | `credenza: flags go before the arguments; usage: ...` | A flag was typed after a name. | Move the flag before the name. |
 | `credenza: unknown flag or bad flag value; usage: ...` | A flag does not exist or its value is wrong. | Compare with the form shown after `usage:`. |
 | `credenza: wrong passphrase or corrupted store` | The passphrase did not open the store. | Type it again. If it is certainly right, restore a backup ([runbook.md](runbook.md), R17). |
-| `credenza: store is locked by another credenza process; retry` | Another command is changing the store right now. | Run the command again. |
+| `credenza: store <path> is locked by another credenza process` | Another command is changing the store right now. | Run the command again. |
 | `credenza: host <host> is not covered by the CA; run: credenza ca add-domain <host>` | A secret or profile names a host outside the CA. | Run the command it names, then repeat. |
 | `credenza: conflict: secret "<name>" exists; use replace to overwrite it` | A secret with this name exists. | Add `-replace`. |
 | `credenza: conflict: secret "<name>" is used by scope "<scope>"` | `secret rm` of a secret in use. | Remove it from the scope first. |

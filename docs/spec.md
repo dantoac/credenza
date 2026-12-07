@@ -124,7 +124,8 @@ but not `/administrator`. A request on a deny path is refused with reason
 
 A forwarded request carries the token in exactly one header, the one the
 secret is bound to. A token in another header (`header`), the same token
-also in another header, the path or the query (`token-elsewhere`), or a
+also in a second credential header (`token`), the token in any other
+header value, in the path or in the query (`token-elsewhere`), or a
 query that does not decode (`bad-query`) is refused. The only exception
 is the intercepted agent refresh of a renewable secret, which is never
 forwarded (see "Renewable secrets").
@@ -450,7 +451,8 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
 - **Adapters** in `credenza run`, one per tool, prepare what the tool
   reads to log in. The adapter is chosen by the secret's profile and the
   command's base name; with no adapter the token is exported as a
-  variable. A scope with two secrets for one adapter is refused.
+  variable. A lease with two secrets for one adapter is refused when
+  `credenza run` prepares it; `scope set` accepts it.
 - **`codex-chatgpt`** (profile `chatgpt-codex`, command `codex`): makes a
   temporary `CODEX_HOME` (0700) whose `auth.json` has `auth_mode`
   `chatgpt`, the credenza token as both access and refresh token, an
@@ -468,10 +470,14 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
   user's Codex `config.toml`, which the adapter links, may make Codex
   ignore the adapter's `auth.json` or save the credenza token in the
   operating system's keyring. Use the file store with `credenza run`.
-- **Agent refresh, intercepted.** For every client that may present a
-  token of a secret whose profile has `agent_refresh`, the `token_url`
-  host is intercepted (even when no scope allows it, and before direct
-  pass-through is considered), and nothing on it is ever forwarded:
+- **Agent refresh, intercepted.** For every client listed as a presenter
+  in a live lease of a secret whose profile has `agent_refresh`, the
+  `token_url` host is intercepted (even when no scope allows it, and
+  before direct pass-through is considered), and nothing on it is ever
+  forwarded. Interception reads the lease's presenter list, without the
+  client's `-accept` list: a presenter that does not accept the owner
+  still gets the host intercepted while the lease lives, which is
+  intended and fails closed.
   - `POST` on the exact clean `agent_refresh_path`, with `stub`: the proxy
     reads at most 16 KiB of the body, takes `refresh_token` from it (JSON
     or form, as the profile's `encoding`), and answers `200` with
@@ -499,8 +505,8 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
 
 ## Store, backup and unlock
 
-- One encrypted file, `<dir>/store.enc`, magic `CRZS`, format 3: secrets,
-  profiles, scopes, clients, the server's Ed25519 identity key, the
+- One encrypted file, `<dir>/store.enc`, magic `CRZS`, format version 1:
+  secrets, profiles, scopes, clients, the server's Ed25519 identity key, the
   credenza CA and the proxy CA. AES-256-GCM with a key derived by
   PBKDF2-HMAC-SHA256 (600 000 iterations).
 - `credenza init` creates the empty store and the identity key.
@@ -510,9 +516,10 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
   `<dir>/backup/store-<UTC time>.enc` (0600), keeping the newest
   `-backup-keep` (30 by default). Rotation writes make no copy.
 - The owner verbs need a running `serve` (they use the admin socket),
-  except four that work on the store file itself: `init` (no store yet),
-  and `passwd`, `ca init` and `migrate`, which refuse to run while
-  `serve` does.
+  except five that work on the store file itself: `init` (no store yet);
+  `passwd`, `ca init` and `migrate`, which refuse to run while `serve`
+  does; and `ca-cert`, which prefers a running `serve` and its live CA,
+  and otherwise reads the store with the passphrase.
 - `serve` asks for the passphrase at every start (three attempts) and
   keeps it in memory to save changes. Core dumps are disabled
   (`RLIMIT_CORE=0`; `PR_SET_DUMPABLE=0` on Linux). After a reboot

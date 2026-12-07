@@ -291,7 +291,7 @@ exit
   (R8, R18). `-name <cn>` sets the certificate's common name, `credenza
   CA` by default (1 to 64 characters, no control characters, no leading
   or trailing space). It prints
-  `credenza: CA created; export it with credenza ca-cert and rebuild every image`.
+  `credenza: CA created; clients fetch it from credenza serve`.
   With `credenza run` there is nothing to install: `run` fetches the CA
   from the API.
 
@@ -316,8 +316,9 @@ exit
 - `secret add` asks `secret value: ` without echo. It refuses an empty
   value, a control character and leading or trailing spaces. `-header`
   is `Authorization` (default), `X-Api-Key` or `X-Auth-Key`;
-  `-deny-path` lists paths the secret is never sent to (each covers its
-  subtree, any case). It prints `credenza: secret github-app saved`.
+  `-deny-path` lists paths the secret is never sent to (each covers the
+  path itself, its trailing-slash form and its subtree, without regard to
+  case). It prints `credenza: secret github-app saved`.
 - A host outside the CA fails with
   `credenza: host <host> is not covered by the CA; run: credenza ca add-domain <host>`;
   run that command (it reissues the CA live, with the same key) and add
@@ -970,8 +971,9 @@ token is locked out.
 Check, on the Pi: `credenza secret status` prints a `codex-chatgpt` line
 with `PROFILE` `chatgpt-codex` and, after the first Codex request, `STATE`
 `ok`, an `EXPIRES` time and a `LAST-REFRESH` time. The audit log has
-`refresh` lines (`trigger=request rotated=yes|no expires=...`), never a
-token.
+`refresh` lines (`trigger=request rotated=yes|no expires=...`, or
+`trigger=<trigger> rotated=yes|no result=discarded` when a renewal
+finished after its secret or profile was replaced), never a token.
 
 **`needs-login`.** When the token endpoint refuses the refresh token for
 good (it was revoked, expired, or used by another installation),
