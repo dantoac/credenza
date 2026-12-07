@@ -71,7 +71,17 @@ func (codexChatGPT) prepare(dir string, tok issued, now time.Time, getenv func(s
 // missing session directory or history is made first; an entry that
 // cannot be checked or made is skipped with a note naming it.
 func linkCodexHome(src, ch string, note func(string)) error {
-	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
+	fi, err := os.Stat(src)
+	if err != nil {
+		// A missing home is normal. A dangling link, a loop or an
+		// unreadable home is not: every entry is skipped, so say so.
+		if _, lerr := os.Lstat(src); errors.Is(err, fs.ErrNotExist) && errors.Is(lerr, fs.ErrNotExist) {
+			return nil
+		}
+		note("cannot read the Codex home; not linked")
+		return nil
+	}
+	if !fi.IsDir() {
 		return nil
 	}
 	for _, n := range codexLinked {
