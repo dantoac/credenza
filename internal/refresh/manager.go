@@ -140,8 +140,9 @@ type Manager struct {
 	cfg     Config
 	started time.Time
 
-	mu     sync.Mutex
-	states map[string]*secretState
+	mu      sync.Mutex
+	closeMu sync.Mutex // serializes Close, so a held rotation is written once
+	states  map[string]*secretState
 	// closed is set by Close: no renewal starts after it. Changed only
 	// with mu held.
 	closed bool
@@ -550,21 +551,65 @@ func (m *Manager) start(name string, st *secretState, e Entry, trigger string) *
 }
 
 // Close stops new renewals and waits for the ones in progress to finish:
-// their Exchange, their Rotate and their audit event. Call it when serve
-// stops, before the audit log closes, so a refresh token the endpoint has
-// seen is not lost with its rotation unwritten. Callers need not have
+// their Exchange, their Rotate and their audit event. It then writes
+// every held rotation whose renewal has ended, so a refresh token the
+// endpoint has seen is not lost with its rotation unwritten. Call it when
+// serve stops, before the audit log closes. Callers need not have
 // returned: a request still running may call Token during or after
-// Close. The wait is bounded by the Exchange timeout plus one Rotate.
-// After Close, Token and Status keep working: a Token that finds a
-// renewal in progress waits for it and gets its result, a Token that
-// would start a renewal returns ErrUnavailable, and the background pass
-// starts none. Calling Close again returns once the renewals in progress
-// are done.
+// Close. The wait is bounded by the Exchange timeout plus one Rotate for
+// an in-progress renewal, and one Rotate for each held rotation written
+// at the end. After Close, Token and Status keep working: a Token that
+// finds a renewal in progress waits for it and gets its result, a Token
+// that would start a renewal returns ErrUnavailable, and the background
+// pass starts none. Calling Close again returns once the renewals in
+// progress and the final writes are done.
 func (m *Manager) Close() {
+	m.closeMu.Lock()
+	defer m.closeMu.Unlock()
 	m.mu.Lock()
 	m.closed = true
 	m.mu.Unlock()
 	m.flights.Wait()
+	m.flushHeld()
+}
+
+// flushHeld writes, one at a time, every rotation held by a state whose
+// renewal has ended. Close has already waited for the flights and set
+// closed, so no new renewal starts; a state is claimed as a flight so a
+// waiting Token sees the write. The outcome goes through apply, as the
+// retry path does: a result from a replaced profile is stored but its
+// access token is not published, and a failed write is logged.
+func (m *Manager) flushHeld() {
+	type pending struct {
+		name string
+		st   *secretState
+		e    Entry
+	}
+	m.mu.Lock()
+	var todo []pending
+	for name, st := range m.states {
+		if st.held == nil || st.flight != nil || st.detached {
+			continue
+		}
+		e, ok := m.entry(name)
+		if !ok {
+			continue
+		}
+		todo = append(todo, pending{name: name, st: st, e: e})
+	}
+	m.mu.Unlock()
+	for _, p := range todo {
+		m.mu.Lock()
+		if p.st.detached || p.st.held == nil || p.st.flight != nil || m.states[p.name] != p.st {
+			m.mu.Unlock()
+			continue
+		}
+		f := &flight{done: make(chan struct{})}
+		p.st.flight = f
+		j := job{name: p.name, refresh: p.st.refresh, trigger: "shutdown", profile: p.e.Profile, held: p.st.held, gen: p.st.gen}
+		m.mu.Unlock()
+		m.renew(p.st, f, j)
+	}
 }
 
 // closing reports whether Close has been called; tests read it.
