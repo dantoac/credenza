@@ -659,7 +659,7 @@ func (c *cli) caInit(args []string, syntax string) int {
 	if err != nil {
 		return c.fail(err)
 	}
-	return c.done("CA created; export it with credenza ca-cert and rebuild every image")
+	return c.done("CA created; clients fetch it from credenza serve")
 }
 
 // parseDomains splits a -domains value. ca.New checks neither DNS syntax
