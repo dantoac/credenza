@@ -149,9 +149,9 @@ func TestSecretAddRefreshFromPipe(t *testing.T) {
 			{"-meta", "tenant=example", "-host", "api.example.com", "x"},                                                       // meta on a static secret
 			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant", "-host", "api.example.com", "x"},              // no '='
 			{"-type", "refresh", "-profile", "example-oauth", "-meta", "a=1", "-meta", "a=2", "-host", "api.example.com", "x"}, // duplicate key
-			{"-type", "refresh", "-profile", "Bad Profile", "-host", "api.example.com", "x"},
-			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant=", "-host", "api.example.com", "x"},      // empty meta value
-			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant=a\x01", "-host", "api.example.com", "x"}, // not printable                                   // bad profile name
+			{"-type", "refresh", "-profile", "Bad Profile", "-host", "api.example.com", "x"},                                   // bad profile name
+			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant=", "-host", "api.example.com", "x"},             // empty meta value
+			{"-type", "refresh", "-profile", "example-oauth", "-meta", "tenant=a\x01", "-host", "api.example.com", "x"},        // not printable
 		} {
 			args = append([]string{"secret", "add", "-dir", dir}, args...)
 			f := credenzaIn(t, 2, refreshFirst+"\n", args...)
