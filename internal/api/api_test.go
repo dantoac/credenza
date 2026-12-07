@@ -443,6 +443,32 @@ func TestUnauthConnLimit(t *testing.T) {
 	}
 }
 
+// TestNetworkTLSHandshakeErrorFiltered: a failed handshake carrying a
+// peer ALPN name is logged as one fixed line, never with that text.
+func TestNetworkTLSHandshakeErrorFiltered(t *testing.T) {
+	e := newTestEnv(t, nil)
+	const canary = "canary-alpn"
+	raw, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	c := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{canary}})
+	if err := c.Handshake(); err == nil {
+		t.Fatal("handshake with an unsupported ALPN protocol succeeded")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(e.logs.String(), "credenza: api: TLS handshake failed") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no filtered handshake line in %q", e.logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(e.logs.String(), canary) {
+		t.Fatalf("log carries the peer's ALPN text: %q", e.logs.String())
+	}
+}
+
 // keepAlive sends a signed GET /v1/self on a raw TLS connection and
 // returns the connection, still open.
 func (e *testEnv) keepAlive(t *testing.T, key ed25519.PrivateKey) (*tls.Conn, *bufio.Reader) {
