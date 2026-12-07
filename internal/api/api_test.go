@@ -55,6 +55,16 @@ func (fakeCA) CheckHost(string) error                     { return nil }
 func (fakeCA) CertPEM() []byte                            { return []byte("EXAMPLE-CA-PEM\n") }
 func (fakeCA) AddDomain(string, func([]byte) error) error { return nil }
 
+// uncoveredCA refuses every host outside its name constraints, as the
+// real CA does for a host the owner never added.
+type uncoveredCA struct{ fakeCA }
+
+func (uncoveredCA) CheckHost(host string) error {
+	return fmt.Errorf("CA cannot serve %s: %w", host, x509.CertificateInvalidError{
+		Reason: x509.CANotAuthorizedForThisName, Detail: fmt.Sprintf("DNS name %q is not permitted by any constraint", host),
+	})
+}
+
 // syncBuffer is a log sink safe for the server's goroutines.
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -783,6 +793,19 @@ func TestLeaseLifecycle(t *testing.T) {
 	}
 	if code, out = e.do(t, key, "POST", "/v1/leases", `{"scope":`); code != http.StatusBadRequest {
 		t.Fatalf("bad json: %d %s, want 400", code, out)
+	}
+}
+
+func TestMintUncoveredHost(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.svc.CA = uncoveredCA{}
+	key := e.approve(t, "laptop", laptopSpec)
+	code, out := e.do(t, key, "POST", "/v1/leases", map[string]any{})
+	if code != http.StatusBadRequest {
+		t.Fatalf("mint with an uncovered host: %d %s, want 400", code, out)
+	}
+	if want := "host api.example.com is not covered by the CA; run: credenza ca add-domain api.example.com"; !strings.Contains(string(out), want) {
+		t.Fatalf("mint answer %s, want the add-domain hint %q", out, want)
 	}
 }
 

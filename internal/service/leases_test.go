@@ -110,6 +110,36 @@ func TestMintEnvs(t *testing.T) {
 	}
 }
 
+func TestMintUncoveredHost(t *testing.T) {
+	e := newEnv(t)
+	e.cover("other.example.com")
+	_, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "laptop-dev"})
+	var unc *UncoveredError
+	if !errors.As(err, &unc) || unc.Host != "api.example.com" || !errors.Is(err, ErrUsage) {
+		t.Fatalf("Mint with an uncovered host = %v, want *UncoveredError for api.example.com wrapping ErrUsage", err)
+	}
+	if want := "host api.example.com is not covered by the CA; run: credenza ca add-domain api.example.com"; err.Error() != want {
+		t.Fatalf("Mint error = %q, want %q", err, want)
+	}
+}
+
+func TestRenewUncoveredHost(t *testing.T) {
+	e := newEnv(t)
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.cover("other.example.com")
+	_, err = e.svc.Renew(as("laptop"), res.Lease)
+	var unc *UncoveredError
+	if !errors.As(err, &unc) || unc.Host != "api.example.com" || !errors.Is(err, ErrUsage) {
+		t.Fatalf("Renew with an uncovered host = %v, want *UncoveredError for api.example.com wrapping ErrUsage", err)
+	}
+	if want := "host api.example.com is not covered by the CA; run: credenza ca add-domain api.example.com"; err.Error() != want {
+		t.Fatalf("Renew error = %q, want %q", err, want)
+	}
+}
+
 func TestRenewRevokeByOtherIsNotFound(t *testing.T) {
 	e := newEnv(t)
 	res, err := e.svc.Mint(as("laptop"), MintRequest{Presenters: []string{"worker-1"}})
