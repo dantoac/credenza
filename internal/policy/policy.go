@@ -105,6 +105,9 @@ func (g *Grant) validate(at string) error {
 			return fmt.Errorf("policy: %s.unset[%d]: %q must match %s", at, j, name, envName)
 		}
 	}
+	if slices.Contains(g.Unset, g.Env) {
+		return fmt.Errorf("policy: %s.unset: names the grant's own env %s", at, g.Env)
+	}
 	for j, p := range g.LocalLogin {
 		if !ValidLocalLogin(p) {
 			return fmt.Errorf("policy: %s.local_login[%d]: %q must start with \"~/\" and have no \"..\" segment", at, j, p)

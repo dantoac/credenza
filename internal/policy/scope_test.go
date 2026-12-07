@@ -144,6 +144,7 @@ func TestParseScope(t *testing.T) {
 		{"bad env", strings.Replace(good, `"API_TOKEN"`, `"api"`, 1), "grants[0].env"},
 		{"bad ttl", strings.Replace(good, `"8h"`, `"25h"`, 1), "grants[0].ttl"},
 		{"unset lowercase", strings.Replace(good, `"OLD_TOKEN"`, `"old"`, 1), "grants[0].unset[0]"},
+		{"unset own env", strings.Replace(good, `"OLD_TOKEN"`, `"API_TOKEN"`, 1), "grants[0].unset: names the grant's own env API_TOKEN"},
 		{"login not home", strings.Replace(good, `~/.config/example/login.json`, `/etc/passwd`, 1), "grants[0].local_login[0]"},
 		{"login dotdot", strings.Replace(good, `~/.config/example/login.json`, `~/../etc/x`, 1), "grants[0].local_login[0]"},
 		{"login bare home", strings.Replace(good, `~/.config/example/login.json`, `~/`, 1), "grants[0].local_login[0]"},
