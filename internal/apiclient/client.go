@@ -87,7 +87,7 @@ type BadAnswerError struct {
 }
 
 func (e *BadAnswerError) Error() string {
-	return fmt.Sprintf("credenza at %s: answer is not the expected JSON: %v", e.URL, e.Err)
+	return fmt.Sprintf("credenza at %s: answer is not the expected JSON", e.URL)
 }
 
 func (e *BadAnswerError) Unwrap() error { return e.Err }

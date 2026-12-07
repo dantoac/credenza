@@ -454,7 +454,7 @@ func newEnrollServer(t *testing.T) *enrollServer {
 				return
 			}
 			if e.bad {
-				io.WriteString(w, "{")
+				io.WriteString(w, badAnswerBody)
 				return
 			}
 			self := map[string]any{
@@ -633,7 +633,20 @@ func TestWaitApprovedBadAnswer(t *testing.T) {
 	if cfg.Name != "" || cfg.ProxySecret != "" {
 		t.Fatalf("bad answer filled the config: %+v", cfg)
 	}
+	if strings.Contains(err.Error(), badAnswerCanary) || strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("bad answer quotes peer body text: %q", err)
+	}
+	if want := "credenza at " + e.url + ": answer is not the expected JSON"; err.Error() != want {
+		t.Fatalf("bad answer = %q, want %q", err, want)
+	}
 }
+
+// badAnswerBody is not JSON, so the decoder names its first byte. The
+// canary must never reach the rendered error: it is peer-supplied text.
+const (
+	badAnswerCanary = "canary-peer-text"
+	badAnswerBody   = badAnswerCanary
+)
 
 // TestWaitApprovedReturnsOnRefusal: a refusal that is not the pending
 // answer ends the wait at once.

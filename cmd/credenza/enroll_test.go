@@ -368,7 +368,7 @@ func TestEnrollBadAnswer(t *testing.T) {
 			fmt.Fprintf(w, `{"server":%q}`, fp)
 		case "/v1/self":
 			w.WriteHeader(http.StatusOK)
-			io.WriteString(w, "{")
+			io.WriteString(w, "canary-peer-text")
 		default:
 			http.NotFound(w, r)
 		}
@@ -380,6 +380,8 @@ func TestEnrollBadAnswer(t *testing.T) {
 	f := credenza(t, 1, nil, "enroll", "-config", path, srv.URL)
 	if got := f.errb.String(); strings.Contains(got, "cannot reach") || !strings.Contains(got, "answer is not the expected JSON") {
 		t.Fatalf("stderr %q, want the bad answer and no cannot-reach note", got)
+	} else if strings.Contains(got, "canary") || strings.Contains(got, "invalid character") {
+		t.Fatalf("stderr quotes peer body text: %q", got)
 	}
 	assertNotExist(t, path)
 }
