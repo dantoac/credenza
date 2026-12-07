@@ -227,19 +227,15 @@ func TestAcceptNarrowedDeniesNextRequest(t *testing.T) {
 
 func TestClientRemoveCutsOpenTunnel(t *testing.T) {
 	h := newHarness(t)
-	ended, _ := streamUntilCut(t, h, "worker-1", time.Hour)
+	ended, upstreamDone := streamUntilCut(t, h, "worker-1", time.Hour)
 	stillOpen(t, ended, 100*time.Millisecond, "before CloseClient")
 	h.handler.CloseClient("worker-1") // no tunnel of worker-1: nothing happens
 	stillOpen(t, ended, 100*time.Millisecond, "after CloseClient of another client")
 	start := time.Now()
 	h.handler.CloseClient("laptop")
-	select {
-	case <-ended:
-		if d := time.Since(start); d >= time.Second {
-			t.Errorf("stream ended after %v, want under 1s", d)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("stream still open 1s after CloseClient")
+	waitCut(t, ended, upstreamDone)
+	if d := time.Since(start); d >= time.Second {
+		t.Errorf("stream ended after %v, want under 1s", d)
 	}
 }
 
