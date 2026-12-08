@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ func TestMain(m *testing.M) {
 const (
 	pass    = "correct horse battery"
 	newPass = "a brand new passphrase"
-	canary  = "ghp_CANARY_VALUE_42"
+	canary  = "canary-2-EXAMPLE-NOT-A-SECRET"
 )
 
 type fakeIO struct {
@@ -141,8 +142,11 @@ func TestInit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(d.Secrets) != 0 || d.CA != nil {
-				t.Fatalf("new store not empty: %d secrets, CA %v", len(d.Secrets), d.CA != nil)
+			if len(d.Secrets) != 0 || len(d.Scopes) != 0 || len(d.Clients) != 0 || d.CA != nil {
+				t.Fatalf("new store not empty: %d secrets, %d scopes, %d clients, CA %v", len(d.Secrets), len(d.Scopes), len(d.Clients), d.CA != nil)
+			}
+			if _, err := identityKey(d); err != nil {
+				t.Fatalf("new store has no usable server identity: %v", err)
 			}
 		})
 	}
@@ -162,57 +166,10 @@ func TestInit(t *testing.T) {
 	})
 }
 
-func TestSecretAddListRm(t *testing.T) {
-	dir := initStore(t)
-	steps := []struct {
-		answers []string
-		args    []string
-		want    int
-		out     string
-		errText string
-	}{
-		{[]string{pass, canary}, []string{"secret", "add", "-dir", dir, "github-app"}, 0, "", "credenza: secret github-app saved; used at next serve start"},
-		{[]string{pass}, []string{"secret", "list", "-dir", dir}, 0, "github-app\n", ""},
-		{[]string{pass, canary}, []string{"secret", "add", "-dir", dir, "github-app"}, 1, "", "exists"},
-		{[]string{pass, canary}, []string{"secret", "add", "-dir", dir, "-replace", "github-app"}, 0, "", "saved"},
-		{[]string{pass, "sk-other"}, []string{"secret", "add", "-dir", dir, "claude-oauth"}, 0, "", "saved"},
-		{[]string{pass}, []string{"secret", "list", "-dir", dir}, 0, "claude-oauth\ngithub-app\n", ""},
-		{[]string{pass}, []string{"secret", "rm", "-dir", dir, "claude-oauth"}, 0, "", "credenza: secret claude-oauth removed; used at next serve start"},
-		{[]string{pass}, []string{"secret", "rm", "-dir", dir, "github-app"}, 0, "", "removed"},
-		{[]string{pass}, []string{"secret", "list", "-dir", dir}, 0, "", ""},
-		{[]string{pass}, []string{"secret", "rm", "-dir", dir, "github-app"}, 1, "", "not found"},
-	}
-	for i, s := range steps {
-		f := credenza(t, s.want, s.answers, s.args...)
-		if f.out.String() != s.out {
-			t.Fatalf("step %d %v: stdout %q, want %q", i, s.args, f.out, s.out)
-		}
-		if !strings.Contains(f.errb.String(), s.errText) {
-			t.Fatalf("step %d %v: stderr %q, want %q", i, s.args, f.errb, s.errText)
-		}
-		if strings.Contains(f.out.String()+f.errb.String(), canary) {
-			t.Fatalf("step %d %v: secret value in output", i, s.args)
-		}
-	}
-}
-
-func TestSecretAddReplaceKeepsValue(t *testing.T) {
-	dir := initStore(t)
-	credenza(t, 0, []string{pass, "first-value"}, "secret", "add", "-dir", dir, "github-app")
-	credenza(t, 0, []string{pass, "second-value"}, "secret", "add", "-dir", dir, "-replace", "github-app")
-	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Secrets["github-app"] != "second-value" {
-		t.Fatal("replace did not store the new value")
-	}
-}
-
 func TestSecretBadName(t *testing.T) {
 	dir := initStore(t)
 	for _, args := range [][]string{
-		{"secret", "add", "-dir", dir, "Bad Name"},
+		{"secret", "add", "-dir", dir, "-host", "api.example.com", "Bad Name"},
 		{"secret", "rm", "-dir", dir, "Bad Name"},
 	} {
 		f := credenza(t, 2, []string{pass, canary}, args...)
@@ -226,26 +183,9 @@ func TestSecretBadName(t *testing.T) {
 	}
 }
 
-func TestSecretAddRejectsValue(t *testing.T) {
-	dir := initStore(t)
-	before := storeBytes(t, dir)
-	for _, v := range []string{"", "ghp_a\nb", "ghp_a\rb", "ghp_a\x00b", "ghp_a\tb", "ghp_a\x1bb", "ghp_a\x7fb", " ghp_a", "ghp_a ", "ghp_a\xffb"} {
-		f := credenza(t, 1, []string{pass, v}, "secret", "add", "-dir", dir, "github-app")
-		assertOneLine(t, f.errb.String())
-		if v != "" && strings.Contains(f.errb.String(), "ghp_a") {
-			t.Fatalf("value %q echoed in stderr %q", v, f.errb)
-		}
-		if !bytes.Equal(before, storeBytes(t, dir)) {
-			t.Fatalf("value %q: store.enc changed", v)
-		}
-	}
-}
-
-func TestSecretMissingStore(t *testing.T) {
+func TestMissingStore(t *testing.T) {
 	dir := t.TempDir()
 	for _, args := range [][]string{
-		{"secret", "list", "-dir", dir},
-		{"secret", "add", "-dir", dir, "github-app"},
 		{"ca-cert", "-dir", dir},
 		{"passwd", "-dir", dir},
 	} {
@@ -278,8 +218,8 @@ func parseCert(t *testing.T, out string) *x509.Certificate {
 
 func TestCAInitAndCert(t *testing.T) {
 	dir := initStore(t)
-	f := credenza(t, 0, []string{pass}, "ca", "init", "-dir", dir, "-domains", "github.com,anthropic.com")
-	if !strings.Contains(f.errb.String(), "credenza: CA created; export it with credenza ca-cert and rebuild every image") {
+	f := credenza(t, 0, []string{pass}, "ca", "init", "-dir", dir, "-domains", "example.com,api.example.com")
+	if !strings.Contains(f.errb.String(), "credenza: CA created; clients fetch it from credenza serve") {
 		t.Fatalf("stderr %q", f.errb)
 	}
 	first := credenza(t, 0, []string{pass}, "ca-cert", "-dir", dir).out.String()
@@ -290,15 +230,15 @@ func TestCAInitAndCert(t *testing.T) {
 	if c.Subject.CommonName != "credenza CA" {
 		t.Fatalf("CN %q, want the default \"credenza CA\"", c.Subject.CommonName)
 	}
-	if want := []string{"github.com", "anthropic.com"}; !slices.Equal(c.PermittedDNSDomains, want) {
+	if want := []string{"example.com", "api.example.com"}; !slices.Equal(c.PermittedDNSDomains, want) {
 		t.Fatalf("PermittedDNSDomains %v, want %v", c.PermittedDNSDomains, want)
 	}
 
-	f = credenza(t, 1, []string{pass}, "ca", "init", "-dir", dir, "-domains", "github.com")
+	f = credenza(t, 1, []string{pass}, "ca", "init", "-dir", dir, "-domains", "example.com")
 	if !strings.Contains(f.errb.String(), "exists") {
 		t.Fatalf("stderr %q", f.errb)
 	}
-	credenza(t, 0, []string{pass}, "ca", "init", "-dir", dir, "-force", "-name", "Home Lab CA", "-domains", "github.com")
+	credenza(t, 0, []string{pass}, "ca", "init", "-dir", dir, "-force", "-name", "Home Lab CA", "-domains", "example.com")
 	second := credenza(t, 0, []string{pass}, "ca-cert", "-dir", dir).out.String()
 	if second == first {
 		t.Fatal("-force kept the old certificate")
@@ -306,7 +246,7 @@ func TestCAInitAndCert(t *testing.T) {
 	if cn := parseCert(t, second).Subject.CommonName; cn != "Home Lab CA" {
 		t.Fatalf("CN %q, want -name \"Home Lab CA\"", cn)
 	}
-	if got := parseCert(t, second).PermittedDNSDomains; !slices.Equal(got, []string{"github.com"}) {
+	if got := parseCert(t, second).PermittedDNSDomains; !slices.Equal(got, []string{"example.com"}) {
 		t.Fatalf("PermittedDNSDomains %v", got)
 	}
 }
@@ -320,12 +260,12 @@ func TestCAInitRequiresScope(t *testing.T) {
 	}{
 		{[]string{}, 2, "-domains or -unconstrained"},
 		{[]string{"-domains", ""}, 2, ""},
-		{[]string{"-domains", "github.com", "-unconstrained"}, 2, ""},
+		{[]string{"-domains", "example.com", "-unconstrained"}, 2, ""},
 		{[]string{"-domains", "Bad Host"}, 2, "Bad Host"},
-		{[]string{"-domains", "github.com,"}, 2, ""},
-		{[]string{"-domains", "github.com,github.com"}, 2, "duplicate"},
-		{[]string{"-domains", "github.com:443"}, 2, ""},
-		{[]string{"-domains", "github.com", "extra"}, 2, ""},
+		{[]string{"-domains", "example.com,"}, 2, ""},
+		{[]string{"-domains", "example.com,example.com"}, 2, "duplicate"},
+		{[]string{"-domains", "example.com:443"}, 2, ""},
+		{[]string{"-domains", "example.com", "extra"}, 2, ""},
 		{[]string{"-name", "", "-unconstrained"}, 2, "CA name is empty"},
 		{[]string{"-name", " CA", "-unconstrained"}, 2, "space"},
 		{[]string{"-name", "a\tb", "-unconstrained"}, 2, "control character"},
@@ -361,20 +301,16 @@ func TestInterruptedPrompt(t *testing.T) {
 		mode string
 		args func(dir string) []string
 	}{
-		{"secret add at passphrase, ctx done", nil, "ctx", func(d string) []string { return []string{"secret", "add", "-dir", d, "claude-oauth"} }},
-		{"secret add at passphrase", nil, "wrapped", func(d string) []string { return []string{"secret", "add", "-dir", d, "claude-oauth"} }},
-		{"secret add at value", []string{pass}, "wrapped", func(d string) []string { return []string{"secret", "add", "-dir", d, "claude-oauth"} }},
-		{"secret rm", nil, "wrapped", func(d string) []string { return []string{"secret", "rm", "-dir", d, "github-app"} }},
+		{"passwd at passphrase", nil, "wrapped", func(d string) []string { return []string{"passwd", "-dir", d} }},
 		{"passwd at repeat", []string{pass, newPass}, "wrapped", func(d string) []string { return []string{"passwd", "-dir", d} }},
 		{"ca init", nil, "ctx", func(d string) []string { return []string{"ca", "init", "-dir", d, "-unconstrained"} }},
 		{"ca init after passphrase", nil, "late", func(d string) []string { return []string{"ca", "init", "-dir", d, "-unconstrained"} }},
-		{"secret rm after passphrase", nil, "late", func(d string) []string { return []string{"secret", "rm", "-dir", d, "github-app"} }},
+		{"ca init -domains after passphrase", nil, "late", func(d string) []string { return []string{"ca", "init", "-dir", d, "-domains", "example.com"} }},
 		{"passwd after repeat", []string{pass, newPass}, "late", func(d string) []string { return []string{"passwd", "-dir", d} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := initStore(t)
-			credenza(t, 0, []string{pass, canary}, "secret", "add", "-dir", dir, "github-app")
 			before := storeBytes(t, dir)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -445,8 +381,6 @@ func TestStoreEditsTakeLock(t *testing.T) {
 	path := filepath.Join(dir, "store.enc")
 	before := storeBytes(t, dir)
 	edits := [][]string{
-		{"secret", "add", "-dir", dir, "github-app"},
-		{"secret", "rm", "-dir", dir, "github-app"},
 		{"ca", "init", "-dir", dir, "-unconstrained"},
 		{"passwd", "-dir", dir},
 		{"init", "-dir", dir},
@@ -457,7 +391,7 @@ func TestStoreEditsTakeLock(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unlock()
-		for _, args := range edits[:4] {
+		for _, args := range edits[:2] {
 			f := credenza(t, 1, []string{pass, canary}, args...)
 			if !strings.Contains(f.errb.String(), "locked") || len(f.prompts) != 0 {
 				t.Fatalf("%v: stderr %q, prompts %v", args, f.errb, f.prompts)
@@ -469,12 +403,10 @@ func TestStoreEditsTakeLock(t *testing.T) {
 	})
 	t.Run("held at every prompt", func(t *testing.T) {
 		os.Remove(path) // init needs a missing store
-		// In this order, secret add creates the name secret rm removes.
-		for _, args := range append(edits[4:], edits[:4]...) {
+		for _, args := range append(edits[2:], edits[:2]...) {
 			f := fakeEnv()
 			answers := map[string][]string{
 				"init":   {pass, pass},
-				"secret": {pass, canary},
 				"ca":     {pass},
 				"passwd": {pass, newPass, newPass},
 			}[args[0]]
@@ -507,7 +439,7 @@ func TestCACertWithoutCA(t *testing.T) {
 
 func TestWrongPassphrase(t *testing.T) {
 	dir := initStore(t)
-	f := credenza(t, 1, []string{"not the passphrase"}, "secret", "list", "-dir", dir)
+	f := credenza(t, 1, []string{"not the passphrase"}, "ca-cert", "-dir", dir)
 	if f.errb.String() != "credenza: wrong passphrase or corrupted store\n" {
 		t.Fatalf("stderr %q", f.errb)
 	}
@@ -533,63 +465,16 @@ func TestPasswd(t *testing.T) {
 		}
 	}
 
-	credenza(t, 0, []string{pass, canary}, "secret", "add", "-dir", dir, "github-app")
 	f := credenza(t, 0, []string{pass, newPass, newPass}, "passwd", "-dir", dir)
 	if f.errb.String() != "credenza: passphrase changed\n" {
 		t.Fatalf("stderr %q", f.errb)
 	}
-	f = credenza(t, 1, []string{pass}, "secret", "list", "-dir", dir)
-	if !strings.Contains(f.errb.String(), "wrong passphrase") {
-		t.Fatalf("stderr %q", f.errb)
+	path := filepath.Join(dir, "store.enc")
+	if _, err := store.Load(path, pass); !errors.Is(err, store.ErrWrongPassphrase) {
+		t.Fatalf("old passphrase: %v", err)
 	}
-	f = credenza(t, 0, []string{newPass}, "secret", "list", "-dir", dir)
-	if f.out.String() != "github-app\n" {
-		t.Fatalf("stdout %q", f.out)
-	}
-}
-
-func TestPolicyCheck(t *testing.T) {
-	valid, err := os.ReadFile("../../internal/policy/testdata/valid.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		name    string
-		content []byte // nil: no file
-		want    int
-		out     string
-	}{
-		{"valid", valid, 0, "policy ok: 1 project(s)\n"},
-		{"invalid", []byte(`{"version": 2, "projects": {}}`), 1, ""},
-		{"not json", []byte("{\n\"version\": 1,\n"), 1, ""},
-		{"missing", nil, 1, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if tc.content != nil {
-				p := filepath.Join(dir, "policy.json")
-				if err := os.WriteFile(p, tc.content, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chmod(p, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			f := credenza(t, tc.want, nil, "policy", "check", "-dir", dir)
-			if f.out.String() != tc.out {
-				t.Fatalf("stdout %q, want %q", f.out, tc.out)
-			}
-			if len(f.prompts) != 0 {
-				t.Fatalf("prompted %v", f.prompts)
-			}
-			if tc.want != 0 {
-				assertOneLine(t, f.errb.String())
-				if !strings.HasPrefix(f.errb.String(), "credenza: policy: ") {
-					t.Fatalf("stderr %q", f.errb)
-				}
-			}
-		})
+	if _, err := store.Load(path, newPass); err != nil {
+		t.Fatalf("new passphrase: %v", err)
 	}
 }
 
@@ -615,12 +500,12 @@ func TestHelp(t *testing.T) {
 
 func TestUsageDoesNotEchoOperands(t *testing.T) {
 	for _, args := range [][]string{
-		{"ghp_PASTED"},
-		{"secret", "ghp_PASTED"},
-		{"ca", "ghp_PASTED"},
-		{"policy", "ghp_PASTED"},
-		{"secret", "add", "-ghp_PASTED", "github-app"},
-		{"secret", "list", "ghp_PASTED"},
+		{"EXAMPLE-PASTED"},
+		{"secret", "EXAMPLE-PASTED"},
+		{"ca", "EXAMPLE-PASTED"},
+		{"serve", "EXAMPLE-PASTED"},
+		{"secret", "add", "-EXAMPLE-PASTED", "example-app"},
+		{"secret", "list", "EXAMPLE-PASTED"},
 	} {
 		f := credenza(t, 2, nil, args...)
 		if strings.Contains(f.errb.String(), "PASTED") {
@@ -631,7 +516,7 @@ func TestUsageDoesNotEchoOperands(t *testing.T) {
 
 func TestFlagAfterName(t *testing.T) {
 	dir := initStore(t)
-	f := credenza(t, 2, nil, "secret", "add", "-dir", dir, "github-app", "-replace")
+	f := credenza(t, 2, nil, "secret", "add", "-dir", dir, "example-app", "-replace")
 	if !strings.Contains(f.errb.String(), "flags go before") {
 		t.Fatalf("stderr %q", f.errb)
 	}
@@ -657,11 +542,31 @@ func TestUsage(t *testing.T) {
 		{"secret", "add", "a", "b"},
 		{"secret", "frob"},
 		{"secret", "list", "extra"},
-		{"secret", "add", "-nope", "github-app"},
+		{"secret", "add", "-nope", "example-app"},
+		{"secret", "add", "example-app"},
+		{"secret", "add", "-host", "api.example.com", "-header", "Cookie", "example-app"},
+		{"secret", "rm"},
+		{"secret", "status", "extra"},
+		{"profile"},
+		{"profile", "frob"},
+		{"profile", "list", "extra"},
+		{"scope"},
+		{"scope", "frob"},
+		{"scope", "set"},
+		{"scope", "show"},
+		{"scope", "list", "extra"},
+		{"client"},
+		{"client", "frob"},
+		{"client", "approve", "laptop"},
+		{"client", "rekey", "laptop"},
+		{"client", "set", "-from", "not-a-prefix", "laptop"},
+		{"client", "pending", "extra"},
+		{"ca", "add-domain"},
 		{"ca"},
 		{"ca", "frob"},
 		{"policy"},
-		{"policy", "check", "extra"},
+		{"ssh-command"},
+		{"ssh-admin"},
 		{"init", "extra"},
 		{"passwd", "extra"},
 		{"ca-cert", "extra"},
@@ -681,94 +586,350 @@ func TestUsage(t *testing.T) {
 	}
 }
 
-func TestSecretAddOfflineWhenDown(t *testing.T) {
-	dir := setupDir(t)
-	// A stale socket file from a serve that died is not a running serve.
-	run := filepath.Join(dir, "run")
-	if err := os.Mkdir(run, 0o700); err != nil {
+// pipeValue is a secret value as a pipe gives it, with the final newline
+// a file or echo adds.
+const pipeValue = "EXAMPLE-NOT-A-SECRET"
+
+// credenzaIn runs one command with stdin as its standard input (not a
+// terminal) and fails the test on a code other than want.
+func credenzaIn(t *testing.T, want int, stdin string, args ...string) *fakeIO {
+	t.Helper()
+	f := fakeEnv()
+	f.stdin = strings.NewReader(stdin)
+	if got := f.run(t, args...); got != want {
+		t.Fatalf("%v: exit %d, want %d; stderr %q", args, got, want, f.errb)
+	}
+	return f
+}
+
+// storedSecrets returns the secrets in the store on disk.
+func storedSecrets(t *testing.T, dir string) map[string]store.Secret {
+	t.Helper()
+	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
+	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := net.Listen("unix", filepath.Join(run, "admin.sock"))
+	return d.Secrets
+}
+
+// TestSecretAddNeedsServe: every owner verb needs a running serve and
+// says so, before it reads a value. A socket file left by a serve that
+// died is not a running serve.
+func TestSecretAddNeedsServe(t *testing.T) {
+	dir := setupDir(t)
+	runDir := filepath.Join(dir, "run")
+	if err := os.Mkdir(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", filepath.Join(runDir, "admin.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	l.(*net.UnixListener).SetUnlinkOnClose(false)
 	l.Close()
-	f := credenza(t, 0, []string{pass, "ghp_offline"}, "secret", "add", "-dir", dir, "-replace", "github-app")
-	if want := []string{"passphrase: ", "secret value: "}; !slices.Equal(f.prompts, want) {
-		t.Fatalf("prompts %q, want %q", f.prompts, want)
+	before := storeBytes(t, dir)
+	for _, args := range [][]string{
+		{"secret", "add", "-dir", dir, "-host", "api.example.com", "example-token"},
+		{"secret", "rm", "-dir", dir, "example-token"},
+		{"secret", "list", "-dir", dir},
+		{"secret", "status", "-dir", dir},
+		{"secret", "add", "-dir", dir, "-import", "codex-auth", "-host", "api.example.com", "codex"},
+		{"profile", "add", "-dir", dir, "example-oauth"},
+		{"profile", "rm", "-dir", dir, "example-oauth"},
+		{"profile", "list", "-dir", dir},
+		{"profile", "show", "-dir", dir, "example-oauth"},
+		{"scope", "set", "-dir", dir, "laptop-dev"},
+		{"scope", "rm", "-dir", dir, "laptop-dev"},
+		{"scope", "list", "-dir", dir},
+		{"scope", "show", "-dir", dir, "laptop-dev"},
+		{"client", "pending", "-dir", dir},
+		{"client", "list", "-dir", dir},
+		{"client", "rm", "-dir", dir, "laptop"},
+		{"client", "set", "-dir", dir, "-max-conns", "4", "laptop"},
+		{"client", "approve", "-dir", dir, "laptop", "AAAA-BBBB-CCCC-DDDD"},
+		{"client", "rekey", "-dir", dir, "laptop", "AAAA-BBBB-CCCC-DDDD"},
+		{"ca", "add-domain", "-dir", dir, "example.org"},
+	} {
+		f := credenzaIn(t, 1, pipeValue+"\n", args...)
+		want := "credenza: credenza is not running on " + dir + "; start credenza serve\n"
+		if got := f.errb.String(); got != want {
+			t.Fatalf("%v: stderr %q, want %q", args, got, want)
+		}
+		if len(f.prompts) != 0 || f.out.Len() != 0 {
+			t.Fatalf("%v: prompts %q, stdout %q", args, f.prompts, f.out)
+		}
 	}
-	if got := f.errb.String(); got != "credenza: secret github-app saved; used at next serve start\n" {
-		t.Fatalf("stderr %q", got)
-	}
-	f = credenza(t, 0, []string{pass}, "secret", "rm", "-dir", dir, "github-app")
-	if want := []string{"passphrase: "}; !slices.Equal(f.prompts, want) {
-		t.Fatalf("rm prompts %q, want %q", f.prompts, want)
-	}
-	if got := f.errb.String(); got != "credenza: secret github-app removed; used at next serve start\n" {
-		t.Fatalf("rm stderr %q", got)
-	}
-	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := d.Secrets["github-app"]; ok {
-		t.Fatal("github-app still in the store")
+	if !bytes.Equal(before, storeBytes(t, dir)) {
+		t.Fatal("store.enc changed")
 	}
 }
 
-func TestSecretAddUsesSocketWhenServing(t *testing.T) {
+func TestSecretAddHostOutsideCA(t *testing.T) {
+	dir := setupDir(t)
+	startServe(t, dir)
+	f := credenzaIn(t, 1, pipeValue+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com,api.example.org", "example-token")
+	want := "credenza: host api.example.org is not covered by the CA; run: credenza ca add-domain api.example.org\n"
+	if got := f.errb.String(); got != want {
+		t.Fatalf("stderr %q, want %q", got, want)
+	}
+	if len(storedSecrets(t, dir)) != 0 {
+		t.Fatal("secret saved")
+	}
+}
+
+func TestSecretAddValueFromPipe(t *testing.T) {
+	dir := setupDir(t)
+	startServe(t, dir)
+	f := credenzaIn(t, 0, pipeValue+"\n", "secret", "add", "-dir", dir,
+		"-host", "api.example.com", "-header", "X-Api-Key", "-deny-path", "/admin/,/billing/", "example-token")
+	if got := f.errb.String(); got != "credenza: secret example-token saved\n" {
+		t.Fatalf("stderr %q", got)
+	}
+	if len(f.prompts) != 0 {
+		t.Fatalf("prompted %q with a pipe", f.prompts)
+	}
+	sec := storedSecrets(t, dir)["example-token"]
+	if sec.Value != pipeValue {
+		t.Fatal("stored value is not the piped value without its final newline")
+	}
+	if !slices.Equal(sec.Hosts, []string{"api.example.com"}) || sec.Header != "X-Api-Key" || !slices.Equal(sec.DenyPaths, []string{"/admin/", "/billing/"}) {
+		t.Fatalf("binding %+v", sec.Binding)
+	}
+	if strings.Contains(f.out.String()+f.errb.String(), pipeValue) {
+		t.Fatal("value in the output")
+	}
+
+	t.Run("CRLF line ending", func(t *testing.T) {
+		credenzaIn(t, 0, pipeValue+"\r\n", "secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token")
+		if got := storedSecrets(t, dir)["example-token"]; got.Value != pipeValue {
+			t.Fatal("stored value is not the piped value without its final CRLF")
+		}
+	})
+	t.Run("standard input is /dev/null", func(t *testing.T) {
+		devNull, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer devNull.Close()
+		f := fakeEnv(canary)
+		f.stdin = devNull
+		f.stdinTerminal = isTerminal(devNull)
+		if got := f.run(t, "secret", "add", "-dir", dir, "-host", "api.example.com", "null-token"); got != 1 || f.errb.String() != "credenza: secret value is empty\n" {
+			t.Fatalf("exit %d, stderr %q", got, f.errb)
+		}
+		if len(f.prompts) != 0 {
+			t.Fatalf("prompted %q with /dev/null", f.prompts)
+		}
+	})
+	t.Run("exists without -replace", func(t *testing.T) {
+		f := credenzaIn(t, 1, canary, "secret", "add", "-dir", dir, "-host", "api.example.com", "example-token")
+		if !strings.Contains(f.errb.String(), "exists") {
+			t.Fatalf("stderr %q", f.errb)
+		}
+	})
+	t.Run("replace from a terminal", func(t *testing.T) {
+		f := fakeEnv(canary)
+		f.stdinTerminal = true
+		if got := f.run(t, "secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token"); got != 0 {
+			t.Fatalf("exit %d, stderr %q", got, f.errb)
+		}
+		if !slices.Equal(f.prompts, []string{"secret value: "}) {
+			t.Fatalf("prompts %q", f.prompts)
+		}
+		if got := storedSecrets(t, dir)["example-token"]; got.Value != canary || got.Header != "Authorization" {
+			t.Fatalf("replace stored header %q, value changed %v", got.Header, got.Value == canary)
+		}
+	})
+	t.Run("bad values", func(t *testing.T) {
+		before := storeBytes(t, dir)
+		for _, v := range []string{"", "\n", "EXAMPLE_a\nb", "EXAMPLE_a\n\n", "EXAMPLE_a\x00b", " EXAMPLE_a", "EXAMPLE_a\xffb", strings.Repeat("x", 64<<10+1)} {
+			f := credenzaIn(t, 1, v, "secret", "add", "-dir", dir, "-replace", "-host", "api.example.com", "example-token")
+			assertOneLine(t, f.errb.String())
+			if strings.Contains(f.errb.String(), "EXAMPLE_a") {
+				t.Fatalf("value echoed in stderr %q", f.errb)
+			}
+			if !bytes.Equal(before, storeBytes(t, dir)) {
+				t.Fatal("store.enc changed")
+			}
+		}
+	})
+	t.Run("interrupted at the value", func(t *testing.T) {
+		f := fakeEnv()
+		f.stdinTerminal = true
+		f.readSecret = func(context.Context, string) (string, error) { return "", fmt.Errorf("tty: %w", context.Canceled) }
+		if got := f.run(t, "secret", "add", "-dir", dir, "-host", "api.example.com", "other-token"); got != 1 || f.errb.String() != "credenza: interrupted\n" {
+			t.Fatalf("exit %d, stderr %q", got, f.errb)
+		}
+		if _, ok := storedSecrets(t, dir)["other-token"]; ok {
+			t.Fatal("secret saved")
+		}
+	})
+	t.Run("rm", func(t *testing.T) {
+		f := credenzaIn(t, 0, "", "secret", "rm", "-dir", dir, "example-token")
+		if got := f.errb.String(); got != "credenza: secret example-token removed\n" {
+			t.Fatalf("stderr %q", got)
+		}
+		if len(storedSecrets(t, dir)) != 0 {
+			t.Fatal("secret still stored")
+		}
+		f = credenzaIn(t, 1, "", "secret", "rm", "-dir", dir, "example-token")
+		if !strings.Contains(f.errb.String(), "not found") {
+			t.Fatalf("stderr %q", f.errb)
+		}
+	})
+}
+
+func TestSecretListNoValues(t *testing.T) {
+	dir := setupDir(t)
+	s := startServe(t, dir)
+	s.renewableSetup(t)
+	credenzaIn(t, 0, canary+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com,example.com", "example-token")
+	f := credenzaIn(t, 0, "", "secret", "list", "-dir", dir)
+	out := f.out.String()
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("stdout %q, want a header and two secrets", out)
+	}
+	for i, want := range [][]string{
+		{"NAME", "TYPE", "PROFILE", "HOSTS", "HEADER", "META"},
+		{"example-oauth", "refresh", "example-oauth", "api.example.com", "Authorization", "-"},
+		{"example-token", "static", "-", "api.example.com,example.com", "Authorization", "-"},
+	} {
+		if got := strings.Fields(lines[i]); !slices.Equal(got, want) {
+			t.Fatalf("line %d %q, want %q", i, got, want)
+		}
+	}
+	if strings.Contains(out+f.errb.String(), canary) || strings.Contains(out, refreshFirst) {
+		t.Fatal("secret value in the list")
+	}
+}
+
+func TestScopeSetFromStdin(t *testing.T) {
+	dir := setupDir(t)
+	s := startServe(t, dir)
+	s.adminOK(t, "PUT", "/v1/admin/secrets/example-token", staticSecret)
+	raw := string(encodeBody(t, exampleScope))
+	f := credenzaIn(t, 0, raw, "scope", "set", "-dir", dir, "pool/laptop-dev")
+	if got := f.errb.String(); got != "credenza: scope pool/laptop-dev saved\n" {
+		t.Fatalf("stderr %q", got)
+	}
+	if got := credenzaIn(t, 0, "", "scope", "list", "-dir", dir).out.String(); got != "pool/laptop-dev\n" {
+		t.Fatalf("list %q", got)
+	}
+	show := credenzaIn(t, 0, "", "scope", "show", "-dir", dir, "pool/laptop-dev").out.String()
+	var got struct {
+		Grants []struct {
+			Env    string `json:"env"`
+			Secret string `json:"secret"`
+		} `json:"grants"`
+	}
+	if err := json.Unmarshal([]byte(show), &got); err != nil {
+		t.Fatalf("show %q: %v", show, err)
+	}
+	if len(got.Grants) != 1 || got.Grants[0].Env != "EXAMPLE_TOKEN" || got.Grants[0].Secret != "example-token" {
+		t.Fatalf("show %q", show)
+	}
+	if strings.Contains(show, staticValue) {
+		t.Fatal("secret value in scope show")
+	}
+
+	f = credenzaIn(t, 1, `{"grants":[{"env":"EXAMPLE_TOKEN","secret":"absent"}]}`, "scope", "set", "-dir", dir, "other")
+	assertOneLine(t, f.errb.String())
+	f = credenzaIn(t, 1, "", "scope", "show", "-dir", dir, "other")
+	if got := f.errb.String(); got != "credenza: scope other not found\n" {
+		t.Fatalf("show missing: stderr %q", got)
+	}
+	f = credenzaIn(t, 0, "", "scope", "rm", "-dir", dir, "pool/laptop-dev")
+	if got := f.errb.String(); got != "credenza: scope pool/laptop-dev removed\n" {
+		t.Fatalf("rm stderr %q", got)
+	}
+	if got := credenzaIn(t, 0, "", "scope", "list", "-dir", dir).out.String(); got != "" {
+		t.Fatalf("list after rm %q", got)
+	}
+}
+
+// TestPasswdRefusedWhileServing: passwd and ca init would change the store
+// under a running serve; both refuse before any prompt.
+func TestPasswdRefusedWhileServing(t *testing.T) {
 	dir := setupDir(t)
 	startServe(t, dir)
 	before := storeBytes(t, dir)
-	// No -replace: an existing name is refused, after the value prompt
-	// only, and the store is unchanged.
-	f := credenza(t, 1, []string{canary}, "secret", "add", "-dir", dir, "github-app")
-	if want := []string{"secret value: "}; !slices.Equal(f.prompts, want) {
-		t.Fatalf("prompts %q, want %q", f.prompts, want)
+	for _, args := range [][]string{
+		{"passwd", "-dir", dir},
+		{"ca", "init", "-dir", dir, "-force", "-domains", "example.org"},
+	} {
+		f := credenza(t, 1, []string{pass, newPass, newPass}, args...)
+		if len(f.prompts) != 0 {
+			t.Fatalf("%v: prompted %q", args, f.prompts)
+		}
+		if got, want := f.errb.String(), "credenza: credenza serve is running on "+dir+"; stop it to edit the store offline\n"; got != want {
+			t.Fatalf("%v: stderr %q, want %q", args, got, want)
+		}
 	}
-	if !strings.Contains(f.errb.String(), "exists") {
-		t.Fatalf("stderr %q", f.errb)
-	}
-	assertOneLine(t, f.errb.String())
 	if !bytes.Equal(before, storeBytes(t, dir)) {
-		t.Fatal("refused add changed store.enc")
+		t.Fatal("refused edit changed store.enc")
 	}
-	f = credenza(t, 0, []string{canary}, "secret", "add", "-dir", dir, "-replace", "github-app")
-	if want := []string{"secret value: "}; !slices.Equal(f.prompts, want) {
-		t.Fatalf("prompts %q, want %q", f.prompts, want)
-	}
-	if got := f.errb.String(); got != "credenza: secret github-app saved; live\n" {
+}
+
+func TestCAAddDomainLive(t *testing.T) {
+	dir := setupDir(t)
+	s := startServe(t, dir)
+	credenzaIn(t, 1, pipeValue+"\n", "secret", "add", "-dir", dir, "-host", "api.example.org", "example-token")
+	f := credenzaIn(t, 0, "", "ca", "add-domain", "-dir", dir, "example.org")
+	if got := f.errb.String(); got != "credenza: CA domain example.org added; clients get the new CA with credenza ca-cert\n" {
 		t.Fatalf("stderr %q", got)
 	}
-	f = credenza(t, 0, []string{canary}, "secret", "add", "-dir", dir, "extra")
-	if got := f.errb.String(); got != "credenza: secret extra saved; live\n" {
-		t.Fatalf("stderr %q", got)
+	credenzaIn(t, 0, pipeValue+"\n", "secret", "add", "-dir", dir, "-host", "api.example.org", "example-token")
+	if _, ok := storedSecrets(t, dir)["example-token"]; !ok {
+		t.Fatal("secret not saved after add-domain")
 	}
-	f = credenza(t, 0, nil, "secret", "rm", "-dir", dir, "extra")
-	if len(f.prompts) != 0 {
-		t.Fatalf("rm prompted %q", f.prompts)
+	// ca-cert while serve runs answers the live CA, without a passphrase.
+	out := credenza(t, 0, nil, "ca-cert", "-dir", dir).out.String()
+	if got := parseCert(t, out).PermittedDNSDomains; !slices.Equal(got, []string{"example.com", "example.org"}) {
+		t.Fatalf("PermittedDNSDomains %v", got)
 	}
-	if got := f.errb.String(); got != "credenza: secret extra removed; live\n" {
-		t.Fatalf("rm stderr %q", got)
+	if out != string(s.caPEM(t)) {
+		t.Fatal("ca-cert differs from the live CA")
 	}
-	f = credenza(t, 1, nil, "secret", "rm", "-dir", dir, "extra")
-	if !strings.Contains(f.errb.String(), "not found") {
-		t.Fatalf("rm missing: stderr %q", f.errb)
-	}
-	// A bad value is refused before it is sent.
-	f = credenza(t, 1, []string{"a\rb"}, "secret", "add", "-dir", dir, "-replace", "github-app")
-	if !strings.Contains(f.errb.String(), "control character") {
-		t.Fatalf("bad value: stderr %q", f.errb)
-	}
-	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
+	f = credenzaIn(t, 1, "", "ca", "add-domain", "-dir", dir, "Bad Domain")
+	assertOneLine(t, f.errb.String())
+}
+
+// TestOwnerVerbStoreLocked: a store held by another credenza process is
+// the admin socket's fixed retry message, and exit 1.
+func TestOwnerVerbStoreLocked(t *testing.T) {
+	dir := setupDir(t)
+	startServe(t, dir)
+	unlock, err := store.Lock(filepath.Join(dir, "store.enc"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Secrets["github-app"] != canary {
-		t.Fatal("github-app does not hold the new value")
+	defer unlock()
+	f := credenzaIn(t, 1, pipeValue+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com", "example-token")
+	if got := f.errb.String(); got != "credenza: store is locked by another credenza process; retry\n" {
+		t.Fatalf("stderr %q", got)
 	}
-	if _, ok := d.Secrets["extra"]; ok {
-		t.Fatal("extra still in the store")
+}
+
+// TestServeHoldsLockWhileUnlocking: serve takes the store lock before it
+// reads the passphrase and loads the store, so an offline writer cannot
+// change the store between serve's load and its listeners.
+func TestServeHoldsLockWhileUnlocking(t *testing.T) {
+	dir := setupDir(t)
+	path := filepath.Join(dir, "store.enc")
+	sio := newServeIO(pass, time.Now)
+	sio.readSecret = func(ctx context.Context, prompt string) (string, error) {
+		if unlock, err := store.Lock(path); err == nil {
+			unlock()
+			t.Errorf("store not locked at serve's prompt %q", prompt)
+		}
+		f := credenza(t, 1, []string{pass, newPass, newPass}, "passwd", "-dir", dir)
+		if !strings.Contains(f.errb.String(), "locked") || len(f.prompts) != 0 {
+			t.Errorf("passwd during serve's prompt: stderr %q, prompts %q", f.errb, f.prompts)
+		}
+		return pass, nil
 	}
+	launch(t, dir, sio)
+	// Once serve listens, the lock is free for the admin API's saves.
+	credenzaIn(t, 0, pipeValue+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com", "example-token")
 }

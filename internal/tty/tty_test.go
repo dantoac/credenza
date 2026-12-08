@@ -206,3 +206,78 @@ func TestReadCancelledWhileWaiting(t *testing.T) {
 		t.Fatalf("out %q", out.String())
 	}
 }
+
+// sttyAlways puts an stty on PATH that appends its arguments to the
+// returned log file and exits 0 whatever its standard input is.
+func sttyAlways(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "stty.log")
+	script := "#!/bin/sh\necho \"$*\" >> \"$STTY_LOG\"\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "stty"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("STTY_LOG", log)
+	return log
+}
+
+func TestIsTerminal(t *testing.T) {
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { devNull.Close() })
+	t.Run("character device that is not a terminal", func(t *testing.T) {
+		if IsTerminal(devNull) {
+			t.Fatal("/dev/null is a terminal")
+		}
+	})
+	t.Run("pipe", func(t *testing.T) {
+		r, _ := pipe(t)
+		if IsTerminal(r) {
+			t.Fatal("a pipe is a terminal")
+		}
+	})
+	t.Run("regular file", func(t *testing.T) {
+		f, err := os.Create(filepath.Join(t.TempDir(), "value"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if IsTerminal(f) {
+			t.Fatal("a regular file is a terminal")
+		}
+	})
+	t.Run("probe asked of a character device", func(t *testing.T) {
+		log := sttyAlways(t)
+		if !IsTerminal(devNull) {
+			t.Fatal("stty -g succeeded and the file is not taken as a terminal")
+		}
+		if got := sttyCalls(t, log); got != "-g\n" {
+			t.Fatalf("stty calls %q", got)
+		}
+	})
+	t.Run("probe not run on a pipe", func(t *testing.T) {
+		log := sttyAlways(t)
+		r, _ := pipe(t)
+		if IsTerminal(r) {
+			t.Fatal("a pipe is a terminal")
+		}
+		if got := sttyCalls(t, log); got != "" {
+			t.Fatalf("stty calls %q", got)
+		}
+	})
+	t.Run("stty missing", func(t *testing.T) {
+		// A character device stays a terminal, so Read says stty is
+		// missing rather than a terminal being read with echo.
+		t.Setenv("PATH", t.TempDir())
+		if !IsTerminal(devNull) {
+			t.Fatal("character device not taken as a terminal without stty")
+		}
+		r, _ := pipe(t)
+		if IsTerminal(r) {
+			t.Fatal("a pipe is a terminal without stty")
+		}
+	})
+}

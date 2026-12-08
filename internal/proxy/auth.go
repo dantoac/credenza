@@ -5,14 +5,74 @@ package proxy
 
 import (
 	"encoding/base64"
+	"errors"
+	"net/http"
 	"strings"
+
+	"github.com/dantoac/credenza/internal/policy"
 )
 
-// Cred is a credential found in one Authorization header value.
+// Cred is a credential found in one credential header value.
 type Cred struct {
-	Scheme string // as sent: "token", "Bearer" or "Basic" (case kept)
+	Scheme string // Authorization only, as sent: "token", "Bearer" or "Basic" (case kept); empty for a raw value
 	User   string // Basic only
 	Token  string // the candidate temporary token
+}
+
+// Found is the credential of a request and the header it came in, one of
+// policy.CredentialHeaders.
+type Found struct {
+	Header string
+	Cred   Cred
+}
+
+// errNoCredential is FindCredential's error for a request with no
+// credential header at all.
+var errNoCredential = errors.New("no credential header")
+
+// FindCredential returns the one credential of h that holds a live token,
+// as lookup reports. It walks policy.CredentialHeaders: Authorization is
+// parsed with ParseAuthorization, the others hold the raw token, printable
+// with no space. A header with more than one value, no candidate holding
+// a live token or more than one (even the same token twice) is an error;
+// a value that does not parse is not a candidate.
+func FindCredential(h http.Header, lookup func(tok string) bool) (Found, error) {
+	var found []Found
+	present := false
+	for _, name := range policy.CredentialHeaders {
+		vals := h.Values(name)
+		if len(vals) == 0 {
+			continue
+		}
+		present = true
+		if len(vals) > 1 {
+			return Found{}, errors.New(name + ": more than one value")
+		}
+		var c Cred
+		if name == "Authorization" {
+			var ok bool
+			if c, ok = ParseAuthorization(vals[0]); !ok {
+				continue
+			}
+		} else {
+			if !printable(vals[0]) {
+				continue
+			}
+			c = Cred{Token: vals[0]}
+		}
+		if lookup(c.Token) {
+			found = append(found, Found{Header: name, Cred: c})
+		}
+	}
+	switch {
+	case !present:
+		return Found{}, errNoCredential
+	case len(found) == 0:
+		return Found{}, errors.New("no live token")
+	case len(found) > 1:
+		return Found{}, errors.New("live tokens in more than one header")
+	}
+	return found[0], nil
 }
 
 // ParseAuthorization accepts "token T", "Bearer T" (scheme case-insensitive)
@@ -46,12 +106,26 @@ func ParseAuthorization(v string) (Cred, bool) {
 }
 
 // WithSecret returns the header value with the token replaced by secret,
-// same scheme; Basic keeps User and re-encodes user:secret with base64.StdEncoding.
+// same scheme; Basic keeps User and re-encodes user:secret with
+// base64.StdEncoding. With no scheme (a raw header) it is secret alone.
 func (c Cred) WithSecret(secret string) string {
-	if strings.EqualFold(c.Scheme, "Basic") {
+	switch {
+	case c.Scheme == "":
+		return secret
+	case strings.EqualFold(c.Scheme, "Basic"):
 		return c.Scheme + " " + base64.StdEncoding.EncodeToString([]byte(c.User+":"+secret))
 	}
 	return c.Scheme + " " + secret
+}
+
+// credential returns the part of WithSecret(secret) that carries the
+// secret: the value without its scheme.
+func (c Cred) credential(secret string) string {
+	v := c.WithSecret(secret)
+	if c.Scheme == "" {
+		return v
+	}
+	return strings.TrimPrefix(v, c.Scheme+" ")
 }
 
 // printable reports whether s is non-empty and holds only bytes above space,

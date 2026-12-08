@@ -125,25 +125,37 @@ func TestServeWarnsNotAppendOnly(t *testing.T) {
 	}
 }
 
-// TestServeWrapsListener: serve closes a connection from outside -clients
-// at accept, without an answer.
+// TestServeWrapsListener: serve accepts through the proxy's Listener, so
+// a connection past the unauthenticated limit of one address is closed
+// at accept, without an answer, and counted.
 func TestServeWrapsListener(t *testing.T) {
 	dir := setupDir(t)
-	sio := newServeIO(pass, time.Now)
-	s := launchArgs(t, []string{"serve", "-dir", dir, "-listen", "127.0.0.1:0", "-clients", "10.0.0.0/8"}, sio)
+	s := startServe(t, dir)
+	var open []net.Conn
+	defer func() {
+		for _, c := range open {
+			c.Close()
+		}
+	}()
+	// Eight unauthenticated connections are the default limit per address.
+	for range 8 {
+		c, err := net.DialTimeout("tcp", s.proxyAddr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, c)
+	}
 	c, err := net.DialTimeout("tcp", s.proxyAddr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	c.Write([]byte("CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n"))
-	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	c.Write([]byte("CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n"))
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	n, err := c.Read(make([]byte, 64))
 	var ne interface{ Timeout() bool }
 	if n != 0 || err == nil || errors.As(err, &ne) && ne.Timeout() {
 		t.Fatalf("read %d bytes, %v; want the connection closed with no answer", n, err)
 	}
-	if !strings.Contains(sio.errb.String(), "(client 1, not-connect 0, conn-limit 0, rate-limited 0)") {
-		t.Fatalf("stderr %q", sio.errb)
-	}
+	waitFor(t, "the conn-limit count", func() bool { return strings.Contains(s.io.errb.String(), "conn-limit 1,") })
 }

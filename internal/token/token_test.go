@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,41 +43,82 @@ func ghGrant() policy.Grant {
 		Secret: "gh-app",
 		TTL:    time.Hour,
 		Allow: []policy.Rule{
-			{Host: "api.github.com", Methods: []string{"GET", "POST"}, Paths: []string{"/repos/example/app/"}},
-			{Host: "github.com", Methods: []string{"GET", "POST"}, Paths: []string{"/example/app.git/"}},
+			{Host: "api.example.com", Methods: []string{"GET", "POST"}, Paths: []string{"/repos/example/app/"}},
+			{Host: "api.example.com", Methods: []string{"GET"}, Paths: []string{"/example/app.git/"}},
 		},
 	}
 }
 
-func claudeGrant() policy.Grant {
+func keyGrant() policy.Grant {
 	return policy.Grant{
-		Env:         "CLAUDE_CODE_OAUTH_TOKEN",
-		Secret:      "claude",
+		Env:         "API_KEY",
+		Secret:      "api-key",
 		TTL:         2 * time.Hour,
-		TokenPrefix: "sk-ant-oat01-",
+		TokenPrefix: "canary-",
 		Allow: []policy.Rule{
-			{Host: "api.anthropic.com", Methods: []string{"POST"}, Paths: []string{"/v1/messages"}},
+			{Host: "example.com", Methods: []string{"POST"}, Paths: []string{"/v1/messages"}},
 		},
 	}
 }
 
-func TestMintFormatAndOrder(t *testing.T) {
-	c := &clock{now: t0}
-	r := NewRegistry(c.Now)
-	gh, cl := ghGrant(), claudeGrant()
-	got, err := r.Mint("T1", "example/app", []policy.Grant{gh, cl})
+func bindings() map[string]policy.Binding {
+	return map[string]policy.Binding{
+		"gh-app":  {Hosts: []string{"api.example.com"}, Header: "Authorization", DenyPaths: []string{"/admin/"}},
+		"api-key": {Hosts: []string{"example.com"}, Header: "X-Api-Key"},
+	}
+}
+
+// spec is a lease of owner for scope pool/app presented by worker-1.
+func spec(owner string, grants ...policy.Grant) MintSpec {
+	return MintSpec{
+		Owner: owner, Scope: "pool/app", Presenters: []string{"worker-1"},
+		Grants: grants, Bindings: bindings(),
+	}
+}
+
+// mint mints s or fails the test.
+func mint(t *testing.T, r *Registry, s MintSpec) (string, []Issued) {
+	t.Helper()
+	lease, _, issued, err := r.Mint(s)
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	if len(got) != 2 || got[0].Env != "CLAUDE_CODE_OAUTH_TOKEN" || got[1].Env != "GH_TOKEN" {
-		t.Fatalf("Mint order = %+v, want [CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN]", got)
+	return lease, issued
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+const maxSession = 24 * time.Hour
+
+func TestMintFormatAndOrder(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	gh, key := ghGrant(), keyGrant()
+	lease, expires, got, err := r.Mint(spec("laptop", gh, key))
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	if !regexp.MustCompile(`^ls_[A-Za-z0-9_-]{22}$`).MatchString(lease) {
+		t.Fatalf("lease = %q, want ls_ and 16 bytes base64url", lease)
+	}
+	if !expires.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("expires = %v, want the earliest token expiry %v", expires, t0.Add(time.Hour))
+	}
+	if len(got) != 2 || got[0].Env != "API_KEY" || got[1].Env != "GH_TOKEN" {
+		t.Fatalf("Mint order = %+v, want [API_KEY GH_TOKEN]", got)
 	}
 	formats := []struct {
 		re    *regexp.Regexp
 		grant policy.Grant
 	}{
-		{regexp.MustCompile(`^sk-ant-oat01-[A-Za-z0-9_-]{43}$`), cl},
-		{regexp.MustCompile(`^fbt_[A-Za-z0-9_-]{43}$`), gh},
+		{regexp.MustCompile(`^canary-[A-Za-z0-9_-]{43}$`), key},
+		{regexp.MustCompile(`^crz_[A-Za-z0-9_-]{43}$`), gh},
 	}
 	for i, f := range formats {
 		if !f.re.MatchString(got[i].Token) {
@@ -86,8 +128,10 @@ func TestMintFormatAndOrder(t *testing.T) {
 		if !ok {
 			t.Fatalf("Lookup(%s token) = false, want true", got[i].Env)
 		}
+		b := bindings()[f.grant.Secret]
 		want := Scope{
-			Task: "T1", Project: "example/app", Env: f.grant.Env, Secret: f.grant.Secret,
+			Lease: lease, Owner: "laptop", ScopeName: "pool/app", Env: f.grant.Env, Secret: f.grant.Secret,
+			Header: b.Header, DenyPaths: b.DenyPaths, Presenters: []string{"worker-1"},
 			Rules: f.grant.Allow, Expires: t0.Add(f.grant.TTL), Started: t0,
 		}
 		if s.Done == nil {
@@ -100,78 +144,260 @@ func TestMintFormatAndOrder(t *testing.T) {
 	}
 }
 
-func TestMintTwiceKeepsOldTokens(t *testing.T) {
+func TestDefaultPrefixCrz(t *testing.T) {
 	r := NewRegistry((&clock{now: t0}).Now)
-	grants := []policy.Grant{ghGrant(), claudeGrant()}
-	seen := map[string]bool{}
-	for range 2 {
-		got, err := r.Mint("T", "example/app", grants)
-		if err != nil {
-			t.Fatalf("Mint: %v", err)
+	g := ghGrant()
+	g.TokenPrefix = ""
+	_, got := mint(t, r, spec("laptop", g))
+	if !strings.HasPrefix(got[0].Token, policy.DefaultTokenPrefix) || policy.DefaultTokenPrefix != "crz_" {
+		t.Fatalf("token %q, want prefix crz_", got[0].Token)
+	}
+}
+
+func TestMintSelfFixedTTL(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	g := ghGrant()
+	g.TTL = 5 * time.Minute
+	s := MintSpec{
+		Owner: "laptop", Scope: "pool/app", Presenters: []string{"laptop"},
+		Grants: []policy.Grant{g, keyGrant()}, Bindings: bindings(),
+		Self: true, SelfTTL: 12 * time.Hour,
+	}
+	lease, expires, got, err := r.Mint(s)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	want := t0.Add(12 * time.Hour)
+	if !expires.Equal(want) {
+		t.Fatalf("expires = %v, want %v", expires, want)
+	}
+	for _, is := range got {
+		sc, ok := r.Lookup(is.Token)
+		if !ok || !sc.Expires.Equal(want) || !sc.Self || sc.Lease != lease {
+			t.Fatalf("Lookup(%s) = %+v, %v; want Self and Expires %v", is.Env, sc, ok, want)
 		}
+	}
+}
+
+func TestMintTwiceTwoLeases(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	grants := []policy.Grant{ghGrant(), keyGrant()}
+	seen := map[string]bool{}
+	leases := map[string]bool{}
+	for range 2 {
+		lease, got := mint(t, r, spec("laptop", grants...))
+		leases[lease] = true
 		for _, is := range got {
 			seen[is.Token] = true
 		}
 	}
-	if len(seen) != 4 {
-		t.Fatalf("distinct tokens = %d, want 4", len(seen))
+	if len(seen) != 4 || len(leases) != 2 {
+		t.Fatalf("distinct tokens = %d, leases = %d; want 4 and 2", len(seen), len(leases))
 	}
 	for tok := range seen {
 		if _, ok := r.Lookup(tok); !ok {
 			t.Errorf("Lookup(%q) = false after a second Mint, want true", tok)
 		}
 	}
+	if n := len(r.Leases("laptop")); n != 2 {
+		t.Fatalf("Leases(laptop) = %d, want 2", n)
+	}
 }
 
-func TestRevoke(t *testing.T) {
+// TestMintRejects: Mint refuses input that would put an unvalidated value
+// into a Scope, and issues no token.
+func TestMintRejects(t *testing.T) {
+	zeroTTL := ghGrant()
+	zeroTTL.TTL = 0
+	unbound := keyGrant()
+	unbound.Secret = "missing"
+	self := func(presenters []string, ttl time.Duration) MintSpec {
+		s := spec("laptop", ghGrant())
+		s.Presenters, s.Self, s.SelfTTL = presenters, true, ttl
+		return s
+	}
+	with := func(f func(*MintSpec)) MintSpec {
+		s := spec("laptop", ghGrant())
+		f(&s)
+		return s
+	}
 	cases := []struct {
-		name, task string
-		want       int
-		gone       bool // T's tokens are gone after Revoke
+		name string
+		spec MintSpec
 	}{
-		{"task with two tokens", "T", 2, true},
-		{"unknown task", "nope", 0, false},
+		{"no owner", with(func(s *MintSpec) { s.Owner = "" })},
+		{"bad scope", with(func(s *MintSpec) { s.Scope = "pool//app" })},
+		{"no presenters", with(func(s *MintSpec) { s.Presenters = nil })},
+		{"empty presenter", with(func(s *MintSpec) { s.Presenters = []string{"worker-1", ""} })},
+		{"no grants", with(func(s *MintSpec) { s.Grants = nil })},
+		{"zero TTL", with(func(s *MintSpec) { s.Grants = []policy.Grant{keyGrant(), zeroTTL} })},
+		{"no binding", with(func(s *MintSpec) { s.Grants = []policy.Grant{ghGrant(), unbound} })},
+		{"self for another", self([]string{"worker-1"}, time.Hour)},
+		{"self shared", self([]string{"laptop", "worker-1"}, time.Hour)},
+		{"self no TTL", self([]string{"laptop"}, 0)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := NewRegistry((&clock{now: t0}).Now)
-			mine, err := r.Mint("T", "example/app", []policy.Grant{ghGrant(), claudeGrant()})
-			if err != nil {
-				t.Fatalf("Mint: %v", err)
+			lease, _, got, err := r.Mint(tc.spec)
+			if err == nil || got != nil || lease != "" {
+				t.Fatalf("Mint = %q, %v, %v; want nothing and an error", lease, got, err)
 			}
-			// "T1" shares the prefix "T": Revoke must match the task exactly.
-			other, err := r.Mint("T1", "example/app", []policy.Grant{ghGrant()})
-			if err != nil {
-				t.Fatalf("Mint: %v", err)
-			}
-			if n := r.Revoke(tc.task); n != tc.want {
-				t.Fatalf("Revoke(%q) = %d, want %d", tc.task, n, tc.want)
-			}
-			for _, is := range mine {
-				if _, ok := r.Lookup(is.Token); ok == tc.gone {
-					t.Errorf("Lookup(T %s) = %v, want %v", is.Env, ok, !tc.gone)
-				}
-			}
-			if _, ok := r.Lookup(other[0].Token); !ok {
-				t.Errorf("Lookup(T1 token) = false, want true")
+			if r.HostAllowed("example.com") || r.Prune() != 0 || r.RevokeOwner("laptop") != 0 {
+				t.Fatalf("a refused Mint left tokens in the registry")
 			}
 		})
+	}
+}
+
+// TestMintPresentersDeduplicated: the presenters of a lease are a sorted
+// set, so DropPresenter removes a name once and for all.
+func TestMintPresentersDeduplicated(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	s := spec("laptop", ghGrant())
+	s.Presenters = []string{"worker-1", "laptop", "worker-1"}
+	_, got := mint(t, r, s)
+	sc, _ := r.Lookup(got[0].Token)
+	if !reflect.DeepEqual(sc.Presenters, []string{"laptop", "worker-1"}) {
+		t.Fatalf("Presenters = %v, want [laptop worker-1]", sc.Presenters)
+	}
+}
+
+func TestRevoke(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	lease, mine := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	_, other := mint(t, r, spec("laptop", ghGrant()))
+	if n, err := r.Revoke(lease, "worker-1"); !errors.Is(err, ErrNotOwner) || n != 0 {
+		t.Fatalf("Revoke by another client = %d, %v; want 0, ErrNotOwner", n, err)
+	}
+	if n, err := r.Revoke(lease, "laptop"); err != nil || n != 2 {
+		t.Fatalf("Revoke = %d, %v; want 2, nil", n, err)
+	}
+	for _, is := range mine {
+		if _, ok := r.Lookup(is.Token); ok {
+			t.Errorf("Lookup(%s) after Revoke = true", is.Env)
+		}
+	}
+	if _, ok := r.Lookup(other[0].Token); !ok {
+		t.Fatal("Revoke of one lease dropped another lease of the same owner")
+	}
+	if n, err := r.Revoke(lease, "laptop"); err != nil || n != 0 {
+		t.Fatalf("second Revoke = %d, %v; want 0, nil", n, err)
+	}
+	if n, err := r.Revoke("ls_nope", "laptop"); err != nil || n != 0 {
+		t.Fatalf("Revoke of an unknown lease = %d, %v; want 0, nil", n, err)
+	}
+}
+
+func TestRevokeOwnerClosesDone(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, a := mint(t, r, spec("laptop", ghGrant()))
+	_, b := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	_, other := mint(t, r, spec("laptop-2", ghGrant()))
+	sa, _ := r.Lookup(a[0].Token)
+	sb, _ := r.Lookup(b[1].Token)
+	so, _ := r.Lookup(other[0].Token)
+	if closed(sa.Done) || closed(sb.Done) || closed(so.Done) {
+		t.Fatal("Done closed before RevokeOwner")
+	}
+	// "laptop-2" shares the prefix "laptop": the owner must match exactly.
+	if n := r.RevokeOwner("laptop"); n != 3 {
+		t.Fatalf("RevokeOwner = %d, want 3", n)
+	}
+	if !closed(sa.Done) || !closed(sb.Done) || closed(so.Done) {
+		t.Fatal("RevokeOwner(laptop) must close the Done channels of its leases and only those")
+	}
+	if len(r.Leases("laptop")) != 0 || len(r.Leases("laptop-2")) != 1 {
+		t.Fatal("RevokeOwner left leases of the owner or took another owner's")
+	}
+	if n := r.RevokeOwner("laptop"); n != 0 {
+		t.Fatalf("second RevokeOwner = %d, want 0", n)
+	}
+	_, again := mint(t, r, spec("laptop", ghGrant()))
+	if s, _ := r.Lookup(again[0].Token); closed(s.Done) {
+		t.Fatal("a mint after RevokeOwner got a closed channel")
+	}
+}
+
+func TestDropPresenterRevokesOrphans(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, solo := mint(t, r, spec("laptop", ghGrant()))
+	shared := spec("laptop", keyGrant())
+	shared.Presenters = []string{"worker-1", "worker-2"}
+	_, both := mint(t, r, shared)
+	ss, _ := r.Lookup(solo[0].Token)
+	sb, _ := r.Lookup(both[0].Token)
+	if n := r.DropPresenter("w1"); n != 0 {
+		t.Fatalf("DropPresenter of an unknown name = %d, want 0", n)
+	}
+	if n := r.DropPresenter("worker-1"); n != 1 {
+		t.Fatalf("DropPresenter(worker-1) = %d, want 1", n)
+	}
+	if !closed(ss.Done) {
+		t.Fatal("the lease left with no presenters kept its Done open")
+	}
+	if _, ok := r.Lookup(solo[0].Token); ok {
+		t.Fatal("the lease left with no presenters is still live")
+	}
+	after, ok := r.Lookup(both[0].Token)
+	if !ok || !reflect.DeepEqual(after.Presenters, []string{"worker-2"}) {
+		t.Fatalf("shared lease after DropPresenter = %+v, %v; want live with [worker-2]", after, ok)
+	}
+	// The dropped presenter's requests in flight end; new ones under the
+	// narrowed lease get an open channel.
+	if !closed(sb.Done) || closed(after.Done) {
+		t.Fatal("DropPresenter must close the shared lease's old Done and give an open new one")
+	}
+	if r.HostAllowedFor("worker-1", "example.com") || !r.HostAllowedFor("worker-2", "example.com") {
+		t.Fatal("HostAllowedFor does not follow DropPresenter")
+	}
+}
+
+// TestDropPresenterSelfLease: a Self lease goes when its owner, its only
+// presenter, is dropped.
+func TestDropPresenterSelfLease(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	s := spec("laptop", ghGrant(), keyGrant())
+	s.Presenters, s.Self, s.SelfTTL = []string{"laptop"}, true, 12*time.Hour
+	_, got := mint(t, r, s)
+	sc, _ := r.Lookup(got[0].Token)
+	if n := r.DropPresenter("laptop"); n != 2 {
+		t.Fatalf("DropPresenter(laptop) = %d, want 2", n)
+	}
+	if !closed(sc.Done) || len(r.Leases("laptop")) != 0 {
+		t.Fatal("the Self lease survived its owner")
+	}
+}
+
+func TestHostAllowedForPresenter(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	mint(t, r, spec("laptop", ghGrant()))
+	cases := []struct {
+		presenter, host string
+		want            bool
+	}{
+		{"worker-1", "api.example.com", true},
+		{"laptop", "api.example.com", false}, // the owner is not a presenter
+		{"worker-1", "example.com", false},
+		{"", "api.example.com", false},
+	}
+	for _, tc := range cases {
+		if got := r.HostAllowedFor(tc.presenter, tc.host); got != tc.want {
+			t.Errorf("HostAllowedFor(%q, %q) = %v, want %v", tc.presenter, tc.host, got, tc.want)
+		}
 	}
 }
 
 func TestExpiry(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
+	_, got := mint(t, r, spec("laptop", ghGrant()))
 	tok := got[0].Token
 	c.Set(t0.Add(59 * time.Minute))
 	if _, ok := r.Lookup(tok); !ok {
 		t.Fatalf("Lookup at +59m = false, want true")
 	}
-	if !r.HostAllowed("api.github.com") {
+	if !r.HostAllowed("api.example.com") || !r.HostAllowedFor("worker-1", "api.example.com") {
 		t.Fatalf("HostAllowed at +59m = false, want true")
 	}
 	if n := r.Prune(); n != 0 {
@@ -181,8 +407,11 @@ func TestExpiry(t *testing.T) {
 	if _, ok := r.Lookup(tok); ok {
 		t.Fatalf("Lookup at +60m = true, want false")
 	}
-	if r.HostAllowed("api.github.com") {
+	if r.HostAllowed("api.example.com") || r.HostAllowedFor("worker-1", "api.example.com") {
 		t.Fatalf("HostAllowed after expiry = true, want false")
+	}
+	if len(r.Leases("laptop")) != 0 {
+		t.Fatal("Leases lists an expired lease")
 	}
 	if n := r.Prune(); n != 1 {
 		t.Fatalf("Prune = %d, want 1", n)
@@ -192,20 +421,20 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
-// TestMixedExpiry is beyond the plan list: one expired token must not
-// hide a live one for the same host, nor take it along on Prune.
+// TestMixedExpiry: one expired token must not hide a live one for the
+// same host, nor take it along on Prune.
 func TestMixedExpiry(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
 	long := ghGrant()
 	long.Env, long.TTL = "GH_TOKEN_LONG", 2*time.Hour
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant(), long})
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
+	_, got := mint(t, r, spec("laptop", ghGrant(), long))
 	c.Set(t0.Add(90 * time.Minute))
-	if !r.HostAllowed("api.github.com") {
+	if !r.HostAllowed("api.example.com") {
 		t.Fatalf("HostAllowed with one live token = false, want true")
+	}
+	if ls := r.Leases("laptop"); len(ls) != 1 || !ls[0].Expires.Equal(t0.Add(2*time.Hour)) {
+		t.Fatalf("Leases = %+v, want one expiring with its live token", ls)
 	}
 	if n := r.Prune(); n != 1 {
 		t.Fatalf("Prune = %d, want 1", n)
@@ -221,19 +450,16 @@ func TestMixedExpiry(t *testing.T) {
 func TestHostAllowed(t *testing.T) {
 	empty := NewRegistry((&clock{now: t0}).Now)
 	r := NewRegistry((&clock{now: t0}).Now)
-	if _, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()}); err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
+	mint(t, r, spec("laptop", ghGrant()))
 	cases := []struct {
 		name string
 		reg  *Registry
 		host string
 		want bool
 	}{
-		{"api.github.com", r, "api.github.com", true},
-		{"github.com", r, "github.com", true},
-		{"other host", r, "api.anthropic.com", false},
-		{"empty registry", empty, "api.github.com", false},
+		{"api.example.com", r, "api.example.com", true},
+		{"other host", r, "example.com", false},
+		{"empty registry", empty, "api.example.com", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -244,87 +470,59 @@ func TestHostAllowed(t *testing.T) {
 	}
 }
 
-func TestValidTaskID(t *testing.T) {
-	cases := []struct {
-		in   string
-		want bool
-	}{
-		{"t-1.a_B", true},
-		{strings.Repeat("a", 64), true},
-		{strings.Repeat("a", 65), false},
-		{"", false},
-		{"a/b", false},
-		{"a b", false},
-		{"a;b", false},
-		// Cases beyond the plan list.
-		{"a\n", false},
-		{"é", false},
+func TestLeases(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	a, _ := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	other := spec("laptop", keyGrant())
+	other.Scope = "pool/other"
+	b, _ := mint(t, r, other)
+	mint(t, r, spec("laptop-2", ghGrant()))
+	want := []LeaseInfo{
+		{Lease: a, Scope: "pool/app", Presenters: []string{"worker-1"}, Expires: t0.Add(time.Hour)},
+		{Lease: b, Scope: "pool/other", Presenters: []string{"worker-1"}, Expires: t0.Add(2 * time.Hour)},
 	}
-	for _, tc := range cases {
-		t.Run(fmt.Sprintf("%q", tc.in), func(t *testing.T) {
-			if got := ValidTaskID(tc.in); got != tc.want {
-				t.Fatalf("ValidTaskID(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		})
+	got := r.Leases("laptop")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Leases = %+v, want %+v", got, want)
 	}
-}
-
-// TestMintRejects is beyond the plan list: Mint refuses input that would
-// put an unvalidated task or project into a Scope, and issues no token.
-func TestMintRejects(t *testing.T) {
-	zeroTTL := ghGrant()
-	zeroTTL.TTL = 0
-	cases := []struct {
-		name, task, project string
-		grants              []policy.Grant
-	}{
-		{"bad task", "a/b", "example/app", []policy.Grant{ghGrant()}},
-		{"bad project", "T", "app", []policy.Grant{ghGrant()}},
-		{"no grants", "T", "example/app", nil},
-		{"zero TTL", "T", "example/app", []policy.Grant{claudeGrant(), zeroTTL}},
+	got[0].Presenters[0] = "changed"
+	if r.Leases("laptop")[0].Presenters[0] != "worker-1" {
+		t.Fatal("Leases returned the stored presenters slice")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := NewRegistry((&clock{now: t0}).Now)
-			got, err := r.Mint(tc.task, tc.project, tc.grants)
-			if err == nil || got != nil {
-				t.Fatalf("Mint = %v, %v; want nil and an error", got, err)
-			}
-			if r.HostAllowed("api.anthropic.com") || r.Prune() != 0 || r.Revoke(tc.task) != 0 {
-				t.Fatalf("a refused Mint left tokens in the registry")
-			}
-		})
+	if got := r.Leases("nobody"); len(got) != 0 {
+		t.Fatalf("Leases(nobody) = %+v, want none", got)
 	}
 }
 
-// TestScopeIsolated is beyond the plan list: neither the caller's grant
-// slices nor a Lookup result can change the rules of a stored token.
+// TestScopeIsolated: neither the caller's slices nor a Lookup result can
+// change a stored token.
 func TestScopeIsolated(t *testing.T) {
 	r := NewRegistry((&clock{now: t0}).Now)
-	g := ghGrant()
-	got, err := r.Mint("T", "example/app", []policy.Grant{g})
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
+	s := spec("laptop", ghGrant())
+	_, got := mint(t, r, s)
+	s.Grants[0].Allow[0].Host = "evil.example.com"
+	s.Grants[0].Allow[0].Paths[0] = "/"
+	s.Presenters[0] = "laptop"
+	s.Bindings["gh-app"].DenyPaths[0] = "/other/"
+	sc, _ := r.Lookup(got[0].Token)
+	sc.Rules[1].Methods[0] = "DELETE"
+	sc.Presenters[0] = "laptop"
+	sc.DenyPaths[0] = "/other/"
+	sc, _ = r.Lookup(got[0].Token)
+	if !reflect.DeepEqual(sc.Rules, ghGrant().Allow) {
+		t.Fatalf("stored rules = %+v, want %+v", sc.Rules, ghGrant().Allow)
 	}
-	g.Allow[0].Host = "evil.example.com"
-	g.Allow[0].Paths[0] = "/"
-	s, _ := r.Lookup(got[0].Token)
-	s.Rules[1].Methods[0] = "DELETE"
-	s, _ = r.Lookup(got[0].Token)
-	if !reflect.DeepEqual(s.Rules, ghGrant().Allow) {
-		t.Fatalf("stored rules = %+v, want %+v", s.Rules, ghGrant().Allow)
+	if !reflect.DeepEqual(sc.Presenters, []string{"worker-1"}) || !reflect.DeepEqual(sc.DenyPaths, []string{"/admin/"}) {
+		t.Fatalf("stored presenters %v, deny paths %v changed", sc.Presenters, sc.DenyPaths)
 	}
-	if r.HostAllowed("evil.example.com") {
-		t.Fatalf("HostAllowed follows a change to the caller's grant")
+	if r.HostAllowed("evil.example.com") || r.HostAllowedFor("laptop", "api.example.com") {
+		t.Fatalf("the registry follows a change to the caller's spec")
 	}
 }
 
 func TestNilClockUsesTimeNow(t *testing.T) {
 	r := NewRegistry(nil)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
+	_, got := mint(t, r, spec("laptop", ghGrant()))
 	s, ok := r.Lookup(got[0].Token)
 	if !ok {
 		t.Fatalf("Lookup = false, want true")
@@ -334,27 +532,39 @@ func TestNilClockUsesTimeNow(t *testing.T) {
 	}
 }
 
+// TestConcurrentUse runs under -race: Lookup and the host checks against
+// concurrent Mint, Renew, Revoke, DropPresenter and Prune.
 func TestConcurrentUse(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	grants := []policy.Grant{ghGrant(), claudeGrant()}
+	grants := []policy.Grant{ghGrant(), keyGrant()}
 	var wg sync.WaitGroup
 	for w := range 4 {
-		task := fmt.Sprintf("T%d", w)
+		owner := fmt.Sprintf("laptop-%d", w)
 		wg.Go(func() {
 			for i := range 200 {
-				got, err := r.Mint(task, "example/app", grants)
+				s := spec(owner, grants...)
+				s.Presenters = []string{owner, "worker-1"}
+				lease, _, got, err := r.Mint(s)
 				if err != nil {
 					t.Errorf("Mint: %v", err)
 					return
 				}
 				r.Lookup(got[0].Token)
-				r.HostAllowed("api.github.com")
+				r.HostAllowed("api.example.com")
+				r.HostAllowedFor(owner, "api.example.com")
+				r.Leases(owner)
 				if i%7 == 0 {
-					r.Renew(task, grants, time.Hour)
+					r.Renew(lease, owner, grants, bindings(), time.Hour)
 				}
 				if i%10 == 0 {
-					r.Revoke(task)
+					r.Revoke(lease, owner)
+				}
+				if i%13 == 0 {
+					r.DropPresenter(owner)
+				}
+				if i%17 == 0 {
+					r.RevokeOwner(owner)
 				}
 			}
 		})
@@ -363,6 +573,7 @@ func TestConcurrentUse(t *testing.T) {
 		for i := range 200 {
 			c.Set(t0.Add(time.Duration(i) * time.Minute))
 			r.Prune()
+			r.DropPresenter("worker-1")
 		}
 	})
 	wg.Wait()
@@ -375,75 +586,36 @@ func TestMintCap(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
 	r.max = 3
-	first, err := r.Mint("A", "example/app", []policy.Grant{ghGrant(), claudeGrant()})
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
+	_, first := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
 	if err := r.Room(1); err != nil {
 		t.Fatalf("Room(1) = %v, want nil", err)
 	}
 	if err := r.Room(2); !errors.Is(err, ErrFull) {
 		t.Fatalf("Room(2) = %v, want ErrFull", err)
 	}
-	got, err := r.Mint("B", "example/app", []policy.Grant{ghGrant(), claudeGrant()})
-	if !errors.Is(err, ErrFull) || got != nil {
-		t.Fatalf("Mint beyond the cap = %v, %v; want ErrFull", got, err)
+	lease, _, got, err := r.Mint(spec("laptop-2", ghGrant(), keyGrant()))
+	if !errors.Is(err, ErrFull) || got != nil || lease != "" {
+		t.Fatalf("Mint beyond the cap = %q, %v, %v; want ErrFull", lease, got, err)
 	}
-	if n := r.Revoke("B"); n != 0 {
+	if n := r.RevokeOwner("laptop-2"); n != 0 {
 		t.Fatalf("a refused Mint added %d tokens", n)
 	}
 	// Expired tokens that Prune has not dropped yet do not count.
 	c.Set(t0.Add(3 * time.Hour))
-	if _, err := r.Mint("B", "example/app", []policy.Grant{ghGrant(), claudeGrant()}); err != nil {
-		t.Fatalf("Mint after expiry: %v", err)
-	}
+	mint(t, r, spec("laptop-2", ghGrant(), keyGrant()))
 	if _, ok := r.Lookup(first[0].Token); ok {
 		t.Fatal("expired token still live")
 	}
 }
 
-func closed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
-func TestDoneSignal(t *testing.T) {
-	c := &clock{now: t0}
-	r := NewRegistry(c.Now)
-	a, _ := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	b, _ := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	other, _ := r.Mint("U", "example/app", []policy.Grant{ghGrant()})
-	sa, _ := r.Lookup(a[0].Token)
-	sb, _ := r.Lookup(b[0].Token)
-	su, _ := r.Lookup(other[0].Token)
-	if closed(sa.Done) || closed(sb.Done) || closed(su.Done) {
-		t.Fatal("Done closed before Revoke")
-	}
-	r.Revoke("T")
-	if !closed(sa.Done) || !closed(sb.Done) || closed(su.Done) {
-		t.Fatal("Revoke(T) must close the Done channels of T's tokens and only those")
-	}
-	again, _ := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if s, _ := r.Lookup(again[0].Token); closed(s.Done) {
-		t.Fatal("a mint after Revoke got a closed channel")
-	}
-}
-
 // TestPruneClosesDone: an expired token's requests in flight end when
-// Prune drops it; a live token of the same task is untouched.
+// Prune drops it; a live token of the same lease is untouched.
 func TestPruneClosesDone(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
 	long := ghGrant()
 	long.Env, long.TTL = "GH_TOKEN_LONG", 2*time.Hour
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant(), long})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, got := mint(t, r, spec("laptop", ghGrant(), long))
 	done := map[string]<-chan struct{}{}
 	for _, is := range got {
 		s, _ := r.Lookup(is.Token)
@@ -461,19 +633,14 @@ func TestPruneClosesDone(t *testing.T) {
 	}
 }
 
-const maxSession = 24 * time.Hour
-
 func TestRenewExtendsExpiry(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant(), claudeGrant()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	lease, got := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
 	c.Set(t0.Add(50 * time.Minute))
-	live, err := r.Renew("T", []policy.Grant{ghGrant(), claudeGrant()}, maxSession)
-	if err != nil || live != 2 {
-		t.Fatalf("Renew = %d, %v; want 2, nil", live, err)
+	exp, err := r.Renew(lease, "laptop", []policy.Grant{ghGrant(), keyGrant()}, bindings(), maxSession)
+	if want := t0.Add(110 * time.Minute); err != nil || !exp.Equal(want) {
+		t.Fatalf("Renew = %v, %v; want %v, nil", exp, err, want)
 	}
 	for _, is := range got {
 		s, ok := r.Lookup(is.Token)
@@ -481,8 +648,8 @@ func TestRenewExtendsExpiry(t *testing.T) {
 			t.Fatalf("Lookup(%s) after Renew = false", is.Env)
 		}
 		ttl := ghGrant().TTL
-		if is.Env == "CLAUDE_CODE_OAUTH_TOKEN" {
-			ttl = claudeGrant().TTL
+		if is.Env == "API_KEY" {
+			ttl = keyGrant().TTL
 		}
 		if want := t0.Add(50*time.Minute + ttl); !s.Expires.Equal(want) {
 			t.Errorf("%s Expires = %v, want %v", is.Env, s.Expires, want)
@@ -503,18 +670,39 @@ func TestRenewExtendsExpiry(t *testing.T) {
 	}
 }
 
+func TestRenewOnlyOwner(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	lease, got := mint(t, r, spec("a", ghGrant()))
+	before, _ := r.Lookup(got[0].Token)
+	if _, err := r.Renew(lease, "b", []policy.Grant{ghGrant()}, bindings(), maxSession); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("Renew by b = %v, want ErrNotOwner", err)
+	}
+	if after, ok := r.Lookup(got[0].Token); !ok || !after.Expires.Equal(before.Expires) {
+		t.Fatalf("a refused Renew changed the lease: %+v, %v", after, ok)
+	}
+}
+
+func TestRenewSelfLeaseRefused(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	s := spec("laptop", ghGrant())
+	s.Presenters, s.Self, s.SelfTTL = []string{"laptop"}, true, 12*time.Hour
+	lease, got := mint(t, r, s)
+	if _, err := r.Renew(lease, "laptop", []policy.Grant{ghGrant()}, bindings(), maxSession); !errors.Is(err, ErrSelfLease) {
+		t.Fatalf("Renew of a Self lease = %v, want ErrSelfLease", err)
+	}
+	if sc, ok := r.Lookup(got[0].Token); !ok || !sc.Expires.Equal(t0.Add(12*time.Hour)) {
+		t.Fatalf("a refused Renew changed the Self lease: %+v, %v", sc, ok)
+	}
+}
+
 func TestRenewAfterExpiryFails(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	lease, got := mint(t, r, spec("laptop", ghGrant()))
 	s, _ := r.Lookup(got[0].Token)
 	c.Set(t0.Add(time.Hour))
-	live, err := r.Renew("T", []policy.Grant{ghGrant()}, maxSession)
-	if !errors.Is(err, ErrNoTokens) || live != 0 {
-		t.Fatalf("Renew after expiry = %d, %v; want 0, ErrNoTokens", live, err)
+	if _, err := r.Renew(lease, "laptop", []policy.Grant{ghGrant()}, bindings(), maxSession); !errors.Is(err, ErrNoTokens) {
+		t.Fatalf("Renew after expiry = %v; want ErrNoTokens", err)
 	}
 	if _, ok := r.Lookup(got[0].Token); ok {
 		t.Fatal("an expired token came back to life")
@@ -522,36 +710,37 @@ func TestRenewAfterExpiryFails(t *testing.T) {
 	if !closed(s.Done) {
 		t.Fatal("Renew left the expired token's Done open")
 	}
-	if live, err := r.Renew("nope", []policy.Grant{ghGrant()}, maxSession); !errors.Is(err, ErrNoTokens) || live != 0 {
-		t.Fatalf("Renew of an unknown task = %d, %v; want 0, ErrNoTokens", live, err)
+	if _, err := r.Renew("ls_nope", "laptop", []policy.Grant{ghGrant()}, bindings(), maxSession); !errors.Is(err, ErrNoTokens) {
+		t.Fatalf("Renew of an unknown lease = %v; want ErrNoTokens", err)
 	}
 }
 
-// TestRenewAppliesCurrentPolicy: renew replaces the rules with the
-// grant's current ones, so a rule removed from the policy stops working.
-func TestRenewAppliesCurrentPolicy(t *testing.T) {
+// TestRenewAppliesCurrentScope: renew replaces the rules and the binding
+// with the current ones, so a rule removed from the scope stops working.
+func TestRenewAppliesCurrentScope(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	two := ghGrant()
+	two.Allow = append(two.Allow, policy.Rule{Host: "example.com", Methods: []string{"GET"}, Paths: []string{"/"}})
+	lease, got := mint(t, r, spec("laptop", two))
 	tight := ghGrant()
-	tight.Allow = tight.Allow[:1] // github.com removed
+	tight.Allow = tight.Allow[:1]
 	tight.Allow[0].Methods = []string{"GET"}
 	tight.TTL = 5 * time.Minute
-	if _, err := r.Renew("T", []policy.Grant{tight}, maxSession); err != nil {
+	b := bindings()
+	b["gh-app"] = policy.Binding{Hosts: []string{"api.example.com"}, Header: "X-Api-Key", DenyPaths: []string{"/x/"}}
+	if _, err := r.Renew(lease, "laptop", []policy.Grant{tight}, b, maxSession); err != nil {
 		t.Fatal(err)
 	}
 	s, ok := r.Lookup(got[0].Token)
 	if !ok {
 		t.Fatal("token gone after Renew")
 	}
-	if !reflect.DeepEqual(s.Rules, tight.Allow) {
-		t.Fatalf("rules after Renew = %+v, want %+v", s.Rules, tight.Allow)
+	if !reflect.DeepEqual(s.Rules, tight.Allow) || s.Header != "X-Api-Key" || !reflect.DeepEqual(s.DenyPaths, []string{"/x/"}) {
+		t.Fatalf("scope after Renew = %+v, want rules %+v and the new binding", s, tight.Allow)
 	}
-	if r.HostAllowed("github.com") {
-		t.Fatal("HostAllowed(github.com) after the rule was removed")
+	if r.HostAllowed("example.com") {
+		t.Fatal("HostAllowed(example.com) after the rule was removed")
 	}
 	if want := t0.Add(5 * time.Minute); !s.Expires.Equal(want) {
 		t.Fatalf("Expires = %v, want %v (the new TTL)", s.Expires, want)
@@ -564,56 +753,56 @@ func TestRenewAppliesCurrentPolicy(t *testing.T) {
 }
 
 func TestRenewDropsRemovedGrant(t *testing.T) {
-	c := &clock{now: t0}
-	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant(), claudeGrant()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := NewRegistry((&clock{now: t0}).Now)
+	lease, got := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
 	scopes := map[string]Scope{}
 	for _, is := range got {
 		scopes[is.Env], _ = r.Lookup(is.Token)
 	}
-	live, err := r.Renew("T", []policy.Grant{claudeGrant()}, maxSession)
-	if err != nil || live != 1 {
-		t.Fatalf("Renew = %d, %v; want 1, nil", live, err)
+	exp, err := r.Renew(lease, "laptop", []policy.Grant{keyGrant()}, bindings(), maxSession)
+	if err != nil || !exp.Equal(t0.Add(2*time.Hour)) {
+		t.Fatalf("Renew = %v, %v; want %v, nil", exp, err, t0.Add(2*time.Hour))
 	}
 	for _, is := range got {
 		_, ok := r.Lookup(is.Token)
-		if want := is.Env == "CLAUDE_CODE_OAUTH_TOKEN"; ok != want {
+		if want := is.Env == "API_KEY"; ok != want {
 			t.Errorf("Lookup(%s) = %v, want %v", is.Env, ok, want)
 		}
 	}
-	if !closed(scopes["GH_TOKEN"].Done) || closed(scopes["CLAUDE_CODE_OAUTH_TOKEN"].Done) {
+	if !closed(scopes["GH_TOKEN"].Done) || closed(scopes["API_KEY"].Done) {
 		t.Fatal("Renew must close the dropped token's Done and only that one")
 	}
-	if live, err := r.Renew("T", nil, maxSession); !errors.Is(err, ErrNoTokens) || live != 0 {
-		t.Fatalf("Renew with no grants = %d, %v; want 0, ErrNoTokens", live, err)
+	// A grant whose secret lost its binding is dropped too.
+	if _, err := r.Renew(lease, "laptop", []policy.Grant{keyGrant()}, nil, maxSession); !errors.Is(err, ErrNoTokens) {
+		t.Fatalf("Renew with no bindings = %v; want ErrNoTokens", err)
+	}
+	if !closed(scopes["API_KEY"].Done) || len(r.Leases("laptop")) != 0 {
+		t.Fatal("a lease left with no tokens is still listed")
 	}
 }
 
 func TestRenewMaxSession(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatal(err)
+	renew := func(lease string, max time.Duration) error {
+		_, err := r.Renew(lease, "laptop", []policy.Grant{ghGrant()}, bindings(), max)
+		return err
 	}
-	s, _ := r.Lookup(got[0].Token)
+	lease, got := mint(t, r, spec("laptop", ghGrant()))
 	// Near the cap, the lease ends at Started+max, not now+TTL.
 	c.Set(t0.Add(50 * time.Minute))
-	if _, err := r.Renew("T", []policy.Grant{ghGrant()}, 2*time.Hour); err != nil {
+	if err := renew(lease, 2*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	c.Set(t0.Add(100 * time.Minute))
-	if _, err := r.Renew("T", []policy.Grant{ghGrant()}, 2*time.Hour); err != nil {
+	if err := renew(lease, 2*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := r.Lookup(got[0].Token); !s.Expires.Equal(t0.Add(2 * time.Hour)) {
 		t.Fatalf("Expires = %v, want Started+max %v", s.Expires, t0.Add(2*time.Hour))
 	}
 	c.Set(t0.Add(119 * time.Minute))
-	if _, err := r.Renew("T", []policy.Grant{ghGrant()}, 2*time.Hour); err != nil {
+	if err := renew(lease, 2*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	// The renewed lease ends at the bound; at the bound, renew reports
@@ -622,16 +811,15 @@ func TestRenewMaxSession(t *testing.T) {
 	if _, ok := r.Lookup(got[0].Token); ok {
 		t.Fatal("token live at Started+max")
 	}
-	if _, err := r.Renew("T", []policy.Grant{ghGrant()}, 2*time.Hour); !errors.Is(err, ErrMaxSession) {
+	if err := renew(lease, 2*time.Hour); !errors.Is(err, ErrMaxSession) {
 		t.Fatalf("Renew at Started+max = %v, want ErrMaxSession", err)
 	}
-	got, _ = r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	s, _ = r.Lookup(got[0].Token)
+	lease, got = mint(t, r, spec("laptop", ghGrant()))
+	s, _ := r.Lookup(got[0].Token)
 	c.Set(t0.Add(3*time.Hour - time.Minute))
 	// A shorter max later still cuts at its own bound.
-	live, err := r.Renew("T", []policy.Grant{ghGrant()}, 30*time.Minute)
-	if !errors.Is(err, ErrMaxSession) || live != 0 {
-		t.Fatalf("Renew past max = %d, %v; want 0, ErrMaxSession", live, err)
+	if err := renew(lease, 30*time.Minute); !errors.Is(err, ErrMaxSession) {
+		t.Fatalf("Renew past max = %v; want ErrMaxSession", err)
 	}
 	if _, ok := r.Lookup(got[0].Token); ok {
 		t.Fatal("token live after ErrMaxSession")
@@ -639,120 +827,179 @@ func TestRenewMaxSession(t *testing.T) {
 	if !closed(s.Done) {
 		t.Fatal("ErrMaxSession must close Done")
 	}
-	if n := r.Revoke("T"); n != 0 {
+	if n := r.RevokeOwner("laptop"); n != 0 {
 		t.Fatalf("ErrMaxSession left %d tokens", n)
 	}
 }
 
-// TestRenewOtherTaskUntouched is beyond the plan list: renew changes
-// only the tokens of its task.
-func TestRenewOtherTaskUntouched(t *testing.T) {
+// TestRenewOtherLeaseUntouched: renew changes only the tokens of its lease.
+func TestRenewOtherLeaseUntouched(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	if _, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()}); err != nil {
-		t.Fatal(err)
-	}
-	other, err := r.Mint("T1", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	lease, _ := mint(t, r, spec("laptop", ghGrant()))
+	_, other := mint(t, r, spec("laptop", ghGrant()))
 	c.Set(t0.Add(30 * time.Minute))
-	if _, err := r.Renew("T", nil, maxSession); !errors.Is(err, ErrNoTokens) {
+	if _, err := r.Renew(lease, "laptop", nil, bindings(), maxSession); !errors.Is(err, ErrNoTokens) {
 		t.Fatalf("Renew = %v, want ErrNoTokens", err)
 	}
 	if s, ok := r.Lookup(other[0].Token); !ok || !s.Expires.Equal(t0.Add(time.Hour)) || closed(s.Done) {
-		t.Fatalf("T1 token changed by Renew(T): %+v, %v", s, ok)
-	}
-	if p, ok := r.Project("T1"); !ok || p != "example/app" {
-		t.Fatalf("Project(T1) = %q, %v", p, ok)
-	}
-	if _, ok := r.Project("T"); ok {
-		t.Fatal("Project of a task without tokens = true")
-	}
-	// An expired token not yet pruned still names its project.
-	c.Set(t0.Add(2 * time.Hour))
-	if p, ok := r.Project("T1"); !ok || p != "example/app" {
-		t.Fatalf("Project(T1) after expiry, before Prune = %q, %v", p, ok)
-	}
-	r.Prune()
-	if _, ok := r.Project("T1"); ok {
-		t.Fatal("Project after Prune = true")
+		t.Fatalf("other lease changed by Renew: %+v, %v", s, ok)
 	}
 }
 
-// TestRenewScopeChangeClosesDone: a renew that changes a token's rules or
-// secret ends the requests in flight under the old scope; one that
-// changes nothing keeps them.
+// TestRenewScopeChangeClosesDone: a renew that changes a token's rules,
+// secret or binding ends the requests in flight under the old scope; one
+// that changes nothing keeps them.
 func TestRenewScopeChangeClosesDone(t *testing.T) {
-	c := &clock{now: t0}
-	r := NewRegistry(c.Now)
-	got, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
-		t.Fatal(err)
+	r := NewRegistry((&clock{now: t0}).Now)
+	lease, got := mint(t, r, spec("laptop", ghGrant()))
+	renew := func(g policy.Grant, b map[string]policy.Binding) Scope {
+		t.Helper()
+		if _, err := r.Renew(lease, "laptop", []policy.Grant{g}, b, maxSession); err != nil {
+			t.Fatal(err)
+		}
+		s, _ := r.Lookup(got[0].Token)
+		return s
 	}
 	before, _ := r.Lookup(got[0].Token)
-	if _, err := r.Renew("T", []policy.Grant{ghGrant()}, maxSession); err != nil {
-		t.Fatal(err)
-	}
-	same, _ := r.Lookup(got[0].Token)
+	same := renew(ghGrant(), bindings())
 	if closed(before.Done) || same.Done != before.Done {
 		t.Fatal("an unchanged renew replaced or closed Done")
 	}
 	tight := ghGrant()
 	tight.Allow = tight.Allow[:1]
-	if _, err := r.Renew("T", []policy.Grant{tight}, maxSession); err != nil {
-		t.Fatal(err)
-	}
-	after, _ := r.Lookup(got[0].Token)
+	after := renew(tight, bindings())
 	if !closed(before.Done) || closed(after.Done) {
 		t.Fatal("a rule change must close the old Done and give an open new one")
 	}
 	moved := tight
-	moved.Secret = "gh-other"
-	if _, err := r.Renew("T", []policy.Grant{moved}, maxSession); err != nil {
-		t.Fatal(err)
-	}
-	last, _ := r.Lookup(got[0].Token)
-	if !closed(after.Done) || closed(last.Done) || last.Secret != "gh-other" {
+	moved.Secret = "api-key"
+	last := renew(moved, bindings())
+	if !closed(after.Done) || closed(last.Done) || last.Secret != "api-key" || last.Header != "X-Api-Key" {
 		t.Fatalf("a secret change must close Done and switch the secret: %+v", last)
 	}
+	b := bindings()
+	b["api-key"] = policy.Binding{Hosts: []string{"example.com"}, Header: "X-Api-Key", DenyPaths: []string{"/admin/"}}
+	denied := renew(moved, b)
+	if !closed(last.Done) || closed(denied.Done) {
+		t.Fatal("a deny path change must close the old Done")
+	}
 	// Revoke closes the current channel without a double close.
-	r.Revoke("T")
-	if !closed(last.Done) {
+	if n, err := r.Revoke(lease, "laptop"); err != nil || n != 1 {
+		t.Fatalf("Revoke = %d, %v", n, err)
+	}
+	if !closed(denied.Done) {
 		t.Fatal("Revoke left the current Done open")
 	}
 }
 
-// TestMintRefusesOtherProject: one task id cannot hold tokens of two
-// projects, since Renew applies one project's grants to all of them.
-func TestMintRefusesOtherProject(t *testing.T) {
+func TestRevokeScope(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, a := mint(t, r, spec("laptop", ghGrant()))
+	_, b := mint(t, r, spec("backend", keyGrant()))
+	other := spec("laptop", ghGrant())
+	other.Scope = "pool/other"
+	_, c := mint(t, r, other)
+	sa, _ := r.Lookup(a[0].Token)
+	sb, _ := r.Lookup(b[0].Token)
+	if n := r.RevokeScope("pool/app"); n != 2 {
+		t.Fatalf("RevokeScope removed %d tokens, want 2", n)
+	}
+	if !closed(sa.Done) || !closed(sb.Done) {
+		t.Fatal("RevokeScope left Done open")
+	}
+	if _, ok := r.Lookup(c[0].Token); !ok {
+		t.Fatal("RevokeScope removed a lease of another scope")
+	}
+	if n := r.RevokeScope("pool/app"); n != 0 {
+		t.Fatalf("second RevokeScope removed %d", n)
+	}
+}
+
+func TestRevokeSecret(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, both := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	_, gh := mint(t, r, spec("backend", ghGrant()))
+	_, key := mint(t, r, spec("backend", keyGrant()))
+	// The whole lease of a token for the secret goes, its other tokens too.
+	if n := r.RevokeSecret("gh-app"); n != 3 {
+		t.Fatalf("RevokeSecret removed %d tokens, want 3", n)
+	}
+	for _, is := range append(both, gh...) {
+		if _, ok := r.Lookup(is.Token); ok {
+			t.Fatalf("token %s still live", is.Env)
+		}
+	}
+	if _, ok := r.Lookup(key[0].Token); !ok {
+		t.Fatal("RevokeSecret removed a lease without the secret")
+	}
+}
+
+func TestRevokeOwnerScope(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	_, mine := mint(t, r, spec("laptop", ghGrant()))
+	_, theirs := mint(t, r, spec("backend", ghGrant()))
+	other := spec("laptop", ghGrant())
+	other.Scope = "pool/other"
+	_, mineOther := mint(t, r, other)
+	if n := r.RevokeOwnerScope("laptop", "pool/app"); n != 1 {
+		t.Fatalf("RevokeOwnerScope removed %d tokens, want 1", n)
+	}
+	if _, ok := r.Lookup(mine[0].Token); ok {
+		t.Fatal("lease of laptop in pool/app still live")
+	}
+	if _, ok := r.Lookup(theirs[0].Token); !ok {
+		t.Fatal("lease of another owner revoked")
+	}
+	if _, ok := r.Lookup(mineOther[0].Token); !ok {
+		t.Fatal("lease of laptop in another scope revoked")
+	}
+}
+
+func TestSecretLive(t *testing.T) {
 	c := &clock{now: t0}
 	r := NewRegistry(c.Now)
-	mine, err := r.Mint("T", "example/app", []policy.Grant{ghGrant()})
-	if err != nil {
+	if r.SecretLive("gh-app") {
+		t.Fatal("SecretLive with no lease = true")
+	}
+	lease, _ := mint(t, r, spec("laptop", ghGrant()))
+	if !r.SecretLive("gh-app") {
+		t.Fatal("SecretLive with a live lease = false")
+	}
+	if r.SecretLive("api-key") {
+		t.Fatal("SecretLive of a secret no lease holds = true")
+	}
+	if _, err := r.Revoke(lease, "laptop"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.CheckProject("T", "other/repo"); err == nil {
-		t.Fatal("CheckProject for another project = nil")
+	if r.SecretLive("gh-app") {
+		t.Fatal("SecretLive after Revoke = true")
 	}
-	if err := r.CheckProject("T", "example/app"); err != nil {
-		t.Fatalf("CheckProject for the same project = %v", err)
+	mint(t, r, spec("laptop", ghGrant()))
+	c.Set(t0.Add(ghGrant().TTL))
+	if r.SecretLive("gh-app") {
+		t.Fatal("SecretLive with an expired lease = true")
 	}
-	if got, err := r.Mint("T", "other/repo", []policy.Grant{ghGrant()}); err == nil || got != nil {
-		t.Fatalf("Mint for another project = %v, %v; want an error", got, err)
+}
+
+func TestSecretsFor(t *testing.T) {
+	c := &clock{now: t0}
+	r := NewRegistry(c.Now)
+	lease, _ := mint(t, r, spec("laptop", ghGrant(), keyGrant()))
+	if got := r.SecretsFor("worker-1"); !slices.Equal(got, []string{"api-key", "gh-app"}) {
+		t.Fatalf("SecretsFor(worker-1) = %q, want [api-key gh-app]", got)
 	}
-	if _, ok := r.Lookup(mine[0].Token); !ok {
-		t.Fatal("the refused Mint dropped the task's tokens")
+	if got := r.SecretsFor("laptop"); len(got) != 0 {
+		t.Fatalf("SecretsFor(laptop) = %q, want none: the owner is not a presenter", got)
 	}
-	// Once the task's tokens expire, the task id can serve another project.
-	c.Set(t0.Add(time.Hour))
-	if _, err := r.Mint("T", "other/repo", []policy.Grant{ghGrant()}); err != nil {
-		t.Fatalf("Mint after expiry: %v", err)
+	c.Set(t0.Add(ghGrant().TTL))
+	if got := r.SecretsFor("worker-1"); !slices.Equal(got, []string{"api-key"}) {
+		t.Fatalf("SecretsFor(worker-1) after gh-app expired = %q, want [api-key]", got)
 	}
-	if p, _ := r.Project("T"); p != "other/repo" {
-		t.Fatalf("Project(T) = %q, want other/repo (expired tokens of the old project dropped)", p)
+	if _, err := r.Revoke(lease, "laptop"); err != nil {
+		t.Fatal(err)
 	}
-	if n := r.Revoke("T"); n != 1 {
-		t.Fatalf("Revoke = %d, want 1", n)
+	if got := r.SecretsFor("worker-1"); len(got) != 0 {
+		t.Fatalf("SecretsFor(worker-1) after Revoke = %q, want none", got)
 	}
 }

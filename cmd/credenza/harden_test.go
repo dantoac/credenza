@@ -85,10 +85,11 @@ func TestRunHardens(t *testing.T) {
 		{[]string{"ca", "init", "-dir", missing, "-unconstrained"}, true},
 		{[]string{"ca-cert", "-dir", missing}, true},
 		{[]string{"passwd", "-dir", missing}, true},
-		{[]string{"serve", "-dir", missing, "-clients", "10.0.0.0/8"}, true},
-		{[]string{"policy", "check", "-dir", missing}, false},
+		{[]string{"serve", "-dir", missing}, true},
+		{[]string{"serve", "-dir", missing, "-clients", "192.0.2.0/24"}, false},
 		{[]string{"version"}, false},
-		{[]string{"ssh-command", "-dir", missing}, false},
+		{[]string{"migrate", "-dir", missing}, true},
+		{[]string{"client", "-dir", missing}, false},
 	}
 	for _, c := range cases {
 		before := hardenCalls.Load()

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package ca creates the credenza CA and issues the per-host leaf certificates
-// the proxy presents when it intercepts a CONNECT tunnel.
+// the proxy presents when it intercepts a CONNECT tunnel. It also creates
+// the proxy CA, which signs the certificate of the proxy listener itself.
 package ca
 
 import (
@@ -12,13 +13,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -34,6 +38,11 @@ const (
 	leafValidity = 7 * 24 * time.Hour
 	leafRenewal  = 24 * time.Hour
 )
+
+var nameConstraintsOID = asn1.ObjectIdentifier{2, 5, 29, 30}
+
+// ErrNoNameConstraints means the CA has no name constraints to extend.
+var ErrNoNameConstraints = errors.New("CA has no name constraints; nothing to add")
 
 // New creates an ECDSA P-256 CA: CN name (see ValidName), NotBefore now-1h, NotAfter now+10y,
 // IsCA, BasicConstraintsValid, MaxPathLenZero, KeyUsageCertSign|KeyUsageCRLSign,
@@ -178,6 +187,121 @@ func (c *CA) CertPEM() []byte {
 	return append([]byte(nil), c.certPEM...)
 }
 
+// Domains returns a copy of the CA's permitted DNS name constraints.
+func (c *CA) Domains() []string {
+	return slices.Clone(c.cert.PermittedDNSDomains)
+}
+
+// Reissue extends a constrained CA's permitted DNS domains using its
+// existing subject, key and validity period.
+func Reissue(certPEM, keyPEM []byte, add []string, now time.Time) ([]byte, error) {
+	c, err := Load(certPEM, keyPEM, func() time.Time { return now })
+	if err != nil {
+		return nil, err
+	}
+	reissued, err := c.reissue(add)
+	if err != nil {
+		return nil, err
+	}
+	return reissued.CertPEM(), nil
+}
+
+func (c *CA) reissue(add []string) (*CA, error) {
+	tmpl := *c.cert
+	// Preserve the original extensions except the name constraints, which
+	// CreateCertificate rebuilds from the template's constraint fields.
+	hasConstraints := false
+	for _, ext := range c.cert.Extensions {
+		if ext.Id.Equal(nameConstraintsOID) {
+			hasConstraints = true
+			continue
+		}
+		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, ext)
+	}
+	if !hasConstraints {
+		return nil, ErrNoNameConstraints
+	}
+	tmpl.PermittedDNSDomains = nil
+	seen := make(map[string]bool, len(c.cert.PermittedDNSDomains)+len(add))
+	for _, domains := range [][]string{c.cert.PermittedDNSDomains, add} {
+		for _, domain := range domains {
+			if domain == "" {
+				return nil, errors.New("CA name constraint domain is empty")
+			}
+			name := strings.ToLower(domain)
+			if !seen[name] {
+				seen[name] = true
+				tmpl.PermittedDNSDomains = append(tmpl.PermittedDNSDomains, domain)
+			}
+		}
+	}
+	for tmpl.SerialNumber.Cmp(c.cert.SerialNumber) == 0 {
+		serial, err := newSerial()
+		if err != nil {
+			return nil, err
+		}
+		tmpl.SerialNumber = serial
+	}
+	tmpl.SignatureAlgorithm = x509.UnknownSignatureAlgorithm
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &c.key.PublicKey, c.key)
+	if err != nil {
+		return nil, fmt.Errorf("reissue CA certificate: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("parse reissued CA certificate: %w", err)
+	}
+	return &CA{
+		cert:    cert,
+		key:     c.key,
+		certPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		now:     c.now,
+		cache:   make(map[string]*tls.Certificate),
+	}, nil
+}
+
+// Live holds a CA that readers can use while a new certificate is saved.
+type Live struct {
+	current atomic.Pointer[CA]
+	mu      sync.Mutex // serializes reissue, save and publication
+}
+
+// NewLive publishes the initial CA.
+func NewLive(c *CA) *Live {
+	l := &Live{}
+	l.current.Store(c)
+	return l
+}
+
+// Get returns the currently published CA.
+func (l *Live) Get() *CA { return l.current.Load() }
+
+// CheckHost checks host against the currently published CA.
+func (l *Live) CheckHost(host string) error { return l.Get().CheckHost(host) }
+
+// CertPEM returns the currently published CA certificate.
+func (l *Live) CertPEM() []byte { return l.Get().CertPEM() }
+
+// Leaf returns a leaf from the currently published CA.
+func (l *Live) Leaf(host string) (*tls.Certificate, error) { return l.Get().Leaf(host) }
+
+// AddDomain reissues the CA and publishes it once save succeeds.
+func (l *Live) AddDomain(domain string, save func(certPEM []byte) error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	current := l.Get()
+	reissued, err := current.reissue([]string{domain})
+	if err != nil {
+		return err
+	}
+	if err := save(reissued.CertPEM()); err != nil {
+		return err
+	}
+	l.current.Store(reissued)
+	return nil
+}
+
 // Leaf returns a cached ECDSA P-256 leaf for host (SAN DNS host, ExtKeyUsageServerAuth,
 // NotBefore now-1h, NotAfter now+7d), issuing a new one when less than 24h remain.
 func (c *CA) Leaf(host string) (*tls.Certificate, error) {
@@ -186,20 +310,28 @@ func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.cached(host, []string{host})
+}
+
+// cached returns the leaf cached under key, issuing one for names when
+// there is none, its NotBefore is ahead of the clock or less than 24h of
+// it remain. c.mu must be held.
+func (c *CA) cached(key string, names []string) (*tls.Certificate, error) {
 	now := c.now()
 	// A clock stepped back before NotBefore (a host without an RTC, such as a Raspberry Pi) also reissues.
-	if cert, ok := c.cache[host]; ok && !now.Before(cert.Leaf.NotBefore) && cert.Leaf.NotAfter.Sub(now) >= leafRenewal {
+	if cert, ok := c.cache[key]; ok && !now.Before(cert.Leaf.NotBefore) && cert.Leaf.NotAfter.Sub(now) >= leafRenewal {
 		return cert, nil
 	}
-	cert, err := c.issue(host, now)
+	cert, err := c.issue(names, now)
 	if err != nil {
 		return nil, err
 	}
-	c.cache[host] = cert
+	c.cache[key] = cert
 	return cert, nil
 }
 
-func (c *CA) issue(host string, now time.Time) (*tls.Certificate, error) {
+func (c *CA) issue(names []string, now time.Time) (*tls.Certificate, error) {
+	host := strings.Join(names, ",")
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate leaf key: %w", err)
@@ -212,7 +344,7 @@ func (c *CA) issue(host string, now time.Time) (*tls.Certificate, error) {
 	// as RFC 5280 requires. A CN would also cap the host at 64 bytes.
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		DNSNames:              []string{host},
+		DNSNames:              slices.Clone(names),
 		NotBefore:             now.Add(-backdate),
 		NotAfter:              now.Add(leafValidity),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
