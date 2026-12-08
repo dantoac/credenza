@@ -744,13 +744,8 @@ func (h *Handler) auditPath(r *http.Request, found Found, identified bool) (stri
 	if strings.Contains(p, found.Cred.Token) {
 		return redactedPath, true
 	}
-	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "" {
-			continue
-		}
-		if _, ok := h.cfg.Tokens.Lookup(seg); ok {
-			return redactedPath, true
-		}
+	if h.cfg.Tokens.LiveInPath(p) {
+		return redactedPath, true
 	}
 	return p, false
 }

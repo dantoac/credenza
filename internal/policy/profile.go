@@ -56,6 +56,24 @@ type Profile struct {
 	Meta             []string          `json:"meta,omitempty"`               // public metadata keys a secret must carry
 }
 
+// Redacted returns a copy of p whose Extra values are replaced by
+// redactedValue. Extra holds fixed members of the refresh request, and a
+// confidential client may keep a credential there, so no API answer or
+// CLI output carries those values.
+func (p Profile) Redacted() Profile {
+	out := p
+	if len(p.Extra) > 0 {
+		out.Extra = make(map[string]string, len(p.Extra))
+		for k := range p.Extra {
+			out.Extra[k] = redactedValue
+		}
+	}
+	return out
+}
+
+// redactedValue replaces a profile extra value in output.
+const redactedValue = "<redacted>"
+
 // builtinProfiles are the profiles compiled into credenza. Their names
 // are reserved: a stored profile cannot use them.
 var builtinProfiles = map[string]Profile{

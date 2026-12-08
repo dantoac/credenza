@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -481,6 +482,25 @@ func (r *Registry) Lookup(tok string) (Scope, bool) {
 		Header: e.header, DenyPaths: slices.Clone(e.denyPaths), Presenters: slices.Clone(l.presenters),
 		Rules: cloneRules(e.rules), Self: l.self, Started: l.started, Expires: e.expires, Done: e.done,
 	}, true
+}
+
+// LiveInPath reports whether s holds a live token anywhere, as a whole
+// value or embedded in a longer run. The proxy uses it to refuse a request
+// that would forward another live token and to keep it out of the audit
+// log.
+func (r *Registry) LiveInPath(s string) bool {
+	now := r.now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for tok, e := range r.byToken {
+		if !now.Before(e.expires) {
+			continue
+		}
+		if len(tok) <= len(s) && strings.Contains(s, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 // SecretLive reports whether some live token is for secret: at least one

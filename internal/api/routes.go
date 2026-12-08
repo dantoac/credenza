@@ -448,7 +448,7 @@ func (s *Server) profileList(w http.ResponseWriter, _ *http.Request, _ []byte) e
 	}
 	out := []profileJSON{}
 	for _, p := range s.svc.ProfileList(service.OwnerPrincipal) {
-		out = append(out, profileJSON{Name: p.Name, Builtin: p.Builtin, Profile: p.Profile})
+		out = append(out, profileJSON{Name: p.Name, Builtin: p.Builtin, Profile: p.Profile.Redacted()})
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

@@ -1403,6 +1403,7 @@ func TestAdminProfileRoutes(t *testing.T) {
 	pr := map[string]any{
 		"token_url": "https://auth.example.com/oauth/token", "client_id": "example-client",
 		"encoding": "form", "scheme": "Bearer", "lifetime": []string{"expires_in"},
+		"extra": map[string]any{"client_secret": "EXAMPLE-NOT-A-SECRET"},
 	}
 	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/example-profile", map[string]any{"profile": pr}); code != http.StatusNoContent {
 		t.Fatalf("profile put: %d %s", code, out)
@@ -1436,6 +1437,12 @@ func TestAdminProfileRoutes(t *testing.T) {
 		list[0].Name != "chatgpt-codex" || !list[0].Builtin || list[1].Name != "example-profile" || list[1].Builtin ||
 		list[1].Profile.ClientID != "example-client" {
 		t.Fatalf("profiles: %d %s", code, out)
+	}
+	if got := list[1].Profile.Extra["client_secret"]; got != "<redacted>" {
+		t.Fatalf("profile extra value %q, want <redacted>", got)
+	}
+	if bytes.Contains(out, []byte("EXAMPLE-NOT-A-SECRET")) {
+		t.Fatalf("profiles answer carries the extra value: %s", out)
 	}
 	if code, out := e.admin(t, "DELETE", "/v1/admin/profiles/example-profile", nil); code != http.StatusNoContent {
 		t.Fatalf("profile rm: %d %s", code, out)

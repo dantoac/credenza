@@ -1505,6 +1505,19 @@ func TestAuditPathRedacted(t *testing.T) {
 			t.Errorf("audit path %q, want <redacted>", e.Path)
 		}
 	})
+	// Another live token embedded in a longer path segment: denied and
+	// redacted like a whole segment.
+	t.Run("other live token embedded in the path", func(t *testing.T) {
+		h := newHarness(t)
+		tok := h.mintBound(policy.Binding{Header: "Authorization"})
+		other := h.mintBound(policy.Binding{Header: "Authorization"})
+		resp, body := h.do(newRequest(t, "GET", "https://api.example.com/v1/x"+other+"y", "Bearer "+tok))
+		h.wantDenied(resp, body, "token-elsewhere")
+		if e := h.lastAudit(); e.Path != "<redacted>" {
+			t.Errorf("audit path %q, want <redacted>", e.Path)
+		}
+	})
+
 	// An allowed request always audits its path: a non-live value in
 	// another credential header, even one that is a path segment, must
 	// not hide it.

@@ -29,6 +29,26 @@ func storedProfiles(t *testing.T, dir string) []string {
 	return names
 }
 
+// TestProfileShowRedactsExtra: a profile extra may hold a confidential
+// client credential, so no output carries its value.
+func TestProfileShowRedactsExtra(t *testing.T) {
+	dir := setupDir(t)
+	startServe(t, dir)
+	raw := string(encodeBody(t, map[string]any{
+		"token_url": "https://auth.example.com/oauth/token", "client_id": "example-client",
+		"encoding": "json", "scheme": "Bearer", "lifetime": []string{"expires_in"},
+		"extra": map[string]any{"client_secret": "EXAMPLE-NOT-A-SECRET"},
+	}))
+	credenzaIn(t, 0, raw, "profile", "add", "-dir", dir, "example-extra")
+	show := credenzaIn(t, 0, "", "profile", "show", "-dir", dir, "example-extra").out.String()
+	if strings.Contains(show, "EXAMPLE-NOT-A-SECRET") {
+		t.Fatalf("profile show prints the extra value: %q", show)
+	}
+	if !strings.Contains(show, "redacted") {
+		t.Fatalf("profile show does not show the redaction: %q", show)
+	}
+}
+
 func TestProfileAddListShowRm(t *testing.T) {
 	dir := setupDir(t)
 	startServe(t, dir)

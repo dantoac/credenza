@@ -280,7 +280,10 @@ secret name rule; built-in names are reserved. Decoding is strict.
   `token_url` host (here `credenza ca add-domain example.com` covers both
   `auth.example.com` and `api.example.com`).
 - `profile show <name>` prints a profile; `profile list` marks each one
-  `builtin` or `stored`. `profile rm` refuses a profile a secret uses.
+  `builtin` or `stored`. The values of a profile's `extra` members are
+  shown as `<redacted>`: a confidential client may keep a credential
+  there, and no answer carries a secret value. `profile rm` refuses a
+  profile a secret uses.
 - The built-in `chatgpt-codex`:
 
   ```json
