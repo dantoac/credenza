@@ -297,6 +297,7 @@ func (c *cli) serve(args []string) int {
 		Service:    svc,
 		Identity:   identity,
 		ProxyPort:  proxyPort,
+		ProxyName:  f.proxyNames[0],
 		ProxyCA:    proxyCA.CertPEM(),
 		UnlockHint: f.unlockHint,
 		Now:        c.e.now,

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Daniel Aguayo
 // SPDX-License-Identifier: Apache-2.0
 
-package apiclient
+package wire
 
 import (
 	"bytes"
@@ -15,10 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/dantoac/credenza/internal/ca"
 )
 
 // Config is an enrolled client's configuration. Key is the client's
-// Ed25519 seed and ProxySecret its proxy password, both in base64: the
+// Ed25519 seed and ProxySecret its proxy password (empty for a client
+// without the proxy permission), both in base64: the
 // file is written 0600 in a 0700 directory and neither value is ever put
 // in an error.
 type Config struct {
@@ -29,6 +32,10 @@ type Config struct {
 	ProxySecret string `json:"proxy_secret"`
 	UnlockHint  string `json:"unlock_hint"`
 	ProxyPort   int    `json:"proxy_port"`
+	// ProxyName is the DNS name the proxy is reached by when it differs
+	// from the host of URL (the API may be reached by IP). Empty when the
+	// server published none.
+	ProxyName string `json:"proxy_name,omitempty"`
 }
 
 // DefaultConfigPath is $CREDENZA_CONFIG, or client.json under credenza
@@ -211,8 +218,15 @@ func (c *Config) check() error {
 	if _, err := c.serverKey(); err != nil {
 		return err
 	}
-	_, err := c.privateKey()
-	return err
+	if _, err := c.privateKey(); err != nil {
+		return err
+	}
+	if c.ProxyName != "" {
+		if err := ca.ValidProxyName(c.ProxyName); err != nil {
+			return fmt.Errorf("proxy_name: %v", err)
+		}
+	}
+	return nil
 }
 
 func (c *Config) serverKey() (ed25519.PublicKey, error) {

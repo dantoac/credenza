@@ -255,7 +255,7 @@ A client with only `proxy` never reaches the API.
 | Route | Permission | What it does |
 |---|---|---|
 | `POST /v1/enroll` | none | register a key as pending |
-| `GET /v1/self` | enrolled | the client's name, permissions, default scope, proxy port, proxy secret and unlock hint |
+| `GET /v1/self` | enrolled | the client's name, permissions, assignments (default scope, `mint`, `scope_prefix`, `scope_secrets`, `host_prefix`, `from`, `direct`, `max_conns`), `proxy_port`, `proxy_name` when `serve` has a `-proxy-name`, the unlock hint, and `proxy_secret` only for a client with `proxy` |
 | `GET /v1/ca` | enrolled | the credenza CA, then the proxy CA (PEM) |
 | `POST /v1/leases` | `mint` | mint a lease: `{"scope", "envs", "presenters"}` |
 | `GET /v1/leases` | enrolled | the client's own live leases |
@@ -266,6 +266,20 @@ A client with only `proxy` never reaches the API.
 | `PUT /v1/hosts` | `hosts` | `{"hosts": [{"name", "from"}]}` becomes the whole set of host clients it created under the prefix |
 | `POST /v1/hosts/{name}/rekey` | `hosts` | a new proxy secret for one of its host clients |
 
+- `GET /v1/self` is a public projection: names of secrets, never a value,
+  and the proxy secret only for a client that holds `proxy`. `proxy_name`
+  is the first of the sorted `-proxy-name` values, the DNS name the proxy
+  is reached by; the API itself may be reached by an IP address.
+- **Enrollment follows the permissions.** A client approved without
+  `proxy` is configured with no proxy secret, and one approved with it is
+  refused if the server sends none. Absent, repeated or unknown
+  permissions fail closed.
+- **Public Go client.** The package `github.com/dantoac/credenza/client/wire`
+  is the client of this API for other programs: signed transport, server
+  key pinning, the configuration file (`client.json`), enrollment, and a
+  typed method for `self`, `ca`, the lease routes, `secrets`, `scopes`
+  and `hosts`. Its signatures use no type of an internal package, and
+  `credenza` itself uses it.
 - The mint answer is `{"lease", "expires", "tokens", "unset",
   "local_login"}`; each token is `{"env", "token", "type"}` plus
   `"profile"` and `"meta"` for a renewable secret. Never a value.

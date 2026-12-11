@@ -121,20 +121,37 @@ func (s *Server) enrollKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"server": s.fp})
 }
 
-// self answers the client's own record. proxy_secret goes only here, to
-// the approved client itself over the signed channel, and is never
-// logged.
+// self answers the client's own record as a public projection: name,
+// permissions, what the owner assigned (default scope, the scopes it may
+// mint, scope and host prefixes, the secrets its scopes may name, the
+// networks it may connect from, direct, connection limit) and where the
+// proxy is. Secret names are public; no value is. proxy_secret goes only
+// here, only to an approved client that holds the proxy permission, over
+// the signed channel, and is never logged.
 func (s *Server) self(w http.ResponseWriter, _ *http.Request, p service.Principal, c client.Client, _ []byte) {
 	perms := make([]client.Perm, 0, len(c.Perms))
 	perms = append(perms, c.Perms...)
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"name":          p.Name,
 		"perms":         perms,
 		"default_scope": c.DefaultScope,
 		"proxy_port":    s.cfg.ProxyPort,
-		"proxy_secret":  c.ProxySecret,
 		"unlock_hint":   s.cfg.UnlockHint,
-	})
+		"scope_prefix":  c.ScopePrefix,
+		"scope_secrets": nonNil(c.ScopeSecrets),
+		"host_prefix":   c.HostPrefix,
+		"mint":          nonNil(c.Mint),
+		"from":          nonNil(c.From),
+		"direct":        c.Direct,
+		"max_conns":     c.MaxConns,
+	}
+	if s.cfg.ProxyName != "" {
+		out["proxy_name"] = s.cfg.ProxyName
+	}
+	if c.Has(client.Proxy) {
+		out["proxy_secret"] = c.ProxySecret
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ca answers the credenza CA, which signs the intercepted hosts, then
