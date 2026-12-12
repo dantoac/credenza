@@ -1595,3 +1595,21 @@ func TestRunCodexEntryNote(t *testing.T) {
 		t.Fatalf("stderr %q, want %q", io.errb, want)
 	}
 }
+
+// TestProxyHostPrefersProxyName: the proxy is reached by the name the
+// server published, which may differ from the host of the API URL; with
+// none, by the host of the URL, which must then be a DNS name.
+func TestProxyHostPrefersProxyName(t *testing.T) {
+	cfg := &apiclient.Config{URL: "https://192.0.2.1:8443", ProxyName: "proxy.example.test"}
+	if got, err := proxyHostFor(cfg); err != nil || got != "proxy.example.test" {
+		t.Fatalf("proxyHostFor = %q, %v", got, err)
+	}
+	cfg = &apiclient.Config{URL: "https://credenza-host:8443"}
+	if got, err := proxyHostFor(cfg); err != nil || got != "credenza-host" {
+		t.Fatalf("proxyHostFor = %q, %v", got, err)
+	}
+	cfg = &apiclient.Config{URL: "https://192.0.2.1:8443"}
+	if _, err := proxyHostFor(cfg); err == nil || !strings.Contains(err.Error(), "needs a DNS name") {
+		t.Fatalf("proxyHostFor with an IP URL and no proxy name = %v", err)
+	}
+}

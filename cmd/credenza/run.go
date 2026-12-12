@@ -153,9 +153,10 @@ func (c *cli) runAgent(args []string) int {
 	if cfg.Name == "" || cfg.ProxySecret == "" || cfg.ProxyPort <= 0 {
 		return c.fail(fmt.Errorf("client configuration %s has no proxy access; enroll again or ask the owner for the proxy permission", path))
 	}
-	// The proxy is reached by the host of the credenza's URL, and its
-	// certificate names DNS names only.
-	proxyHost, err := proxyHostOf(cfg.URL)
+	// The proxy is reached by the name the credenza published or, when it
+	// published none, by the host of its URL; its certificate names DNS
+	// names only.
+	proxyHost, err := proxyHostFor(cfg)
 	if err != nil {
 		return c.fail(err)
 	}
@@ -392,9 +393,17 @@ func (c *cli) revoke(api *apiclient.Client, id string) {
 	}
 }
 
-// proxyHostOf is the host of the credenza URL raw, which run reaches the
-// proxy by. An IP address is refused: the proxy certificate holds DNS
-// names only.
+// proxyHostFor is the name run reaches the proxy by: the one the credenza
+// published, else the host of its URL.
+func proxyHostFor(cfg *apiclient.Config) (string, error) {
+	if cfg.ProxyName != "" {
+		return cfg.ProxyName, nil
+	}
+	return proxyHostOf(cfg.URL)
+}
+
+// proxyHostOf is the host of the credenza URL raw. An IP address is
+// refused: the proxy certificate holds DNS names only.
 func proxyHostOf(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {

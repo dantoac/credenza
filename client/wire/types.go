@@ -1,0 +1,172 @@
+// Copyright (C) 2026 Daniel Aguayo
+// SPDX-License-Identifier: Apache-2.0
+
+package wire
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+
+	"github.com/dantoac/credenza/internal/ca"
+	"github.com/dantoac/credenza/internal/client"
+)
+
+// Perm is a permission the owner grants to a client.
+type Perm string
+
+// The permissions a client may hold.
+const (
+	PermMint   Perm = "mint"
+	PermProxy  Perm = "proxy"
+	PermScopes Perm = "scopes"
+	PermHosts  Perm = "hosts"
+)
+
+var knownPerms = []Perm{PermMint, PermProxy, PermScopes, PermHosts}
+
+// Limits of the texts a Self answer may carry.
+const (
+	maxName  = 128
+	maxNames = 4096
+)
+
+// Self is what GET /v1/self tells a client about itself: its permissions
+// and what the owner assigned it. It is a public projection: names of
+// secrets, never a value, and no proxy secret.
+type Self struct {
+	Name         string   `json:"name"`
+	Perms        []Perm   `json:"perms"`
+	DefaultScope string   `json:"default_scope,omitempty"`
+	ProxyPort    int      `json:"proxy_port,omitempty"`
+	ProxyName    string   `json:"proxy_name,omitempty"`
+	UnlockHint   string   `json:"unlock_hint,omitempty"`
+	ScopePrefix  string   `json:"scope_prefix,omitempty"`
+	ScopeSecrets []string `json:"scope_secrets,omitempty"`
+	HostPrefix   string   `json:"host_prefix,omitempty"`
+	Mint         []string `json:"mint,omitempty"`
+	From         []string `json:"from,omitempty"`
+	Direct       bool     `json:"direct,omitempty"`
+	MaxConns     int      `json:"max_conns,omitempty"`
+}
+
+// Has reports whether the client holds permission p.
+func (s Self) Has(p Perm) bool { return slices.Contains(s.Perms, p) }
+
+// selfAnswer is the body of GET /v1/self as sent. ProxySecret is read only
+// to configure a client that holds the proxy permission; it never reaches
+// a Self.
+type selfAnswer struct {
+	Name         string    `json:"name"`
+	Perms        *[]string `json:"perms"`
+	DefaultScope string    `json:"default_scope"`
+	ProxyPort    int       `json:"proxy_port"`
+	ProxyName    string    `json:"proxy_name"`
+	ProxySecret  string    `json:"proxy_secret"`
+	UnlockHint   string    `json:"unlock_hint"`
+	ScopePrefix  string    `json:"scope_prefix"`
+	ScopeSecrets []string  `json:"scope_secrets"`
+	HostPrefix   string    `json:"host_prefix"`
+	Mint         []string  `json:"mint"`
+	From         []string  `json:"from"`
+	Direct       bool      `json:"direct"`
+	MaxConns     int       `json:"max_conns"`
+}
+
+// check validates the answer and returns its public projection. Absent,
+// repeated or unknown permissions fail closed, as does any text a
+// terminal would interpret. The error never carries a secret.
+func (a *selfAnswer) check() (Self, error) {
+	if !client.ValidName(a.Name) {
+		return Self{}, fmt.Errorf("the server sent the client name %q, which is not valid", printable(a.Name, 80))
+	}
+	if a.Perms == nil {
+		return Self{}, errors.New("the server sent no permissions")
+	}
+	perms := make([]Perm, 0, len(*a.Perms))
+	for _, p := range *a.Perms {
+		if !slices.Contains(knownPerms, Perm(p)) {
+			return Self{}, fmt.Errorf("the server sent the unknown permission %q", printable(p, 40))
+		}
+		if slices.Contains(perms, Perm(p)) {
+			return Self{}, fmt.Errorf("the server sent the permission %q twice", p)
+		}
+		perms = append(perms, Perm(p))
+	}
+	for _, f := range []struct{ what, v string }{
+		{"default_scope", a.DefaultScope}, {"scope_prefix", a.ScopePrefix}, {"host_prefix", a.HostPrefix},
+	} {
+		if err := cleanText(f.what, f.v, maxName); err != nil {
+			return Self{}, err
+		}
+	}
+	for _, f := range []struct {
+		what string
+		v    []string
+	}{{"scope_secrets", a.ScopeSecrets}, {"mint", a.Mint}} {
+		if len(f.v) > maxNames {
+			return Self{}, fmt.Errorf("the server sent too many %s", f.what)
+		}
+		for _, n := range f.v {
+			if err := cleanText(f.what, n, maxName); err != nil {
+				return Self{}, err
+			}
+		}
+	}
+	for _, p := range a.From {
+		if _, err := netip.ParsePrefix(p); err != nil {
+			return Self{}, fmt.Errorf("the server sent the network %q, which is not a prefix", printable(p, 80))
+		}
+	}
+	if a.MaxConns < 0 || a.MaxConns > 256 {
+		return Self{}, fmt.Errorf("the server sent the connection limit %d, outside 0-256", a.MaxConns)
+	}
+	if a.ProxyPort < 0 || a.ProxyPort > 65535 {
+		return Self{}, fmt.Errorf("the server sent the proxy port %d, outside 1-65535", a.ProxyPort)
+	}
+	if a.ProxyName != "" {
+		if err := ca.ValidProxyName(a.ProxyName); err != nil {
+			return Self{}, fmt.Errorf("the server sent the proxy name %q: %v", printable(a.ProxyName, 80), err)
+		}
+	}
+	return Self{
+		Name: a.Name, Perms: perms, DefaultScope: a.DefaultScope, ProxyPort: a.ProxyPort, ProxyName: a.ProxyName,
+		UnlockHint: printable(a.UnlockHint, maxHint), ScopePrefix: a.ScopePrefix, ScopeSecrets: slices.Clone(a.ScopeSecrets),
+		HostPrefix: a.HostPrefix, Mint: slices.Clone(a.Mint), From: slices.Clone(a.From), Direct: a.Direct, MaxConns: a.MaxConns,
+	}, nil
+}
+
+// cleanText refuses a server text that is too long or that printable would
+// change: a control character, an escape sequence, invalid UTF-8.
+func cleanText(what, s string, max int) error {
+	if len(s) > max || printable(s, max) != s {
+		return fmt.Errorf("the server sent %s with characters that are not printable or too long", what)
+	}
+	return nil
+}
+
+// Self asks GET /v1/self: the client's own permissions and assignments.
+// The answer of a client that waits for approval is an *APIError with
+// Pending set.
+func (c *Client) Self(ctx context.Context) (Self, error) {
+	var ans selfAnswer
+	if err := c.Do(ctx, "GET", "/v1/self", nil, &ans); err != nil {
+		return Self{}, err
+	}
+	s, err := ans.check()
+	if err != nil {
+		return Self{}, &BadAnswerError{URL: c.base, Err: err}
+	}
+	return s, nil
+}
+
+// CA asks GET /v1/ca: the credenza CA and then the proxy CA, as one PEM.
+func (c *Client) CA(ctx context.Context) ([]byte, error) {
+	var pem []byte
+	if err := c.Do(ctx, "GET", "/v1/ca", nil, &pem); err != nil {
+		return nil, err
+	}
+	return pem, nil
+}

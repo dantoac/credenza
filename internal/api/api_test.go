@@ -1491,3 +1491,100 @@ func TestAdminServerKey(t *testing.T) {
 		t.Fatalf("network: %d %s, want 404", code, out)
 	}
 }
+
+// selfMembers decodes GET /v1/self into its members, as sent.
+func selfMembers(t *testing.T, e *testEnv, key ed25519.PrivateKey) map[string]json.RawMessage {
+	t.Helper()
+	code, body := e.do(t, key, "GET", "/v1/self", nil)
+	if code != http.StatusOK {
+		t.Fatalf("self: %d %s", code, body)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+var backendSpec = client.Spec{
+	Perms: []client.Perm{client.Mint, client.Scopes, client.Hosts}, Mint: []string{"laptop-dev"}, DefaultScope: "laptop-dev",
+	ScopePrefix: "pool/", ScopeSecrets: []string{"example-token"}, HostPrefix: "pool-",
+	From: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("127.0.0.0/8")}, MaxConns: 8,
+}
+
+func TestSelfProxySecretOnlyForProxyClient(t *testing.T) {
+	e := newTestEnv(t, nil)
+	backend := e.approve(t, "backend", backendSpec)
+	m := selfMembers(t, e, backend)
+	if _, ok := m["proxy_secret"]; ok {
+		t.Fatalf("a client without the proxy permission is sent a proxy secret: %v", m)
+	}
+	proxyClient := e.approve(t, "laptop", laptopSpec)
+	m = selfMembers(t, e, proxyClient)
+	var secret string
+	if err := json.Unmarshal(m["proxy_secret"], &secret); err != nil || secret == "" {
+		t.Fatalf("a proxy client gets no proxy secret: %v", m)
+	}
+	// A client that has the permission taken away stops being sent it.
+	both := backendSpec
+	both.Perms = append(slices.Clone(both.Perms), client.Proxy)
+	key := e.approve(t, "both", both)
+	if _, ok := selfMembers(t, e, key)["proxy_secret"]; !ok {
+		t.Fatal("a client with mint, scopes, hosts and proxy gets no proxy secret")
+	}
+	if err := e.svc.ClientSet(service.OwnerPrincipal, "both", backendSpec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := selfMembers(t, e, key)["proxy_secret"]; ok {
+		t.Fatal("a client that lost the proxy permission is still sent its proxy secret")
+	}
+	if strings.Contains(e.logs.String(), secret) {
+		t.Fatal("proxy secret reached the error log")
+	}
+}
+
+func TestSelfMetadataHasNoSecretValues(t *testing.T) {
+	e := newTestEnv(t, func(cfg *Config) { cfg.ProxyName = "proxy.example.test" })
+	key := e.approve(t, "backend", backendSpec)
+	m := selfMembers(t, e, key)
+	allowed := []string{
+		"name", "perms", "default_scope", "proxy_port", "proxy_name", "unlock_hint",
+		"scope_prefix", "scope_secrets", "host_prefix", "mint", "from", "direct", "max_conns",
+	}
+	for k := range m {
+		if !slices.Contains(allowed, k) {
+			t.Fatalf("self sends the member %q, which is not in the public projection %v", k, allowed)
+		}
+	}
+	str := func(k string) (s string) { json.Unmarshal(m[k], &s); return }
+	var secrets, from, mint, perms []string
+	json.Unmarshal(m["scope_secrets"], &secrets)
+	json.Unmarshal(m["from"], &from)
+	json.Unmarshal(m["mint"], &mint)
+	json.Unmarshal(m["perms"], &perms)
+	if str("scope_prefix") != "pool/" || str("host_prefix") != "pool-" || str("proxy_name") != "proxy.example.test" ||
+		!slices.Equal(secrets, []string{"example-token"}) || !slices.Equal(mint, []string{"laptop-dev"}) ||
+		!slices.Equal(from, []string{"192.0.2.0/24", "127.0.0.0/8"}) || !slices.Equal(perms, []string{"mint", "scopes", "hosts"}) ||
+		string(m["max_conns"]) != "8" || string(m["direct"]) != "false" {
+		t.Fatalf("self = %v", m)
+	}
+	// Names of secrets are public; their values and the client's keys
+	// never are.
+	code, raw := e.do(t, key, "GET", "/v1/self", nil)
+	if code != http.StatusOK {
+		t.Fatal(code)
+	}
+	for _, leak := range []string{"canary-1", "canary-2", "proxy_secret"} {
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("self %s carries %q", raw, leak)
+		}
+	}
+}
+
+func TestSelfProxyNameIsOptionalAndSeparateFromListenerPort(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	if _, ok := selfMembers(t, e, key)["proxy_name"]; ok {
+		t.Fatal("self sends a proxy name when the server has none")
+	}
+}

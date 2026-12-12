@@ -416,3 +416,40 @@ func TestEnrollNotesUnreachable(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 }
+
+// TestEnrollBackendWithoutProxyAgainstServe: a client approved without the
+// proxy permission enrolls, and its configuration holds no proxy secret.
+func TestEnrollBackendWithoutProxyAgainstServe(t *testing.T) {
+	fastEnroll(t)
+	s := startServe(t, setupDir(t))
+	s.ownerSetup(t)
+	path := filepath.Join(t.TempDir(), "credenza", "client.json")
+	r := startEnroll(t, context.Background(), "-config", path, "https://"+s.apiAddr)
+	var fp string
+	waitFor(t, "the approve instruction", func() bool {
+		m := clientKeyRE.FindStringSubmatch(r.io.out.String())
+		if m != nil {
+			fp = m[1]
+		}
+		return m != nil
+	})
+	s.adminOK(t, "POST", "/v1/admin/clients/backend/approve", map[string]any{
+		"fingerprint": fp, "perms": []string{"mint", "scopes", "hosts"}, "mint": []string{"laptop-dev"},
+		"default_scope": "laptop-dev", "scope_prefix": "pool/", "scope_secrets": []string{"example-token"}, "host_prefix": "pool-",
+	})
+	if code := r.wait(t); code != 0 {
+		t.Fatalf("enroll exit %d; stderr %q", code, r.io.errb)
+	}
+	cfg, err := apiclient.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Name != "backend" || cfg.ProxySecret != "" {
+		t.Fatalf("config %+v", cfg)
+	}
+	// run needs the proxy: a client without it says so, before any request.
+	io := newServeIO("", time.Now)
+	if code := run(context.Background(), []string{"run", "-config", path, "--", "env"}, io.env); code == 0 || !strings.Contains(io.errb.String(), "no proxy access") {
+		t.Fatalf("run of a client without proxy: exit %d, stderr %q", code, io.errb)
+	}
+}
