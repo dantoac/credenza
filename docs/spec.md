@@ -484,6 +484,28 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
   user's Codex `config.toml`, which the adapter links, may make Codex
   ignore the adapter's `auth.json` or save the credenza token in the
   operating system's keyring. Use the file store with `credenza run`.
+- **Public package `client/codex`.** The adapter's work is the Go package
+  `github.com/dantoac/credenza/client/codex`, for programs that start Codex
+  behind a credenza proxy. `Prepare(Options)` makes `Dir/codex-home` (0700)
+  with the `auth.json` above and returns a `Session` with `Home`, the
+  variables to set (`CODEX_HOME`) and those to remove; `Cleanup` removes
+  only `Session.Home`, never the directory that holds it. `Options` carries
+  the placeholder token, account id, optional plan type, a clock, the
+  inherited environment and a note callback; no error or note carries a
+  value. Two state modes:
+  - `SharedUserState` is what `credenza run` does, described above. Each
+    linked entry is checked with `Lstat` and re-opened without following
+    links; an entry that is a link resolving outside the user's Codex home,
+    or not the expected kind, is refused, and one that cannot be resolved is
+    skipped with a note.
+  - `IsolatedSessionState` never reads the user's Codex home. It needs
+    `ConfigPath`, a template `config.toml` read without following links,
+    copied read-only (0400) into the home. A narrow TOML reader accepts the
+    template only when its top-level `cli_auth_credentials_store` is set once
+    to `"file"`; `keyring`, `auto`, any other value, a missing key and
+    multi-line strings are refused, as is a template that changes while it is
+    read. `sessions/`, `archived_sessions/` and `history.jsonl` are new and
+    private to the session.
 - **Agent refresh, intercepted.** For every client listed as a presenter
   in a live lease of a secret whose profile has `agent_refresh`, the
   `token_url` host is intercepted (even when no scope allows it, and

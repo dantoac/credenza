@@ -380,7 +380,7 @@ func TestCodexHomeStatError(t *testing.T) {
 				t.Fatalf("notes %q, want %q", notes, want)
 			}
 			ch := filepath.Join(dir, "codex-home")
-			for _, n := range codexLinked {
+			for _, n := range []string{"config.toml", "sessions", "archived_sessions", "history.jsonl"} {
 				assertNotExist(t, filepath.Join(ch, n))
 			}
 		})
