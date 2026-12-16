@@ -12,6 +12,7 @@ import (
 
 	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
 )
 
 // Perm is a permission the owner grants to a client.
@@ -27,10 +28,13 @@ const (
 
 var knownPerms = []Perm{PermMint, PermProxy, PermScopes, PermHosts}
 
-// Limits of the texts a Self answer may carry.
+// Limits of the texts and lists an answer may carry. maxScopeName is the
+// longest name policy.ValidScopeName takes: four parts of 64 bytes and
+// their separators.
 const (
-	maxName  = 128
-	maxNames = 4096
+	maxName      = 128
+	maxScopeName = 4*64 + 3
+	maxNames     = 4096
 )
 
 // Self is what GET /v1/self tells a client about itself: its permissions
@@ -95,24 +99,26 @@ func (a *selfAnswer) check() (Self, error) {
 		}
 		perms = append(perms, Perm(p))
 	}
-	for _, f := range []struct{ what, v string }{
-		{"default_scope", a.DefaultScope}, {"scope_prefix", a.ScopePrefix}, {"host_prefix", a.HostPrefix},
-	} {
-		if err := cleanText(f.what, f.v, maxName); err != nil {
+	if err := cleanText("scope_prefix", a.ScopePrefix, maxScopeName); err != nil {
+		return Self{}, err
+	}
+	if err := cleanText("host_prefix", a.HostPrefix, maxName); err != nil {
+		return Self{}, err
+	}
+	if a.DefaultScope != "" && !policy.ValidScopeName(a.DefaultScope) {
+		return Self{}, errors.New("the server sent a default_scope that is not a scope name")
+	}
+	if len(a.ScopeSecrets) > maxNames || len(a.Mint) > maxNames {
+		return Self{}, errors.New("the server sent too many scope_secrets or mint")
+	}
+	for _, n := range a.ScopeSecrets {
+		if err := cleanText("scope_secrets", n, maxName); err != nil {
 			return Self{}, err
 		}
 	}
-	for _, f := range []struct {
-		what string
-		v    []string
-	}{{"scope_secrets", a.ScopeSecrets}, {"mint", a.Mint}} {
-		if len(f.v) > maxNames {
-			return Self{}, fmt.Errorf("the server sent too many %s", f.what)
-		}
-		for _, n := range f.v {
-			if err := cleanText(f.what, n, maxName); err != nil {
-				return Self{}, err
-			}
+	for _, n := range a.Mint {
+		if !policy.ValidScopeName(n) {
+			return Self{}, errors.New("the server sent a mint name that is not a scope name")
 		}
 	}
 	for _, p := range a.From {

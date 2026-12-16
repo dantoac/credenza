@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/sign"
 )
 
@@ -62,10 +63,21 @@ func exampleSnapshot() map[string]any {
 	}
 }
 
+// newProxySecret returns a proxy secret of the form the server makes.
+func newProxySecret(t *testing.T) string {
+	t.Helper()
+	s, err := client.NewProxySecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestWireSnapshotRoundTrip(t *testing.T) {
+	secret := newProxySecret(t)
 	c, seen := snapshotServer(t, exampleSnapshot(), map[string]any{
 		"generation": 8, "retained": []string{"pool/old"},
-		"created": []any{map[string]string{"name": "pool-2", "proxy_secret": proxySecret}},
+		"created": []any{map[string]string{"name": "pool-2", "proxy_secret": secret}},
 	}, nil)
 	ctx := context.Background()
 	snap, err := c.Snapshot(ctx)
@@ -86,13 +98,13 @@ func TestWireSnapshotRoundTrip(t *testing.T) {
 	res, err := c.ApplySnapshot(ctx, SnapshotPlan{
 		Precondition: snap.Precondition,
 		Scopes:       snap.Scopes,
-		Hosts:        []HostSpec{{Name: "pool-1", From: []string{"192.0.2.0/24"}}, {Name: "pool-2"}},
+		Hosts:        []HostSpec{{Name: "pool-1", From: []string{"192.0.2.0/24"}}, {Name: "pool-2", From: []string{}}},
 		PlanHash:     examplePlan,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Generation != 8 || !slices.Equal(res.Retained, []string{"pool/old"}) || len(res.Created) != 1 || res.Created[0].ProxySecret != proxySecret {
+	if res.Generation != 8 || !slices.Equal(res.Retained, []string{"pool/old"}) || len(res.Created) != 1 || res.Created[0].ProxySecret != secret {
 		t.Fatalf("result %+v", res)
 	}
 	var body map[string]json.RawMessage
@@ -143,6 +155,7 @@ func TestWireApplySnapshotRefusesIncompletePlan(t *testing.T) {
 	for name, edit := range map[string]func(p *SnapshotPlan){
 		"nil scopes":       func(p *SnapshotPlan) { p.Scopes = nil },
 		"nil hosts":        func(p *SnapshotPlan) { p.Hosts = nil },
+		"host nil from":    func(p *SnapshotPlan) { p.Hosts = []HostSpec{{Name: "pool-1"}} },
 		"short plan hash":  func(p *SnapshotPlan) { p.PlanHash = "abc" },
 		"upper plan hash":  func(p *SnapshotPlan) { p.PlanHash = strings.ToUpper(examplePlan) },
 		"empty plan hash":  func(p *SnapshotPlan) { p.PlanHash = "" },
@@ -165,17 +178,33 @@ func TestWireSnapshotRejectsBadAnswer(t *testing.T) {
 		"host with a bad network": func(m map[string]any) {
 			m["hosts"] = []any{map[string]any{"name": "pool-1", "from": []string{"not-a-net"}}}
 		},
-		"host with a bad name":  func(m map[string]any) { m["hosts"] = []any{map[string]any{"name": "Pool 1\x1b[0m"}} },
+		"host with a bad name": func(m map[string]any) {
+			m["hosts"] = []any{map[string]any{"name": "Pool 1\x1b[0m", "from": []string{}}}
+		},
+		"host without from":   func(m map[string]any) { m["hosts"] = []any{map[string]any{"name": "pool-1", "created_by": "backend"}} },
+		"host with from null": func(m map[string]any) { m["hosts"] = []any{map[string]any{"name": "pool-1", "from": nil}} },
+		"no scope hashes":     func(m map[string]any) { delete(m, "scope_hashes") },
+		"scope without hash": func(m map[string]any) {
+			m["scopes"].(map[string]any)["pool/b"] = map[string]any{"grants": []any{}}
+		},
+		"hash of no scope": func(m map[string]any) {
+			m["scope_hashes"] = map[string]string{"pool/a": examplePlan, "pool/b": examplePlan}
+		},
+		"scope name of five parts": func(m map[string]any) {
+			m["scopes"], m["scope_hashes"] = map[string]any{"a/b/c/d/e": map[string]any{}}, map[string]string{"a/b/c/d/e": examplePlan}
+		},
 		"foreign host bad name": func(m map[string]any) { m["foreign_hosts"] = []any{map[string]any{"name": "\x1b]0;x\x07"}} },
 		"missing generation":    func(m map[string]any) { delete(m, "generation") },
 		"missing writer epoch":  func(m map[string]any) { delete(m, "writer_epoch") },
 		"missing scopes":        func(m map[string]any) { delete(m, "scopes") },
 		"bad scope hash":        func(m map[string]any) { m["scope_hashes"] = map[string]string{"pool/a": "x"} },
 		"proxy secret in a host": func(m map[string]any) {
-			m["hosts"] = []any{map[string]any{"name": "pool-1", "proxy_secret": proxySecret}}
+			m["hosts"] = []any{map[string]any{"name": "pool-1", "from": []string{}, "proxy_secret": proxySecret}}
 		},
-		"writer id not printable":  func(m map[string]any) { m["writer_id"] = "AAAA\x1b[2J" },
-		"scope name not printable": func(m map[string]any) { m["scopes"] = map[string]any{"pool/\x1b[2J": map[string]any{}} },
+		"writer id not printable": func(m map[string]any) { m["writer_id"] = "AAAA\x1b[2J" },
+		"scope name not printable": func(m map[string]any) {
+			m["scopes"], m["scope_hashes"] = map[string]any{"pool/\x1b[2J": map[string]any{}}, map[string]string{"pool/\x1b[2J": examplePlan}
+		},
 	} {
 		get := exampleSnapshot()
 		edit(get)
@@ -192,13 +221,14 @@ func TestWireSnapshotRejectsBadAnswer(t *testing.T) {
 }
 
 func TestWireRekeyHostSendsPrecondition(t *testing.T) {
-	c, seen := snapshotServer(t, nil, nil, map[string]any{"proxy_secret": proxySecret, "generation": 7})
+	secret := newProxySecret(t)
+	c, seen := snapshotServer(t, nil, nil, map[string]any{"proxy_secret": secret, "generation": 7})
 	pre := Precondition{Generation: 7, WriterID: "AAAA-BBBB-CCCC-DDDD", WriterEpoch: 3}
 	res, err := c.RekeyHost(context.Background(), "pool-1", pre)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.ProxySecret != proxySecret || res.Generation != 7 || res.Warning != "" {
+	if res.ProxySecret != secret || res.Generation != 7 || res.Warning != "" {
 		t.Fatalf("rekey %+v", res)
 	}
 	var got Precondition

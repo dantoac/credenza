@@ -40,7 +40,8 @@ type element struct {
 // changed one shows each changed field with its new value. A secret's
 // value or refresh token and a client's proxy secret are never shown,
 // only "value=changed", "refresh_token=changed" or "proxy_secret=changed";
-// a secret's type, profile and meta are shown. A profile's extra members
+// a secret's type, profile and meta are shown. A retired scope (see
+// store.Data.Retired) has the field "retired". A profile's extra members
 // are hidden the same way ("extra=changed"). The identity and the CAs
 // show no content at all. The whole diff is cut to maxDiffBytes, ending in
 // " ...(truncated)".
@@ -165,7 +166,11 @@ func profiles(d *store.Data) map[string]element {
 func scopes(d *store.Data) map[string]element {
 	m := make(map[string]element, len(d.Scopes))
 	for name, s := range d.Scopes {
-		m[name] = element{fields: fields(s)}
+		f := fields(s)
+		if d.Retired[name] {
+			f["retired"] = "true"
+		}
+		m[name] = element{fields: f}
 	}
 	return m
 }

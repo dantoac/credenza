@@ -89,7 +89,7 @@ func TestRekeyHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := e.svc.RekeyHost(as("backend"), "pool-1", precondition(e, as("backend")))
+	secret, err := e.svc.RekeyHost(signed(e, "backend"), "pool-1", precondition(e, as("backend")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestRekeyHost(t *testing.T) {
 	if !slices.Contains(e.closer.names(), "pool-1") {
 		t.Fatal("RekeyHost did not close pool-1")
 	}
-	if _, err := e.svc.RekeyHost(as("backend"), "worker-1", precondition(e, as("backend"))); !errors.Is(err, ErrForbidden) {
+	if _, err := e.svc.RekeyHost(signed(e, "backend"), "worker-1", precondition(e, as("backend"))); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("RekeyHost outside the prefix: %v, want ErrForbidden", err)
 	}
 }
@@ -124,7 +124,7 @@ func TestHostsLeaveOthersUnderPrefix(t *testing.T) {
 	if _, err := setHosts(e, as("backend"), []HostSpec{{Name: "pool-9"}}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("SetHosts on a client the owner created: %v, want ErrConflict", err)
 	}
-	if _, err := e.svc.RekeyHost(as("backend"), "pool-9", precondition(e, as("backend"))); !errors.Is(err, ErrForbidden) {
+	if _, err := e.svc.RekeyHost(signed(e, "backend"), "pool-9", precondition(e, as("backend"))); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("RekeyHost on a client the owner created: %v, want ErrForbidden", err)
 	}
 	// An empty set removes only what backend created.

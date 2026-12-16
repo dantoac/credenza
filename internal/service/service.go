@@ -34,9 +34,13 @@ import (
 )
 
 // Principal is who asks: a named client, or the owner on the admin socket.
+// SignedBy is the fingerprint of the key that signed a client's request;
+// the snapshot writes need it and are fenced without it (see
+// Precondition), the rest ignore it.
 type Principal struct {
-	Name  string
-	Owner bool
+	Name     string
+	Owner    bool
+	SignedBy string
 }
 
 // OwnerPrincipal is the owner, the only principal of the owner verbs.
@@ -163,6 +167,25 @@ func denyConflict(reason, format string, args ...any) error {
 	return &deniedError{reason: reason, err: conflict(format, args...)}
 }
 
+// ConflictCode returns the stable code of a conflict a snapshot writer
+// must tell apart, "" for any other error:
+//
+//   - "generation": the store moved on; read a new snapshot.
+//   - "leased": the request changes or removes a scope with a live lease;
+//     reading again does not help, a new name does.
+//   - "foreign": the request names a host client another principal created.
+func ConflictCode(err error) string {
+	var d *deniedError
+	if !errors.As(err, &d) || !errors.Is(err, ErrConflict) {
+		return ""
+	}
+	switch d.reason {
+	case "generation", "leased", "foreign":
+		return d.reason
+	}
+	return ""
+}
+
 // kindError is an error whose text is msg alone, without the prefix of
 // the kind it wraps: the API shows msg as it is.
 type kindError struct {
@@ -234,8 +257,8 @@ func (s *Service) refused(ev audit.Event, err error) error {
 // fn already checked the request itself.
 // After the save, done runs (when not nil), then ev is written as an
 // allow with the diff; fn may fill fields of ev. A refusal from fn is
-// written as a deny (see refused). A backup failure keeps the change and
-// is returned after the audit write.
+// written as a deny (see refused). A failure after the save (state.Saved)
+// keeps the change and is returned after the audit write.
 func (s *Service) change(ev *audit.Event, fn func(d *store.Data) error, done func()) ([]string, error) {
 	diff, _, err := s.changeGen(ev, fn, done)
 	return diff, err
@@ -253,7 +276,7 @@ func (s *Service) changeGen(ev *audit.Event, fn func(d *store.Data) error, done 
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, state.ErrBackup) {
+	if err != nil && !state.Saved(err) {
 		return nil, 0, s.refused(*ev, err)
 	}
 	if done != nil {
@@ -339,10 +362,11 @@ func managedBy(d *store.Data, name string) string {
 	return ""
 }
 
-// removeScopes deletes the scopes gone from d and drops them from every
-// client's Mint and DefaultScope.
+// removeScopes deletes the scopes gone from d with their retired marks and
+// drops them from every client's Mint and DefaultScope.
 func removeScopes(d *store.Data, gone func(name string) bool) {
 	maps.DeleteFunc(d.Scopes, func(name string, _ policy.Scope) bool { return gone(name) })
+	maps.DeleteFunc(d.Retired, func(name string, _ bool) bool { return gone(name) })
 	for n, c := range d.Clients {
 		changed := false
 		if slices.ContainsFunc(c.Mint, gone) {

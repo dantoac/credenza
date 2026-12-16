@@ -82,7 +82,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if snap.Scopes == nil || snap.Hosts == nil || snap.ForeignHosts == nil {
 		t.Fatalf("snapshot of an empty prefix has null members: %+v", snap)
 	}
-	code, out := e.putSnapshot(t, key, snap, map[string]any{"pool/a": exampleScopeJSON}, []any{map[string]any{"name": "pool-1"}})
+	code, out := e.putSnapshot(t, key, snap, map[string]any{"pool/a": exampleScopeJSON}, []any{map[string]any{"name": "pool-1", "from": []string{}}})
 	var res applyJSON
 	if code != http.StatusOK || json.Unmarshal(out, &res) != nil {
 		t.Fatalf("PUT /v1/snapshot: %d %s", code, out)
@@ -146,7 +146,7 @@ func TestSnapshotHostFromRoundTrip(t *testing.T) {
 	key := e.approve(t, "backend", writerSpec)
 	snap, _ := e.snapshot(t, key)
 	from := []string{"192.0.2.0/24", "2001:db8::/32"}
-	if code, out := e.putSnapshot(t, key, snap, map[string]any{}, []any{map[string]any{"name": "pool-1", "from": from}, map[string]any{"name": "pool-2"}}); code != http.StatusOK {
+	if code, out := e.putSnapshot(t, key, snap, map[string]any{}, []any{map[string]any{"name": "pool-1", "from": from}, map[string]any{"name": "pool-2", "from": []string{}}}); code != http.StatusOK {
 		t.Fatalf("PUT /v1/snapshot: %d %s", code, out)
 	}
 	snap, _ = e.snapshot(t, key)
@@ -181,7 +181,7 @@ func TestSnapshotWarningWithCreatedIsCommitted(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(e.dir, "backup"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out := e.putSnapshot(t, key, snap, map[string]any{}, []any{map[string]any{"name": "pool-1"}})
+	code, out := e.putSnapshot(t, key, snap, map[string]any{}, []any{map[string]any{"name": "pool-1", "from": []string{}}})
 	var res applyJSON
 	if code != http.StatusOK || json.Unmarshal(out, &res) != nil {
 		t.Fatalf("PUT with a failing backup: %d %s, want 200", code, out)
@@ -281,7 +281,7 @@ func TestRekeyHostNeedsPrecondition(t *testing.T) {
 	e := newTestEnv(t, nil)
 	key := e.approve(t, "backend", writerSpec)
 	snap, _ := e.snapshot(t, key)
-	code, out := e.putSnapshot(t, key, snap, map[string]any{}, []any{map[string]any{"name": "pool-1"}})
+	code, out := e.putSnapshot(t, key, snap, map[string]any{}, []any{map[string]any{"name": "pool-1", "from": []string{}}})
 	var res applyJSON
 	if code != http.StatusOK || json.Unmarshal(out, &res) != nil {
 		t.Fatalf("PUT: %d %s", code, out)

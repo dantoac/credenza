@@ -31,6 +31,16 @@ func precondition(e *env, p Principal) Precondition {
 	return snap.Precondition
 }
 
+// signed is the client name with its stored key as the signer, the
+// principal the API makes of a request that key signed.
+func signed(e *env, name string) Principal {
+	p := as(name)
+	if pub, ok := clientKey(e.svc.State.View().Clients[name]); ok {
+		p.SignedBy = sign.Fingerprint(pub)
+	}
+	return p
+}
+
 // setScopes makes desired the scopes under p's prefix with one snapshot
 // apply that keeps p's hosts as they are.
 func setScopes(e *env, p Principal, desired map[string]policy.Scope) (SnapshotResult, error) {
@@ -40,7 +50,7 @@ func setScopes(e *env, p Principal, desired map[string]policy.Scope) (SnapshotRe
 			hosts = append(hosts, HostSpec{Name: h.Name, From: h.From})
 		}
 	}
-	return e.svc.ApplySnapshot(p, SnapshotRequest{
+	return e.svc.ApplySnapshot(signed(e, p.Name), SnapshotRequest{
 		Precondition: precondition(e, p), Scopes: desired, Hosts: hosts, PlanHash: examplePlan,
 	})
 }
@@ -53,7 +63,7 @@ func setHosts(e *env, p Principal, desired []HostSpec) (map[string]string, error
 	if snap, err := e.svc.Snapshot(p); err == nil {
 		scopes = snap.Scopes
 	}
-	res, err := e.svc.ApplySnapshot(p, SnapshotRequest{
+	res, err := e.svc.ApplySnapshot(signed(e, p.Name), SnapshotRequest{
 		Precondition: precondition(e, p), Scopes: scopes, Hosts: desired, PlanHash: examplePlan,
 	})
 	created := map[string]string{}
@@ -125,7 +135,7 @@ func TestPlanRejectsMixedGenerationSnapshots(t *testing.T) {
 		t.Fatal("a client change kept the generation")
 	}
 	before := e.svc.State.View()
-	_, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	_, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: old, Scopes: map[string]policy.Scope{"pool/a": exampleScope("example-token")}, Hosts: []HostSpec{}, PlanHash: examplePlan,
 	})
 	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "generation") {
@@ -142,7 +152,7 @@ func TestPlanRejectsMixedGenerationSnapshots(t *testing.T) {
 func TestApplyScopesThenHostsUsesFreshGeneration(t *testing.T) {
 	e := newEnv(t)
 	first := precondition(e, as("backend"))
-	res, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	res, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: first, Scopes: map[string]policy.Scope{"pool/a": exampleScope("example-token")}, Hosts: []HostSpec{}, PlanHash: examplePlan,
 	})
 	if err != nil {
@@ -154,14 +164,14 @@ func TestApplyScopesThenHostsUsesFreshGeneration(t *testing.T) {
 	// The second plan must use the generation the first one returned.
 	hosts := []HostSpec{{Name: "pool-1"}}
 	keep := map[string]policy.Scope{"pool/a": exampleScope("example-token")}
-	if _, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	if _, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: first, Scopes: keep, Hosts: hosts, PlanHash: examplePlan,
 	}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second apply at the first generation: %v, want ErrConflict", err)
 	}
 	fresh := first
 	fresh.Generation = res.Generation
-	res2, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{Precondition: fresh, Scopes: keep, Hosts: hosts, PlanHash: examplePlan})
+	res2, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{Precondition: fresh, Scopes: keep, Hosts: hosts, PlanHash: examplePlan})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +195,7 @@ func TestStaleWriterWithCurrentGenerationIsFenced(t *testing.T) {
 			stale := pre
 			c.edit(&stale)
 			before := e.svc.State.View()
-			_, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+			_, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 				Precondition: stale, Scopes: map[string]policy.Scope{}, Hosts: []HostSpec{}, PlanHash: examplePlan,
 			})
 			if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "fenced") {
@@ -230,13 +240,13 @@ func TestBreakGlassRekeysWriterAndOldKeyIsRejected(t *testing.T) {
 	} {
 		r := empty
 		r.Precondition = pre
-		if _, err := e.svc.ApplySnapshot(as("backend"), r); !errors.Is(err, ErrForbidden) {
+		if _, err := e.svc.ApplySnapshot(signed(e, "backend"), r); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("apply as %+v after break-glass: %v, want fenced", pre, err)
 		}
 	}
 	r := empty
 	r.Precondition = now
-	if _, err := e.svc.ApplySnapshot(as("backend"), r); err != nil {
+	if _, err := e.svc.ApplySnapshot(signed(e, "backend"), r); err != nil {
 		t.Fatalf("apply with the new key and epoch: %v", err)
 	}
 }
@@ -260,7 +270,7 @@ func TestFreshStoreFirstSnapshotApply(t *testing.T) {
 	if len(snap.Scopes) != 0 || len(snap.Hosts) != 0 || len(snap.ForeignHosts) != 0 {
 		t.Fatalf("snapshot of a fresh store %+v, want empty", snap)
 	}
-	res, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	res, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: snap.Precondition,
 		Scopes:       map[string]policy.Scope{"pool/a": exampleScope("example-token")},
 		Hosts:        []HostSpec{{Name: "pool-1"}},
@@ -281,19 +291,19 @@ func TestFreshStoreFirstSnapshotApply(t *testing.T) {
 func TestSnapshotRejectsBadPlanHash(t *testing.T) {
 	e := newEnv(t)
 	for _, h := range []string{"", "abc", strings.ToUpper(examplePlan), examplePlan + "0"} {
-		_, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+		_, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 			Precondition: precondition(e, as("backend")), Scopes: map[string]policy.Scope{}, Hosts: []HostSpec{}, PlanHash: h,
 		})
 		if !errors.Is(err, ErrUsage) {
 			t.Fatalf("plan hash %q: %v, want ErrUsage", h, err)
 		}
 	}
-	if _, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	if _, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: precondition(e, as("backend")), Hosts: []HostSpec{}, PlanHash: examplePlan,
 	}); !errors.Is(err, ErrUsage) {
 		t.Fatalf("nil scopes: %v, want ErrUsage", err)
 	}
-	if _, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	if _, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: precondition(e, as("backend")), Scopes: map[string]policy.Scope{}, PlanHash: examplePlan,
 	}); !errors.Is(err, ErrUsage) {
 		t.Fatalf("nil hosts: %v, want ErrUsage", err)
@@ -306,24 +316,7 @@ func TestRestoredCredenzaStoreRequiresReauthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The owner restores the newest backup over the store and restarts.
-	path := filepath.Join(filepath.Dir(e.auditPath), "store.enc")
-	backupDir := filepath.Join(filepath.Dir(e.auditPath), "backup")
-	names, err := os.ReadDir(backupDir)
-	if err != nil || len(names) == 0 {
-		t.Fatalf("backups %v: %v", names, err)
-	}
-	blob, err := os.ReadFile(filepath.Join(backupDir, names[len(names)-1].Name()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, blob, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	d, err := store.Load(path, testPass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.svc.State = state.New(path, []byte(testPass), d, backupDir, 30, e.clock.Now)
+	restoreStore(t, e, newestBackup(t, e))
 
 	// The restored generation and epoch match, and still give no authority.
 	pre := precondition(e, as("backend"))
@@ -333,7 +326,7 @@ func TestRestoredCredenzaStoreRequiresReauthorization(t *testing.T) {
 	if _, err := setScopes(e, as("backend"), map[string]policy.Scope{}); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "reauthoriz") {
 		t.Fatalf("apply on a restored store: %v, want a reauthorization refusal", err)
 	}
-	if _, err := e.svc.RekeyHost(as("backend"), "pool-1", pre); !errors.Is(err, ErrForbidden) {
+	if _, err := e.svc.RekeyHost(signed(e, "backend"), "pool-1", pre); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("rekey on a restored store: %v, want ErrForbidden", err)
 	}
 	fp, err := e.svc.Enroll(newKey(t), netip.MustParseAddr("192.0.2.10"))
@@ -343,8 +336,8 @@ func TestRestoredCredenzaStoreRequiresReauthorization(t *testing.T) {
 	if err := e.svc.ClientRekey(OwnerPrincipal, "backend", fp); err != nil {
 		t.Fatal(err)
 	}
-	if w := e.svc.State.View().Writers["backend"]; w.Reauth || w.Epoch != 2 {
-		t.Fatalf("writer after reauthorization %+v, want epoch 2 unmarked", w)
+	if w := e.svc.State.View().Writers["backend"]; w.Reauth || w.Epoch != uint64(e.clock.Now().UnixMilli()) {
+		t.Fatalf("writer after reauthorization %+v, want an unmarked epoch of the current time", w)
 	}
 	if _, err := setScopes(e, as("backend"), map[string]policy.Scope{}); err != nil {
 		t.Fatalf("apply after reauthorization: %v", err)
@@ -356,7 +349,7 @@ func TestRestoredCredenzaStoreRequiresReauthorization(t *testing.T) {
 func leasedEnv(t *testing.T) (*env, string) {
 	t.Helper()
 	e := newEnv(t)
-	if _, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	if _, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: precondition(e, as("backend")),
 		Scopes:       map[string]policy.Scope{"pool/a": exampleScope("example-token"), "pool/b": exampleScope("example-token")},
 		Hosts:        []HostSpec{{Name: "pool-1"}},
@@ -452,7 +445,7 @@ func TestSnapshotWarningWithCreatedIsCommitted(t *testing.T) {
 		t.Fatal(err)
 	}
 	pre := precondition(e, as("backend"))
-	res, err := e.svc.ApplySnapshot(as("backend"), SnapshotRequest{
+	res, err := e.svc.ApplySnapshot(signed(e, "backend"), SnapshotRequest{
 		Precondition: pre, Scopes: map[string]policy.Scope{}, Hosts: []HostSpec{{Name: "pool-1"}}, PlanHash: examplePlan,
 	})
 	if !errors.Is(err, state.ErrBackup) {
@@ -547,18 +540,18 @@ func TestRekeyHostChecksPrecondition(t *testing.T) {
 	pre := precondition(e, as("backend"))
 	stale := pre
 	stale.Generation--
-	if _, err := e.svc.RekeyHost(as("backend"), "pool-1", stale); !errors.Is(err, ErrConflict) {
+	if _, err := e.svc.RekeyHost(signed(e, "backend"), "pool-1", stale); !errors.Is(err, ErrConflict) {
 		t.Fatalf("rekey at an old generation: %v, want ErrConflict", err)
 	}
 	fenced := pre
 	fenced.WriterEpoch++
-	if _, err := e.svc.RekeyHost(as("backend"), "pool-1", fenced); !errors.Is(err, ErrForbidden) {
+	if _, err := e.svc.RekeyHost(signed(e, "backend"), "pool-1", fenced); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("rekey with another epoch: %v, want ErrForbidden", err)
 	}
 	if e.svc.State.View().Clients["pool-1"].ProxySecret != created["pool-1"] {
 		t.Fatal("a refused rekey changed the secret")
 	}
-	secret, err := e.svc.RekeyHost(as("backend"), "pool-1", pre)
+	secret, err := e.svc.RekeyHost(signed(e, "backend"), "pool-1", pre)
 	if err != nil {
 		t.Fatal(err)
 	}

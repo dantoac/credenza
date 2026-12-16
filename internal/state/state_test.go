@@ -135,8 +135,8 @@ func TestApplySaveFailureKeepsView(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(dir, 0o700) })
 
-	if _, err := s.Apply(addScope("pool/b")); err == nil {
-		t.Fatal("Apply succeeded in a read-only store directory")
+	if _, err := s.Apply(addScope("pool/b")); err == nil || Saved(err) {
+		t.Fatalf("Apply in a read-only store directory: %v, want an error that saved nothing", err)
 	}
 	if s.View() != view {
 		t.Fatal("View changed after a failed save")
@@ -260,8 +260,8 @@ func TestApplyBackupFailureStaysPublished(t *testing.T) {
 		t.Fatal(err)
 	}
 	diff, err := s.Apply(addScope("pool/a"))
-	if !errors.Is(err, ErrBackup) {
-		t.Fatalf("err = %v, want ErrBackup", err)
+	if !errors.Is(err, ErrBackup) || !Saved(err) {
+		t.Fatalf("err = %v, want ErrBackup, which Saved reports as saved", err)
 	}
 	if len(diff) == 0 {
 		t.Fatal("no diff for a change that was saved")
@@ -275,5 +275,44 @@ func TestApplyBackupFailureStaysPublished(t *testing.T) {
 	}
 	if _, ok := disk.Scopes["pool/a"]; !ok {
 		t.Fatal("disk lacks the change")
+	}
+}
+
+// TestApplyDirSyncFailureStaysPublished: the store file is replaced and
+// only the sync of its directory fails. The change is on disk, so it is
+// published and backed up, and Apply reports it as saved.
+func TestApplyDirSyncFailureStaysPublished(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	s, path, backupDir := newState(t)
+	dir := filepath.Dir(path)
+	// Entries can be made and renamed, but the directory cannot be opened.
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	diff, gen, err := s.ApplyGen(addScope("pool/a"))
+	if cerr := os.Chmod(dir, 0o700); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if !errors.Is(err, store.ErrNotSynced) || !Saved(err) {
+		t.Fatalf("err = %v, want ErrNotSynced, which Saved reports as saved", err)
+	}
+	if len(diff) == 0 || gen != 1 {
+		t.Fatalf("diff %q, generation %d for a change that was saved, want the diff and 1", diff, gen)
+	}
+	if _, ok := s.View().Scopes["pool/a"]; !ok {
+		t.Fatal("saved change not published after a directory sync failure")
+	}
+	disk, err := store.Load(path, testPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.Generation != s.View().Generation {
+		t.Fatalf("disk at generation %d, view at %d", disk.Generation, s.View().Generation)
+	}
+	if got := listDir(t, backupDir); len(got) != 1 {
+		t.Fatalf("backups %q, want one", got)
 	}
 }

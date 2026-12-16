@@ -5,10 +5,12 @@ package wire
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -180,9 +182,10 @@ func checkSecrets(raw []json.RawMessage) ([]SecretInfo, error) {
 // Precondition is what a writer read in a snapshot and names again when it
 // writes: the store generation and its own writer id (the fingerprint of
 // its key) and epoch. A write at another generation is refused with 409
-// (read again); one with another writer id or epoch, or before the owner
-// reauthorized the writer after a restore of the server's store, is
-// refused with 403 (fenced: the writer must stop, not retry).
+// and CodeGeneration (read again); one with another writer id or epoch, or
+// before the owner reauthorized the writer after a restore or an upgrade
+// of the server's store, is refused with 403 (fenced: the writer must
+// stop, not retry).
 type Precondition struct {
 	Generation  uint64 `json:"generation"`
 	WriterID    string `json:"writer_id"`
@@ -230,6 +233,7 @@ type snapshotAnswer struct {
 	ForeignHosts []hostAnswer               `json:"foreign_hosts"`
 }
 
+// hostAnswer is a host as sent. A nil From is an absent or null member.
 type hostAnswer struct {
 	Name        string   `json:"name"`
 	From        []string `json:"from"`
@@ -238,11 +242,13 @@ type hostAnswer struct {
 }
 
 // check validates the answer and returns the snapshot. Absent members,
-// texts a terminal would interpret, invalid names or networks, malformed
-// hashes and a proxy secret fail closed; the error never carries a value.
+// texts a terminal would interpret, invalid names or networks, a host
+// without its networks (an empty list would read as any network), a scope
+// without its hash and a proxy secret fail closed; the error never carries
+// a value.
 func (a *snapshotAnswer) check() (*Snapshot, error) {
-	if a.Generation == nil || a.WriterID == nil || a.WriterEpoch == nil || a.Scopes == nil || a.Hosts == nil || a.ForeignHosts == nil {
-		return nil, errors.New("the server sent a snapshot without generation, writer_id, writer_epoch, scopes, hosts or foreign_hosts")
+	if a.Generation == nil || a.WriterID == nil || a.WriterEpoch == nil || a.Scopes == nil || a.ScopeHashes == nil || a.Hosts == nil || a.ForeignHosts == nil {
+		return nil, errors.New("the server sent a snapshot without generation, writer_id, writer_epoch, scopes, scope_hashes, hosts or foreign_hosts")
 	}
 	if err := cleanText("writer_id", *a.WriterID, maxName); err != nil {
 		return nil, err
@@ -251,14 +257,15 @@ func (a *snapshotAnswer) check() (*Snapshot, error) {
 		return nil, errors.New("the server sent too many scopes or hosts")
 	}
 	for name := range a.Scopes {
-		if err := cleanText("a scope name", name, maxName); err != nil {
-			return nil, err
+		if !policy.ValidScopeName(name) {
+			return nil, errors.New("the server sent a scope name that is not valid")
+		}
+		if !planHash.MatchString(a.ScopeHashes[name]) {
+			return nil, errors.New("the server sent a scope without a hash of 64 hex digits")
 		}
 	}
-	for name, h := range a.ScopeHashes {
-		if _, ok := a.Scopes[name]; !ok || !planHash.MatchString(h) {
-			return nil, errors.New("the server sent a scope hash that is not 64 hex digits of a scope it sent")
-		}
+	if len(a.ScopeHashes) != len(a.Scopes) {
+		return nil, errors.New("the server sent the hash of a scope it did not send")
 	}
 	snap := &Snapshot{
 		Precondition: Precondition{Generation: *a.Generation, WriterID: *a.WriterID, WriterEpoch: *a.WriterEpoch},
@@ -267,12 +274,12 @@ func (a *snapshotAnswer) check() (*Snapshot, error) {
 		Hosts:        make([]SnapshotHost, 0, len(a.Hosts)),
 		ForeignHosts: make([]ForeignHost, 0, len(a.ForeignHosts)),
 	}
-	if snap.ScopeHashes == nil {
-		snap.ScopeHashes = map[string]string{}
-	}
 	for _, h := range a.Hosts {
 		if err := h.check(); err != nil {
 			return nil, err
+		}
+		if h.From == nil {
+			return nil, errors.New("the server sent a host without its networks")
 		}
 		for _, p := range h.From {
 			if _, err := netip.ParsePrefix(p); err != nil {
@@ -317,7 +324,8 @@ func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 }
 
 // HostSpec is one host client of a snapshot plan: a name under the
-// client's host prefix and the networks it may connect from.
+// client's host prefix and the networks it may connect from. From must not
+// be nil; an empty one means any network.
 type HostSpec struct {
 	Name string   `json:"name"`
 	From []string `json:"from"`
@@ -351,6 +359,11 @@ func (h CreatedHost) GoString() string { return h.String() }
 // Format prints String for every verb, so %+v shows no secret either.
 func (h CreatedHost) Format(f fmt.State, _ rune) { fmt.Fprint(f, h.String()) }
 
+// LogValue is String, so a slog handler, the JSON one included, shows no
+// secret. slog does not ask the elements of a slice or the fields of a
+// struct: log a CreatedHost or a SnapshotResult, not a slice of hosts.
+func (h CreatedHost) LogValue() slog.Value { return slog.StringValue(h.String()) }
+
 // SnapshotResult is the answer of PUT /v1/snapshot: the generation after
 // the change, the scopes with live leases kept although the plan left them
 // out, and the host clients created with their proxy secrets. Warning is
@@ -380,13 +393,79 @@ func (r SnapshotResult) GoString() string { return r.String() }
 // Format prints String for every verb, so %+v shows no secret either.
 func (r SnapshotResult) Format(f fmt.State, _ rune) { fmt.Fprint(f, r.String()) }
 
+// LogValue is String, so a slog handler shows no secret (see
+// CreatedHost.LogValue).
+func (r SnapshotResult) LogValue() slog.Value { return slog.StringValue(r.String()) }
+
+// applyAnswer is the body of PUT /v1/snapshot as sent. Pointers and nil
+// lists tell an absent or null member from an empty one.
+type applyAnswer struct {
+	Generation *uint64         `json:"generation"`
+	Retained   []string        `json:"retained"`
+	Created    []createdAnswer `json:"created"`
+	Warning    string          `json:"warning"`
+}
+
+type createdAnswer struct {
+	Name        string `json:"name"`
+	ProxySecret string `json:"proxy_secret"`
+}
+
+// check validates the answer to plan and returns the result: the members
+// must be there, the generation not older than the plan's, every retained
+// name a scope name, and every created host one of the plan, named once
+// and with a proxy secret. The warning is cleaned, not refused, since it
+// comes with secrets in force. The error never carries a value.
+func (a *applyAnswer) check(plan SnapshotPlan) (*SnapshotResult, error) {
+	if a.Generation == nil || a.Retained == nil || a.Created == nil {
+		return nil, errors.New("the server answered a snapshot write without generation, retained or created")
+	}
+	if *a.Generation < plan.Generation {
+		return nil, fmt.Errorf("the server answered generation %d to a write at generation %d", *a.Generation, plan.Generation)
+	}
+	for _, name := range a.Retained {
+		if !policy.ValidScopeName(name) {
+			return nil, errors.New("the server sent a retained name that is not a scope name")
+		}
+	}
+	asked := make(map[string]bool, len(plan.Hosts))
+	for _, h := range plan.Hosts {
+		asked[h.Name] = true
+	}
+	res := &SnapshotResult{
+		Generation: *a.Generation, Retained: a.Retained, Created: make([]CreatedHost, 0, len(a.Created)),
+		Warning: printable(a.Warning, maxMessage),
+	}
+	for _, h := range a.Created {
+		if !asked[h.Name] {
+			return nil, fmt.Errorf("the server created the host %q, which is not in the plan or is named twice", printable(h.Name, 80))
+		}
+		delete(asked, h.Name)
+		if !validProxySecret(h.ProxySecret) {
+			return nil, fmt.Errorf("the server sent no valid proxy secret for the created host %q", printable(h.Name, 80))
+		}
+		res.Created = append(res.Created, CreatedHost{Name: h.Name, ProxySecret: h.ProxySecret})
+	}
+	return res, nil
+}
+
+// validProxySecret reports whether s has the form of the proxy secrets
+// the server makes: 32 bytes in base64url without padding, 43 characters.
+func validProxySecret(s string) bool {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	return err == nil && len(raw) == 32 && len(s) == 43
+}
+
 var planHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // ApplySnapshot asks PUT /v1/snapshot with plan. A plan with nil scopes or
-// hosts, or a plan hash that is not 64 lowercase hex digits, is refused
-// here without a request. A lost answer is resolved by reading a new
-// snapshot, and by RekeyHost for a created host whose secret was not
-// kept; sending the plan again at the old generation is refused.
+// hosts, a host with nil networks, or a plan hash that is not 64 lowercase
+// hex digits, is refused here without a request. A 409 says why in
+// APIError.Code. An answer that is incomplete or does not fit the plan is
+// a *BadAnswerError: the change may be in force. Such an answer, like a
+// lost one, is resolved by reading a new snapshot, and by RekeyHost for a
+// created host whose secret was not kept; sending the plan again at the
+// old generation is refused.
 func (c *Client) ApplySnapshot(ctx context.Context, plan SnapshotPlan) (*SnapshotResult, error) {
 	if plan.Scopes == nil || plan.Hosts == nil {
 		return nil, errors.New("ApplySnapshot needs scopes and hosts; empty ones empty the set")
@@ -394,14 +473,20 @@ func (c *Client) ApplySnapshot(ctx context.Context, plan SnapshotPlan) (*Snapsho
 	if !planHash.MatchString(plan.PlanHash) {
 		return nil, errors.New("ApplySnapshot needs a plan hash of 64 lowercase hex digits")
 	}
-	var out SnapshotResult
-	if err := c.Do(ctx, http.MethodPut, "/v1/snapshot", plan, &out); err != nil {
+	for _, h := range plan.Hosts {
+		if h.From == nil {
+			return nil, fmt.Errorf("ApplySnapshot needs the networks of host %q; an empty list means any network", h.Name)
+		}
+	}
+	var ans applyAnswer
+	if err := c.Do(ctx, http.MethodPut, "/v1/snapshot", plan, &ans); err != nil {
 		return nil, err
 	}
-	if out.Retained == nil {
-		out.Retained = []string{}
+	res, err := ans.check(plan)
+	if err != nil {
+		return nil, &BadAnswerError{URL: c.base, Err: err}
 	}
-	return &out, nil
+	return res, nil
 }
 
 // RekeyResult is the answer of a host rekey: the new proxy secret, the
@@ -425,12 +510,42 @@ func (r RekeyResult) GoString() string { return r.String() }
 // Format prints String for every verb, so %+v shows no secret either.
 func (r RekeyResult) Format(f fmt.State, _ rune) { fmt.Fprint(f, r.String()) }
 
+// LogValue is String, so a slog handler shows no secret (see
+// CreatedHost.LogValue).
+func (r RekeyResult) LogValue() slog.Value { return slog.StringValue(r.String()) }
+
+// rekeyAnswer is the body of a host rekey as sent.
+type rekeyAnswer struct {
+	ProxySecret string  `json:"proxy_secret"`
+	Generation  *uint64 `json:"generation"`
+	Warning     string  `json:"warning"`
+}
+
+// check validates the answer to a rekey at pre, as applyAnswer.check does:
+// it must carry a proxy secret and the generation of pre, which a rekey
+// keeps.
+func (a *rekeyAnswer) check(pre Precondition) (*RekeyResult, error) {
+	if !validProxySecret(a.ProxySecret) {
+		return nil, errors.New("the server answered a rekey without a valid proxy secret")
+	}
+	if a.Generation == nil || *a.Generation != pre.Generation {
+		return nil, errors.New("the server answered a rekey without its generation or with another one")
+	}
+	return &RekeyResult{ProxySecret: a.ProxySecret, Generation: *a.Generation, Warning: printable(a.Warning, maxMessage)}, nil
+}
+
 // RekeyHost asks POST /v1/hosts/{name}/rekey with pre: a new proxy secret
-// for one of the host clients the caller created.
+// for one of the host clients the caller created. An answer without a
+// valid secret or at another generation is a *BadAnswerError: the old
+// secret may be gone, so rekey again.
 func (c *Client) RekeyHost(ctx context.Context, name string, pre Precondition) (*RekeyResult, error) {
-	var out RekeyResult
-	if err := c.Do(ctx, http.MethodPost, "/v1/hosts/"+url.PathEscape(name)+"/rekey", pre, &out); err != nil {
+	var ans rekeyAnswer
+	if err := c.Do(ctx, http.MethodPost, "/v1/hosts/"+url.PathEscape(name)+"/rekey", pre, &ans); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	res, err := ans.check(pre)
+	if err != nil {
+		return nil, &BadAnswerError{URL: c.base, Err: err}
+	}
+	return res, nil
 }

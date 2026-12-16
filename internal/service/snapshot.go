@@ -16,15 +16,17 @@ import (
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/internal/state"
 	"github.com/dantoac/credenza/internal/store"
 )
 
 // Precondition is what a writer read in a snapshot and names again when
 // it writes: the generation of the store and its own writer id (the
 // fingerprint of its key) and epoch. A write whose generation is not the
-// current one is ErrConflict (read again); one whose writer id or epoch
-// is not the current one, or from a writer the owner has not
-// reauthorized after a restore, is ErrForbidden (fenced).
+// current one is ErrConflict (read again); one whose writer id is not both
+// the stored key and the key that signed the request (Principal.SignedBy),
+// whose epoch is not the current one, or from a writer the owner has not
+// reauthorized after a restore or an upgrade, is ErrForbidden (fenced).
 type Precondition struct {
 	Generation  uint64
 	WriterID    string
@@ -115,8 +117,9 @@ func writerID(c client.Client) string {
 
 // fence checks pre against d for the client p, whose stored record is c:
 // a "fenced" deny when the writer has no epoch, waits for the owner's
-// reauthorization after a restore, or names another writer id or epoch;
-// a "generation" conflict when the generation is not the current one.
+// reauthorization after a restore or an upgrade, signed with another key
+// than the stored one, or names another writer id or epoch; a "generation"
+// conflict when the generation is not the current one.
 func fence(d *store.Data, p Principal, c client.Client, pre Precondition) error {
 	w, ok := d.Writers[p.Name]
 	id := writerID(c)
@@ -124,7 +127,10 @@ func fence(d *store.Data, p Principal, c client.Client, pre Precondition) error 
 		return deny("fenced", "writer %q fenced: it has no writer epoch; the owner must reauthorize it with credenza client rekey", p.Name)
 	}
 	if w.Reauth {
-		return deny("fenced", "writer %q fenced: the store was restored from a backup; the owner must reauthorize it with credenza client rekey", p.Name)
+		return deny("fenced", "writer %q fenced: the store was restored from a backup or upgraded; the owner must reauthorize it with credenza client rekey", p.Name)
+	}
+	if p.SignedBy != id {
+		return deny("fenced", "writer %q fenced: the request is not signed with the writer's current key", p.Name)
 	}
 	if pre.WriterID != id || pre.WriterEpoch != w.Epoch {
 		return deny("fenced", "writer %q fenced: the writer id or epoch is not the current one", p.Name)
@@ -181,32 +187,56 @@ func (s *Service) Snapshot(p Principal) (Snapshot, error) {
 // a secret in p's ScopeSecrets ("prefix" and "secret" denies); a scope
 // that does not fit its secrets' bindings is ErrUsage. A scope with a
 // live lease is a revision in use: left out of r it is kept and listed in
-// Retained, and given with other content it is a "leased" conflict. The
-// other scopes under the prefix are added, replaced or removed; leases of
-// the replaced and removed ones are revoked, since none should exist. p's
-// Mint becomes its scopes outside the prefix, then the desired and the
-// retained ones, sorted.
+// Retained, and given with other content it is a "leased" conflict. A
+// retained scope is also retired (store.Data.Retired): its leases renew
+// and it takes no new one, until r lists it again or an apply after its
+// last lease removes it. The other scopes under the prefix are added,
+// replaced or removed; leases of the replaced and removed ones are
+// revoked, since none should exist. p's Mint becomes its scopes outside
+// the prefix, then the desired ones and the retained ones it already had,
+// sorted: retaining a scope for another client's lease gives p nothing.
 //
 // Hosts: a new name becomes a client with only the proxy permission,
 // Accept [p], CreatedBy p and a new proxy secret; an existing one created
 // by p gets the new From and keeps its secret; the clients p created under
 // the prefix and left out are removed as ClientRemove does. A name held
-// by a client p did not create is ErrConflict.
+// by a client p did not create is a "foreign" conflict.
 //
 // The audit event is a "scope" event with the diff and the reason
-// "retained=<n> revoked=<n>". When the change was saved but its backup or
-// audit write failed, the result is Committed and comes with the error:
-// the created secrets are in force and are not shown again.
+// "retained=<n> revoked=<n>", then one "client" event with the reason
+// "add", "rm" or "from" for each host created, removed or given other
+// networks: the diff of the first is cut to a fixed size and may not reach
+// them. When the change was saved but a later step failed (the directory
+// sync, the backup or an audit write), the result is Committed and comes
+// with the error: the created secrets are in force and are not shown
+// again.
 func (s *Service) ApplySnapshot(p Principal, r SnapshotRequest) (SnapshotResult, error) {
+	res, hosts, err := s.applySnapshot(p, r)
+	if !res.Committed {
+		return SnapshotResult{}, err
+	}
+	// Each event is synced to disk, so they are written once mints run
+	// again. One that fails does not keep the rest from the log.
+	for _, h := range hosts {
+		if werr := s.Audit.Write(h.event(p)); werr != nil && err == nil {
+			err = werr
+		}
+	}
+	return res, err
+}
+
+// applySnapshot is the change of ApplySnapshot with its "scope" event. It
+// also returns the host changes whose events are still to be written. The
+// result is Committed when the change was saved.
+func (s *Service) applySnapshot(p Principal, r SnapshotRequest) (SnapshotResult, []hostChange, error) {
 	// No mint lands between the read of the leased scopes and the
 	// published change (token.Registry.Freeze).
 	defer s.Tokens.Freeze()()
 	ev := audit.Event{Event: "scope", Actor: p.Name}
 	var res SnapshotResult
-	var affected, removed, moved []string
-	saved := false
+	var affected []string
+	var hosts []hostChange
 	_, gen, err := s.changeGen(&ev, func(d *store.Data) error {
-		res, affected, removed, moved = SnapshotResult{}, nil, nil, nil
 		c, err := writer(d, p)
 		if err != nil {
 			return err
@@ -223,31 +253,30 @@ func (s *Service) ApplySnapshot(p Principal, r SnapshotRequest) (SnapshotResult,
 		if res.Retained, affected, err = s.applyScopes(d, p, c, r.Scopes); err != nil {
 			return err
 		}
-		res.Created, removed, moved, err = applyHosts(d, p, c.HostPrefix, r.Hosts)
+		res.Created, hosts, err = applyHosts(d, p, c.HostPrefix, r.Hosts)
 		return err
 	}, func() {
-		saved = true
+		res.Committed = true
 		n := 0
 		for _, name := range affected {
 			n += s.Tokens.RevokeScope(name)
 		}
-		for _, name := range removed {
-			s.dropClient(name)
-		}
-		// A narrower From applies to the connections open now too.
-		for _, name := range moved {
-			s.closeClient(name)
+		for _, h := range hosts {
+			switch h.reason {
+			case hostRemoved:
+				s.dropClient(h.name)
+			case hostMoved:
+				// A narrower From applies to the connections open now too.
+				s.closeClient(h.name)
+			}
 		}
 		ev.Reason = fmt.Sprintf("retained=%d %s", len(res.Retained), revoked(n))
 	})
-	if !saved {
-		return SnapshotResult{}, err
-	}
-	res.Generation, res.Committed = gen, true
+	res.Generation = gen
 	if res.Retained == nil {
 		res.Retained = []string{}
 	}
-	return res, err
+	return res, hosts, err
 }
 
 // applyScopes is the scope half of ApplySnapshot on d. It returns the
@@ -297,7 +326,17 @@ func (s *Service) applyScopes(d *store.Data, p Principal, c client.Client, desir
 		return strings.HasPrefix(name, prefix) && !keep && !slices.Contains(retained, name)
 	})
 	maps.Copy(d.Scopes, checked)
-	mint := append(slices.Clone(names), retained...)
+	maps.DeleteFunc(d.Retired, func(name string, _ bool) bool { _, keep := checked[name]; return keep })
+	mint := names
+	for _, name := range retained {
+		if d.Retired == nil {
+			d.Retired = map[string]bool{}
+		}
+		d.Retired[name] = true
+		if slices.Contains(c.Mint, name) {
+			mint = append(mint, name)
+		}
+	}
 	slices.Sort(mint)
 	c = d.Clients[p.Name]
 	c.Mint = slices.DeleteFunc(slices.Clone(c.Mint), func(name string) bool { return strings.HasPrefix(name, prefix) })
@@ -306,54 +345,85 @@ func (s *Service) applyScopes(d *store.Data, p Principal, c client.Client, desir
 	return retained, affected, nil
 }
 
+// The reasons of a hostChange, which its audit event carries.
+const (
+	hostCreated = "add"
+	hostRemoved = "rm"
+	hostMoved   = "from" // its From changed
+)
+
+// hostChange is what an apply did to one host client: its record before
+// and after, nil when there was or is none.
+type hostChange struct {
+	name, reason  string
+	before, after *client.Client
+}
+
+// event returns the audit event of h for a change made by p, with the
+// diff of that client alone.
+func (h hostChange) event(p Principal) audit.Event {
+	side := func(c *client.Client) *store.Data {
+		if c == nil {
+			return &store.Data{}
+		}
+		return &store.Data{Clients: map[string]client.Client{h.name: *c}}
+	}
+	return audit.Event{
+		Event: "client", Actor: p.Name, Client: h.name, Decision: "allow", Reason: h.reason,
+		Diff: strings.Join(state.Diff(side(h.before), side(h.after)), "\n"),
+	}
+}
+
 // applyHosts is the host half of ApplySnapshot on d. It returns the hosts
-// created with their secrets, the hosts removed and the hosts whose From
-// changed.
-func applyHosts(d *store.Data, p Principal, prefix string, desired []HostSpec) (created []CreatedHost, removed, moved []string, err error) {
+// created with their secrets and every host created, moved or removed.
+func applyHosts(d *store.Data, p Principal, prefix string, desired []HostSpec) (created []CreatedHost, changes []hostChange, err error) {
 	seen := make(map[string]bool, len(desired))
 	for _, h := range desired {
 		if !client.ValidName(h.Name) {
-			return nil, nil, nil, usage("invalid client name %q", h.Name)
+			return nil, nil, usage("invalid client name %q", h.Name)
 		}
 		if seen[h.Name] {
-			return nil, nil, nil, usage("client %q repeated", h.Name)
+			return nil, nil, usage("client %q repeated", h.Name)
 		}
 		seen[h.Name] = true
 		if !strings.HasPrefix(h.Name, prefix) {
-			return nil, nil, nil, deny("prefix", "client %q is outside the prefix %q", h.Name, prefix)
+			return nil, nil, deny("prefix", "client %q is outside the prefix %q", h.Name, prefix)
 		}
 		from, err := checkFrom(h.From)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if old, ok := d.Clients[h.Name]; ok {
 			if old.CreatedBy != p.Name {
-				return nil, nil, nil, conflict("client %q exists and was not created by %q", h.Name, p.Name)
+				return nil, nil, denyConflict("foreign", "client %q exists and was not created by %q", h.Name, p.Name)
 			}
 			if !slices.Equal(old.From, from) {
-				old.From = from
-				d.Clients[h.Name] = old
-				moved = append(moved, h.Name)
+				now := old
+				now.From = from
+				d.Clients[h.Name] = now
+				changes = append(changes, hostChange{name: h.Name, reason: hostMoved, before: &old, after: &now})
 			}
 			continue
 		}
 		secret, err := client.NewProxySecret()
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		d.Clients[h.Name] = client.Client{
+		c := client.Client{
 			ProxySecret: secret, Perms: []client.Perm{client.Proxy}, From: from,
 			Accept: []string{p.Name}, CreatedBy: p.Name,
 		}
+		d.Clients[h.Name] = c
 		created = append(created, CreatedHost{Name: h.Name, ProxySecret: secret})
+		changes = append(changes, hostChange{name: h.Name, reason: hostCreated, after: &c})
 	}
 	for _, name := range slices.Sorted(maps.Keys(d.Clients)) {
-		if strings.HasPrefix(name, prefix) && d.Clients[name].CreatedBy == p.Name && !seen[name] {
+		if old := d.Clients[name]; strings.HasPrefix(name, prefix) && old.CreatedBy == p.Name && !seen[name] {
 			removeClient(d, name)
-			removed = append(removed, name)
+			changes = append(changes, hostChange{name: name, reason: hostRemoved, before: &old})
 		}
 	}
-	return created, removed, moved, nil
+	return created, changes, nil
 }
 
 // RekeyHost gives the proxy-only client name, created by p under its
@@ -362,9 +432,9 @@ func applyHosts(d *store.Data, p Principal, prefix string, desired []HostSpec) (
 // secret is not part of a snapshot. p needs the hosts permission and pre
 // must hold as for ApplySnapshot. Refusals are "client" denies with
 // reason "perm", "fenced" or "prefix", or a "generation" conflict; an
-// unknown name is ErrNotFound. When the change was saved but its backup
-// or audit write failed, the error comes with the new secret, which is in
-// force.
+// unknown name is ErrNotFound. When the change was saved but a later step
+// failed, as for ApplySnapshot, the error comes with the new secret, which
+// is in force.
 func (s *Service) RekeyHost(p Principal, name string, pre Precondition) (string, error) {
 	ev := audit.Event{Event: "client", Actor: p.Name, Client: name}
 	var secret string
