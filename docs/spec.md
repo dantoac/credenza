@@ -271,11 +271,12 @@ A client with only `proxy` never reaches the API.
 | `POST /v1/enroll` | none | register a key as pending |
 | `GET /v1/self` | enrolled | the client's name, permissions, assignments (default scope, `mint`, `scope_prefix`, `scope_secrets`, `host_prefix`, `from`, `direct`, `max_conns`), `proxy_port`, `proxy_name` when `serve` has a `-proxy-name`, the unlock hint, and `proxy_secret` only for a client with `proxy` |
 | `GET /v1/ca` | enrolled | the credenza CA, then the proxy CA (PEM) |
+| `GET /v1/ca/metadata` | enrolled | the same two CAs, each under its own label, with `proxy_name` and their `generation` |
 | `POST /v1/leases` | `mint` | mint a lease: `{"scope", "envs", "presenters"}` |
 | `GET /v1/leases` | enrolled | the client's own live leases |
 | `POST /v1/leases/{id}/renew` | `mint` | renew a lease for other presenters |
 | `DELETE /v1/leases/{id}` | the lease's owner | revoke a lease |
-| `GET /v1/secrets` | `scopes` | the assigned secrets: name, hosts, header, type, profile, meta |
+| `GET /v1/secrets` | `scopes` | the public metadata of the assigned secrets: name, hosts, header, deny paths, type, profile, meta, routing |
 | `GET /v1/snapshot` | `scopes` and `hosts` | one read of the scopes and host clients under its prefixes, with the generation and its writer id and epoch |
 | `PUT /v1/snapshot` | `scopes` and `hosts` | the whole desired set of scopes and host clients, applied in one change if its precondition holds |
 | `POST /v1/hosts/{name}/rekey` | `hosts` | a new proxy secret for one of its host clients, with the precondition of a snapshot write |
@@ -295,9 +296,11 @@ A client with only `proxy` never reaches the API.
 - **Public Go client.** The package `github.com/dantoac/credenza/client/wire`
   is the client of this API for other programs: signed transport, server
   key pinning, the configuration file (`client.json`), enrollment, and a
-  typed method for `self`, `ca`, the lease routes, `secrets`, `snapshot`
-  (read and write) and the host rekey. Its signatures use no type of an
-  internal package, and `credenza` itself uses it.
+  typed method for `self`, `ca`, `ca/metadata`, the lease routes,
+  `secrets`, `snapshot` (read and write) and the host rekey. Its
+  signatures use no type of an internal package, and `credenza` itself
+  uses it. The `secrets` and `ca/metadata` methods validate the answer and
+  fail closed, as described under "Public metadata".
 - The mint answer is `{"lease", "expires", "tokens", "unset",
   "local_login"}`; each token is `{"env", "token", "type"}` plus
   `"profile"` and `"meta"` for a renewable secret. Never a value.
@@ -305,6 +308,62 @@ A client with only `proxy` never reaches the API.
   listens; a client then prints the unlock hint, `credenza serve` by
   default. `serve -unlock-hint <text>` sets any other text (for example a
   tmux command); the default carries no path and no flag value.
+
+### Public metadata
+
+Two routes give a client what it needs to check its scopes and to trust
+the proxy, without any secret material.
+
+- **Secret metadata.** Each element of `GET /v1/secrets` is built field
+  by field from an allowlist, never by serializing the stored secret:
+
+  ```json
+  {"name": "example", "hosts": ["api.example.com"], "header": "Authorization",
+   "deny_paths": ["/admin/"], "type": "refresh", "profile": "example-profile",
+   "meta": {"account_id": "public-id"},
+   "routing": {"agent_refresh": "stub",
+               "token_url": "https://auth.example.com/oauth/token",
+               "agent_refresh_path": "/oauth/token"}}
+  ```
+
+  `deny_paths` is always present (`[]` when there are none). `profile`
+  and `meta` are present for a renewable secret only. `routing` is present
+  only for a renewable secret whose profile exists, is valid and has
+  `agent_refresh` (`stub` or `deny`) with its `agent_refresh_path`; a
+  static secret and a renewable one whose profile does not intercept the
+  agent's refresh have none. There is no member for a value, a refresh
+  token, a profile's `client_id` or `extra` members, a client secret or a
+  provider answer. `GET /v1/admin/secrets` lists every secret with the
+  same members.
+- **CA metadata.** `GET /v1/ca/metadata` answers:
+
+  ```
+  {"generation": "<64 hex>", "proxy_name": "proxy.example.test",
+   "interception_ca": "<PEM>", "proxy_ca": "<PEM>"}
+  ```
+
+  `interception_ca` is the credenza CA, which signs the intercepted
+  hosts; `proxy_ca` is the proxy CA, which signs the proxy listener;
+  `proxy_name` is the first `-proxy-name`. `generation` is the lowercase
+  hex SHA-256 over `interception_ca`, `proxy_ca` and `proxy_name`, in
+  that order, each preceded by its length in bytes as an unsigned 64-bit
+  big-endian integer; a client compares it to see a change. It is not
+  the snapshot generation. The server answers only metadata it can vouch
+  for: each CA must be exactly one PEM `CERTIFICATE` block holding a CA
+  certificate, the proxy CA must have the common name `credenza proxy CA`
+  and the credenza CA must not, and the proxy name must be valid;
+  anything else is 500 (`internal error`) and the detail goes to the
+  server log. `GET /v1/ca` stays as it is.
+- **Client checks.** `client/wire` refuses, with a `*BadAnswerError`, a
+  secret element with a member it does not know (a value, a refresh
+  token, anything else), a missing member, an invalid name, host, header,
+  deny path, profile name or meta, a static secret with `profile`, `meta`
+  or `routing`, routing that a profile could not hold, or a name sent
+  twice. For CA metadata it refuses an unknown or missing member, a CA
+  that is not exactly one PEM certificate block of a CA certificate (two
+  blocks in all), CAs whose common names do not match their labels, an
+  invalid proxy name, and a generation other than the one it computes
+  (`wire.CAGeneration`). Its errors never quote a value.
 
 ### Snapshots and generation
 
@@ -444,7 +503,7 @@ Verified with these client versions on macOS 26.7 (2026-12-05):
   `-proxy-name` makes a new proxy CA with a new key and writes a `ca`
   audit event. It is valid 10 years and is never renewed, like the
   credenza CA. No owner command prints it: clients get it from
-  `GET /v1/ca`.
+  `GET /v1/ca`, or labeled from `GET /v1/ca/metadata`.
 - `-proxy-name` accepts a single-label name (`localhost`, a bare host
   name) and so also a top-level domain such as `com`. A proxy CA for `com`
   could sign any host under it, and every client trusts it through

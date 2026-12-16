@@ -11,16 +11,21 @@ import (
 	"github.com/dantoac/credenza/internal/store"
 )
 
-// SecretInfo describes a secret without its value or refresh token.
-// Type is store.TypeStatic or store.TypeRefresh; Profile and Meta are
-// set for a renewable secret only.
+// SecretInfo is the public metadata of a secret, built field by field
+// from an allowlist: never its value, its refresh token, nor anything of
+// its profile but the routing of an agent refresh. Type is
+// store.TypeStatic or store.TypeRefresh; Profile and Meta are set for a
+// renewable secret only, and Routing for one whose profile intercepts
+// the agent's own refresh (see routingOf). Slices and maps are copies.
 type SecretInfo struct {
-	Name    string
-	Hosts   []string
-	Header  string
-	Type    string
-	Profile string
-	Meta    map[string]string
+	Name      string
+	Hosts     []string
+	Header    string
+	DenyPaths []string
+	Type      string
+	Profile   string
+	Meta      map[string]string
+	Routing   *SecretRouting
 }
 
 // SecretInfos returns the secrets the owner assigned to p for its scopes
@@ -45,8 +50,8 @@ func secretInfos(d *store.Data, keep func(name string) bool) []SecretInfo {
 		sec := d.Secrets[name]
 		m := metaOf(sec)
 		out = append(out, SecretInfo{
-			Name: name, Hosts: slices.Clone(sec.Hosts), Header: sec.Header,
-			Type: m.Type, Profile: m.Profile, Meta: m.Meta,
+			Name: name, Hosts: slices.Clone(sec.Hosts), Header: sec.Header, DenyPaths: slices.Clone(sec.DenyPaths),
+			Type: m.Type, Profile: m.Profile, Meta: m.Meta, Routing: routingOf(d, sec),
 		})
 	}
 	return out

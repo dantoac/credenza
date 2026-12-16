@@ -261,6 +261,64 @@ func TestDependencyHash(t *testing.T) {
 	}
 }
 
+// routedData is writerData with the stored profile example-profile, with
+// agent refresh, and the renewable secret example-refresh on it.
+func routedData() *Data {
+	d := writerData(func(a, b *client.Client) {})
+	d.Profiles = map[string]policy.Profile{"example-profile": {
+		TokenURL: "https://auth.example.com/oauth/token", ClientID: "example-client", Encoding: "form",
+		Scheme: "Bearer", Lifetime: []string{"expires_in"}, AgentRefresh: "stub", AgentRefreshPath: "/oauth/token",
+	}}
+	d.Secrets["example-refresh"] = Secret{
+		Type: TypeRefresh, RefreshToken: "EXAMPLE-NOT-A-SECRET-REFRESH", Profile: "example-profile",
+		Binding: policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"},
+	}
+	return d
+}
+
+func TestDependencyHashCoversRouting(t *testing.T) {
+	base := routedData()
+	if err := base.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	same := func(edit func(pr *policy.Profile)) bool {
+		d := base.Clone()
+		pr := d.Profiles["example-profile"]
+		edit(&pr)
+		d.Profiles["example-profile"] = pr
+		return d.DependencyHash() == base.DependencyHash()
+	}
+	for what, edit := range map[string]func(pr *policy.Profile){
+		"agent_refresh":      func(pr *policy.Profile) { pr.AgentRefresh = "deny" },
+		"token_url":          func(pr *policy.Profile) { pr.TokenURL = "https://login.example.com/oauth/token" },
+		"agent_refresh_path": func(pr *policy.Profile) { pr.AgentRefreshPath = "/oauth/v2/token" },
+		"no agent refresh":   func(pr *policy.Profile) { pr.AgentRefresh, pr.AgentRefreshPath = "", "" },
+	} {
+		if same(edit) {
+			t.Errorf("a change of %s is not in the dependency set", what)
+		}
+	}
+	for what, edit := range map[string]func(pr *policy.Profile){
+		"client_id": func(pr *policy.Profile) { pr.ClientID = "other-client" },
+		"extra":     func(pr *policy.Profile) { pr.Extra = map[string]string{"audience": "EXAMPLE-NOT-A-SECRET-EXTRA"} },
+		"lifetime":  func(pr *policy.Profile) { pr.Lifetime = []string{"1h"} },
+		"margin":    func(pr *policy.Profile) { pr.MarginText = "10m" },
+		"scheme":    func(pr *policy.Profile) { pr.Scheme = "Token" },
+		"encoding":  func(pr *policy.Profile) { pr.Encoding = "json" },
+	} {
+		if !same(edit) {
+			t.Errorf("a change of %s, outside the routing, is in the dependency set", what)
+		}
+	}
+	want := &Routing{AgentRefresh: "stub", TokenURL: "https://auth.example.com/oauth/token", AgentRefreshPath: "/oauth/token"}
+	if got := base.Routing(base.Secrets["example-refresh"]); got == nil || *got != *want {
+		t.Fatalf("Routing = %+v, want %+v", got, want)
+	}
+	if got := base.Routing(base.Secrets["example"]); got != nil {
+		t.Fatalf("Routing of a static secret = %+v", got)
+	}
+}
+
 func TestScopeHashIsStable(t *testing.T) {
 	d := sampleData()
 	sc := d.Scopes["laptop-dev"]

@@ -35,6 +35,7 @@ import (
 	"unicode"
 
 	"github.com/dantoac/credenza/internal/api"
+	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/sign"
 )
 
@@ -1474,4 +1475,203 @@ func TestExternalModuleImportsOnlyPublicClient(t *testing.T) {
 		t.Fatalf("the external module imports %v, want only client/wire", credenza)
 	}
 	run("build", "./...")
+}
+
+// metadataServer answers signed GET requests with the body set for their
+// path, and 404 for any other path.
+func metadataServer(t *testing.T, bodies map[string]any) *Client {
+	t.Helper()
+	identity := newKey(t)
+	v := &verifier{serverFP: sign.Fingerprint(pubOf(identity)), nonces: sign.NewNonceCache(64)}
+	srv := newFakeServer(t, identity, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if err := v.check(r, body); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credenza: " + err.Error()})
+			return
+		}
+		out, ok := bodies[r.Method+" "+r.URL.Path]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "credenza: not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	cfg, key := testConfig(t, srv.url, pubOf(identity))
+	v.client = pubOf(key)
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func exampleSecrets() []map[string]any {
+	return []map[string]any{
+		{"name": "example-deny", "hosts": []string{"api.example.com"}, "header": "X-Api-Key",
+			"deny_paths": []string{"/admin/"}, "type": "static"},
+		{"name": "example-refresh", "hosts": []string{"api.example.com"}, "header": "Authorization",
+			"type": "refresh", "profile": "example-profile", "meta": map[string]string{"account_id": "public-id"},
+			"routing": map[string]string{
+				"agent_refresh": "stub", "token_url": "https://auth.example.com/oauth/token", "agent_refresh_path": "/oauth/token",
+			}},
+	}
+}
+
+func TestWireSecretsMetadataTyped(t *testing.T) {
+	c := metadataServer(t, map[string]any{"GET /v1/secrets": exampleSecrets()})
+	got, err := c.Secrets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("Secrets = %+v", got)
+	}
+	if d := got[0]; d.Name != "example-deny" || d.Type != "static" || d.Header != "X-Api-Key" ||
+		len(d.DenyPaths) != 1 || d.DenyPaths[0] != "/admin/" || d.Routing != nil {
+		t.Fatalf("static secret %+v", d)
+	}
+	want := SecretRouting{AgentRefresh: "stub", TokenURL: "https://auth.example.com/oauth/token", AgentRefreshPath: "/oauth/token"}
+	if r := got[1]; r.Type != "refresh" || r.Profile != "example-profile" || r.Meta["account_id"] != "public-id" ||
+		r.Routing == nil || *r.Routing != want {
+		t.Fatalf("refresh secret %+v routing %+v", r, r.Routing)
+	}
+}
+
+func TestWireSecretsRejectsBadAnswer(t *testing.T) {
+	cases := map[string]func(s []map[string]any){
+		"value":              func(s []map[string]any) { s[0]["value"] = "EXAMPLE-NOT-A-SECRET-VALUE" },
+		"refresh token":      func(s []map[string]any) { s[1]["refresh_token"] = "EXAMPLE-NOT-A-SECRET-REFRESH" },
+		"extra":              func(s []map[string]any) { s[1]["extra"] = map[string]string{"client_secret": "x"} },
+		"unknown member":     func(s []map[string]any) { s[0]["unexpected_member"] = "x" },
+		"no name":            func(s []map[string]any) { delete(s[0], "name") },
+		"no type":            func(s []map[string]any) { delete(s[0], "type") },
+		"no hosts":           func(s []map[string]any) { delete(s[0], "hosts") },
+		"bad name":           func(s []map[string]any) { s[0]["name"] = "Bad Name\x1b[0m" },
+		"bad host":           func(s []map[string]any) { s[0]["hosts"] = []string{"192.0.2.1"} },
+		"bad header":         func(s []map[string]any) { s[0]["header"] = "Cookie" },
+		"bad deny path":      func(s []map[string]any) { s[0]["deny_paths"] = []string{"admin"} },
+		"bad type":           func(s []map[string]any) { s[0]["type"] = "other" },
+		"static routing":     func(s []map[string]any) { s[0]["routing"] = s[1]["routing"] },
+		"static profile":     func(s []map[string]any) { s[0]["profile"] = "example-profile" },
+		"refresh no profile": func(s []map[string]any) { delete(s[1], "profile") },
+		"bad meta key":       func(s []map[string]any) { s[1]["meta"] = map[string]string{"Bad Key": "x"} },
+		"bad meta value":     func(s []map[string]any) { s[1]["meta"] = map[string]string{"account_id": "x\x1b[0m"} },
+		"routing mode":       func(s []map[string]any) { s[1]["routing"].(map[string]string)["agent_refresh"] = "pass" },
+		"routing http": func(s []map[string]any) {
+			s[1]["routing"].(map[string]string)["token_url"] = "http://auth.example.com/oauth/token"
+		},
+		"routing path":   func(s []map[string]any) { s[1]["routing"].(map[string]string)["agent_refresh_path"] = "oauth/token" },
+		"routing no url": func(s []map[string]any) { delete(s[1]["routing"].(map[string]string), "token_url") },
+		"duplicate name": func(s []map[string]any) { s[1]["name"] = "example-deny" },
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := exampleSecrets()
+			r := map[string]string{}
+			for k, v := range s[1]["routing"].(map[string]string) {
+				r[k] = v
+			}
+			s[1]["routing"] = r
+			edit(s)
+			c := metadataServer(t, map[string]any{"GET /v1/secrets": s})
+			got, err := c.Secrets(context.Background())
+			var bad *BadAnswerError
+			if !errors.As(err, &bad) || got != nil {
+				t.Fatalf("Secrets = %+v, %v; want a *BadAnswerError", got, err)
+			}
+			if strings.Contains(err.Error(), "EXAMPLE-NOT-A-SECRET") {
+				t.Fatalf("error carries a value: %v", err)
+			}
+		})
+	}
+}
+
+// exampleCAs returns a new interception CA and a new proxy CA, as PEM.
+func exampleCAs(t *testing.T) (string, string) {
+	t.Helper()
+	interception, _, err := ca.New(ca.DefaultName, []string{"example.com"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, _, err := ca.NewProxy([]string{"proxy.example.test"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(interception), string(proxy)
+}
+
+func exampleCAMetadata(interception, proxy string) map[string]string {
+	return map[string]string{
+		"generation": CAGeneration(interception, proxy, "proxy.example.test"), "proxy_name": "proxy.example.test",
+		"interception_ca": interception, "proxy_ca": proxy,
+	}
+}
+
+func TestWireCAMetadata(t *testing.T) {
+	interception, proxy := exampleCAs(t)
+	c := metadataServer(t, map[string]any{"GET /v1/ca/metadata": exampleCAMetadata(interception, proxy)})
+	got, err := c.CAMetadata(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.InterceptionCA) != interception || string(got.ProxyCA) != proxy || got.ProxyName != "proxy.example.test" ||
+		got.Generation != CAGeneration(interception, proxy, "proxy.example.test") {
+		t.Fatalf("CAMetadata = %+v", got)
+	}
+	// The generation covers each member and their order.
+	other, _ := exampleCAs(t)
+	gens := map[string]bool{got.Generation: true}
+	for _, g := range []string{
+		CAGeneration(other, proxy, "proxy.example.test"),
+		CAGeneration(interception, proxy, "other.example.test"),
+		CAGeneration(proxy, interception, "proxy.example.test"),
+		CAGeneration(interception+proxy, "", "proxy.example.test"),
+	} {
+		if gens[g] || len(g) != 64 {
+			t.Fatalf("generation %q repeats or is not SHA-256 hex", g)
+		}
+		gens[g] = true
+	}
+}
+
+func TestWireCAMetadataRejectsBadAnswer(t *testing.T) {
+	interception, proxy := exampleCAs(t)
+	other, _ := exampleCAs(t)
+	notCert := "-----BEGIN " + "PRIVATE KEY-----\nAAAA\n-----END " + "PRIVATE KEY-----\n"
+	regen := func(m map[string]string) {
+		m["generation"] = CAGeneration(m["interception_ca"], m["proxy_ca"], m["proxy_name"])
+	}
+	cases := map[string]func(m map[string]string){
+		"generation mismatch": func(m map[string]string) { m["generation"] = strings.Repeat("0", 64) },
+		"generation not hex":  func(m map[string]string) { m["generation"] = "EXAMPLE" },
+		"no generation":       func(m map[string]string) { delete(m, "generation") },
+		"no proxy name":       func(m map[string]string) { delete(m, "proxy_name"); regen(m) },
+		"IP proxy name":       func(m map[string]string) { m["proxy_name"] = "192.0.2.1"; regen(m) },
+		"no interception":     func(m map[string]string) { delete(m, "interception_ca"); regen(m) },
+		"no proxy CA":         func(m map[string]string) { delete(m, "proxy_ca"); regen(m) },
+		"extra interception":  func(m map[string]string) { m["interception_ca"] += other; regen(m) },
+		"extra proxy":         func(m map[string]string) { m["proxy_ca"] += other; regen(m) },
+		"not a certificate":   func(m map[string]string) { m["interception_ca"] = notCert; regen(m) },
+		"trailing data":       func(m map[string]string) { m["proxy_ca"] += "trailing"; regen(m) },
+		"swapped labels": func(m map[string]string) {
+			m["interception_ca"], m["proxy_ca"] = m["proxy_ca"], m["interception_ca"]
+			regen(m)
+		},
+		"same CA twice":  func(m map[string]string) { m["proxy_ca"] = m["interception_ca"]; regen(m) },
+		"unknown member": func(m map[string]string) { m["key_pem"] = "EXAMPLE-NOT-A-SECRET-KEY" },
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := exampleCAMetadata(interception, proxy)
+			edit(m)
+			c := metadataServer(t, map[string]any{"GET /v1/ca/metadata": m})
+			got, err := c.CAMetadata(context.Background())
+			var bad *BadAnswerError
+			if !errors.As(err, &bad) || got != nil {
+				t.Fatalf("CAMetadata = %+v, %v; want a *BadAnswerError", got, err)
+			}
+			if strings.Contains(err.Error(), "EXAMPLE-NOT-A-SECRET") || strings.Contains(err.Error(), "BEGIN") {
+				t.Fatalf("error carries the answer: %v", err)
+			}
+		})
+	}
 }

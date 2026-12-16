@@ -117,6 +117,91 @@ func TestProfileChangeKeepsSnapshotGeneration(t *testing.T) {
 	if g != 0 {
 		t.Fatalf("generation after a profile change = %d, want 0", g)
 	}
+	// A profile a renewable secret uses: a change outside the routing
+	// (client id, extra members, lifetime, margin, encoding, scheme) keeps
+	// the generation, with or without agent refresh.
+	for _, mode := range []string{"", "stub"} {
+		s, _, _ := newState(t)
+		g := applyGen(t, s, routedSecret(func(pr *policy.Profile) { setRouting(pr, mode) }))
+		if g != 1 {
+			t.Fatalf("mode %q: generation after adding a renewable secret = %d, want 1", mode, g)
+		}
+		g = applyGen(t, s, editProfile(func(pr *policy.Profile) {
+			pr.ClientID = "other-client"
+			pr.Extra = map[string]string{"audience": "EXAMPLE-NOT-A-SECRET-EXTRA"}
+			pr.Lifetime = []string{"1h"}
+			pr.MarginText = "10m"
+			pr.Encoding = "json"
+			pr.Scheme = "Token"
+		}))
+		if g != 1 {
+			t.Fatalf("mode %q: generation after a profile change outside the routing = %d, want 1", mode, g)
+		}
+	}
+}
+
+func TestProfileRoutingChangeBumpsSnapshotGeneration(t *testing.T) {
+	s, _, _ := newState(t)
+	if g := applyGen(t, s, routedSecret(func(pr *policy.Profile) { setRouting(pr, "stub") })); g != 1 {
+		t.Fatalf("generation after adding a renewable secret = %d, want 1", g)
+	}
+	steps := []struct {
+		what string
+		edit func(pr *policy.Profile)
+	}{
+		{"agent_refresh stub to deny", func(pr *policy.Profile) { pr.AgentRefresh = "deny" }},
+		{"token_url", func(pr *policy.Profile) { pr.TokenURL = "https://login.example.com/oauth/token" }},
+		{"agent_refresh_path", func(pr *policy.Profile) { pr.AgentRefreshPath = "/oauth/v2/token" }},
+		{"agent refresh removed", func(pr *policy.Profile) { setRouting(pr, "") }},
+		{"agent refresh added", func(pr *policy.Profile) { setRouting(pr, "stub") }},
+	}
+	for i, st := range steps {
+		if g := applyGen(t, s, editProfile(st.edit)); g != uint64(i+2) {
+			t.Fatalf("generation after %s = %d, want %d", st.what, g, i+2)
+		}
+	}
+	// Without agent refresh the token URL is not public routing: a change
+	// to it alone keeps the generation.
+	applyGen(t, s, editProfile(func(pr *policy.Profile) { setRouting(pr, "") }))
+	g := s.View().Generation
+	if got := applyGen(t, s, editProfile(func(pr *policy.Profile) { pr.TokenURL = "https://auth.example.com/oauth/token" })); got != g {
+		t.Fatalf("generation after a token URL change without agent refresh = %d, want %d", got, g)
+	}
+}
+
+// setRouting sets the agent refresh mode of pr and its path, or clears
+// both for mode "".
+func setRouting(pr *policy.Profile, mode string) {
+	pr.AgentRefresh, pr.AgentRefreshPath = mode, ""
+	if mode != "" {
+		pr.AgentRefreshPath = "/oauth/token"
+	}
+}
+
+// routedSecret stores example-profile, changed by edit, and the
+// renewable secret example-refresh on it.
+func routedSecret(edit func(pr *policy.Profile)) func(d *store.Data) error {
+	return func(d *store.Data) error {
+		pr := exampleProfile()
+		edit(&pr)
+		d.Profiles = map[string]policy.Profile{"example-profile": pr}
+		d.Secrets["example-refresh"] = store.Secret{
+			Type: store.TypeRefresh, RefreshToken: "EXAMPLE-NOT-A-SECRET-REFRESH", Profile: "example-profile",
+			Meta:    map[string]string{"account_id": "public-id"},
+			Binding: policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"},
+		}
+		return nil
+	}
+}
+
+// editProfile changes the stored example-profile with edit.
+func editProfile(edit func(pr *policy.Profile)) func(d *store.Data) error {
+	return func(d *store.Data) error {
+		pr := d.Profiles["example-profile"]
+		edit(&pr)
+		d.Profiles = map[string]policy.Profile{"example-profile": pr}
+		return nil
+	}
 }
 
 func TestApplyBackupNeedsReauthorization(t *testing.T) {
