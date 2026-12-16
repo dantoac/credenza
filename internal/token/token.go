@@ -54,6 +54,14 @@ var ErrNotOwner = errors.New("lease belongs to another client")
 // lifetime.
 var ErrSelfLease = errors.New("a lease for its own owner cannot be renewed")
 
+// ErrOpConflict is returned by BeginOp when the operation id was used
+// with another request body.
+var ErrOpConflict = errors.New("operation id already used with another request")
+
+// ErrOpGone is returned by BeginOp when the lease the operation id
+// minted was revoked or ran out: a replay never hands out a dead token.
+var ErrOpGone = errors.New("the lease of this operation id has ended")
+
 // Scope is what a token allows: the rules of one grant, sent with the
 // secret's header and never to its deny paths, to the lease's presenters,
 // until Expires. Started is the mint time and never changes. Self marks a
@@ -75,7 +83,9 @@ type Scope struct {
 // that may present the tokens, the scope's grants (TTL set by validation)
 // and the binding of every secret they name. Self is a lease for the
 // owner alone (Presenters must be exactly [Owner]): it lasts SelfTTL and
-// is never renewed.
+// is never renewed. OperationID and ScopeHash are kept with the lease as
+// given: the operation id the mint was asked under ("" for none) and the
+// content hash of the scope revision it was minted from.
 type MintSpec struct {
 	Owner, Scope string
 	Presenters   []string
@@ -83,24 +93,54 @@ type MintSpec struct {
 	Bindings     map[string]policy.Binding
 	Self         bool
 	SelfTTL      time.Duration
+	OperationID  string
+	ScopeHash    string
 }
 
 // LeaseInfo describes a live lease. Expires is the earliest expiry of its
-// live tokens: a renew before it keeps all of them.
+// live tokens: a renew before it keeps all of them. Created is the mint
+// time; OperationID and ScopeHash are those of its MintSpec.
 type LeaseInfo struct {
-	Lease, Scope string
-	Presenters   []string
-	Expires      time.Time
+	Lease, Scope           string
+	Presenters             []string
+	Expires, Created       time.Time
+	OperationID, ScopeHash string
 }
 
 // lease is what the tokens of one mint share. Its fields change only with
 // r.mu held for writing; presenters is replaced, never modified in place.
 type lease struct {
 	id, owner, scope string
+	op, scopeHash    string
 	presenters       []string
 	self             bool
 	started          time.Time
 	tokens           map[string]*entry
+}
+
+// opKey names an operation: the operation id is the owner's.
+type opKey struct{ owner, id string }
+
+// opRecord is what the registry keeps of an operation id: the canonical
+// body it was asked with and, once committed, the lease it minted, until
+// when the record lasts and the caller's payload. done is closed when an
+// operation in flight is committed or aborted.
+type opRecord struct {
+	body    string
+	lease   string
+	until   time.Time
+	payload any
+	done    chan struct{}
+}
+
+// OpReplay is the live lease an operation id already minted: its id, the
+// earliest expiry and the live tokens sorted by Env, and the payload
+// given to CommitOp.
+type OpReplay struct {
+	Lease   string
+	Expires time.Time
+	Tokens  []Issued
+	Payload any
 }
 
 // entry is a stored token: its own part of the scope and the channel
@@ -119,9 +159,13 @@ type Issued struct{ Env, Token string }
 
 // Registry maps live tokens to their scope. It is safe for concurrent use.
 type Registry struct {
+	// gate orders the mints against the changes that decide which scopes
+	// hold leases (see HoldMints and Freeze). It is taken before mu.
+	gate    sync.RWMutex
 	mu      sync.RWMutex
 	byToken map[string]*entry
 	leases  map[string]*lease
+	ops     map[opKey]*opRecord
 	now     func() time.Time
 	max     int
 }
@@ -132,7 +176,29 @@ func NewRegistry(now func() time.Time) *Registry {
 	if now == nil {
 		now = time.Now
 	}
-	return &Registry{byToken: map[string]*entry{}, leases: map[string]*lease{}, now: now, max: MaxLive}
+	return &Registry{
+		byToken: map[string]*entry{}, leases: map[string]*lease{}, ops: map[opKey]*opRecord{},
+		now: now, max: MaxLive,
+	}
+}
+
+// HoldMints is held by a mint from its registry insert until its last
+// check against the published store, and by a renew while it reads the
+// store and extends the lease; it returns the release. Many may hold it
+// at once. Freeze waits for every holder.
+func (r *Registry) HoldMints() (release func()) {
+	r.gate.RLock()
+	return r.gate.RUnlock
+}
+
+// Freeze stops new mints and renews until the release it returns is
+// called. A change that reads which scopes hold leases (Leases) and
+// removes or keeps them by that holds it from that read until the
+// change is published, so a mint either comes before and its lease is
+// seen, or comes after and checks the published change.
+func (r *Registry) Freeze() (release func()) {
+	r.gate.Lock()
+	return r.gate.Unlock
 }
 
 // Mint opens a lease and issues one token per grant (prefix =
@@ -153,8 +219,8 @@ func (r *Registry) Mint(s MintSpec) (string, time.Time, []Issued, error) {
 		return "", time.Time{}, nil, err
 	}
 	l := &lease{
-		id: id, owner: s.Owner, scope: s.Scope, presenters: presenters,
-		self: s.Self, started: now, tokens: map[string]*entry{},
+		id: id, owner: s.Owner, scope: s.Scope, op: s.OperationID, scopeHash: s.ScopeHash,
+		presenters: presenters, self: s.Self, started: now, tokens: map[string]*entry{},
 	}
 	issued := make([]Issued, 0, len(s.Grants))
 	var earliest time.Time
@@ -585,7 +651,10 @@ func (r *Registry) Leases(owner string) []LeaseInfo {
 		if earliest.IsZero() {
 			continue
 		}
-		out = append(out, LeaseInfo{Lease: l.id, Scope: l.scope, Presenters: slices.Clone(l.presenters), Expires: earliest})
+		out = append(out, LeaseInfo{
+			Lease: l.id, Scope: l.scope, Presenters: slices.Clone(l.presenters), Expires: earliest,
+			Created: l.started, OperationID: l.op, ScopeHash: l.scopeHash,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Scope != out[j].Scope {
@@ -594,6 +663,154 @@ func (r *Registry) Leases(owner string) []LeaseInfo {
 		return out[i].Lease < out[j].Lease
 	})
 	return out
+}
+
+// BeginOp starts the operation id of owner for a mint whose canonical
+// request is body. It returns:
+//   - nil, nil when the id is new: the caller mints and then calls
+//     CommitOp, or AbortOp when the mint fails;
+//   - the live lease the id already minted with the same body, for the
+//     caller to hand out again;
+//   - ErrOpConflict when the id was used with another body;
+//   - ErrOpGone when its lease was revoked or ran out;
+//   - ErrFull when the registry holds as many records as live tokens it
+//     may hold (MaxLive) and none can go.
+//
+// A BeginOp of an id in flight with the same body waits until that mint
+// is committed or aborted, then answers as above. Records last until the
+// keep given to CommitOp has passed since their lease's mint; when the
+// registry is full, records of ended leases go first, oldest first, and
+// their id becomes new again. A restart empties the registry.
+func (r *Registry) BeginOp(owner, id, body string) (*OpReplay, error) {
+	k := opKey{owner, id}
+	for {
+		now := r.now()
+		r.mu.Lock()
+		rec, ok := r.ops[k]
+		if ok && rec.lease != "" && !now.Before(rec.until) {
+			delete(r.ops, k)
+			ok = false
+		}
+		if !ok {
+			if err := r.opRoom(now); err != nil {
+				r.mu.Unlock()
+				return nil, err
+			}
+			r.ops[k] = &opRecord{body: body, done: make(chan struct{})}
+			r.mu.Unlock()
+			return nil, nil
+		}
+		if rec.body != body {
+			r.mu.Unlock()
+			return nil, ErrOpConflict
+		}
+		if rec.lease == "" {
+			done := rec.done
+			r.mu.Unlock()
+			<-done
+			continue
+		}
+		replay, live := r.replay(now, rec)
+		r.mu.Unlock()
+		if !live {
+			return nil, ErrOpGone
+		}
+		return replay, nil
+	}
+}
+
+// replay returns the live tokens of the lease of rec, false when none is
+// left. r.mu must be held.
+func (r *Registry) replay(now time.Time, rec *opRecord) (*OpReplay, bool) {
+	l, ok := r.leases[rec.lease]
+	if !ok {
+		return nil, false
+	}
+	out := &OpReplay{Lease: l.id, Payload: rec.payload}
+	for tok, e := range l.tokens {
+		if !now.Before(e.expires) {
+			continue
+		}
+		out.Tokens = append(out.Tokens, Issued{Env: e.env, Token: tok})
+		if out.Expires.IsZero() || e.expires.Before(out.Expires) {
+			out.Expires = e.expires
+		}
+	}
+	if len(out.Tokens) == 0 {
+		return nil, false
+	}
+	sort.Slice(out.Tokens, func(i, j int) bool { return out.Tokens[i].Env < out.Tokens[j].Env })
+	return out, true
+}
+
+// opRoom makes room for one more record: it drops the expired records,
+// then, at the cap, the records of ended leases, oldest first. ErrFull
+// when every record left is in flight or holds a live lease. r.mu must
+// be held.
+func (r *Registry) opRoom(now time.Time) error {
+	if len(r.ops) < r.max {
+		return nil
+	}
+	var ended []opKey
+	for k, rec := range r.ops {
+		if rec.lease == "" {
+			continue
+		}
+		if !now.Before(rec.until) {
+			delete(r.ops, k)
+			continue
+		}
+		if _, live := r.replay(now, rec); !live {
+			ended = append(ended, k)
+		}
+	}
+	sort.Slice(ended, func(i, j int) bool { return r.ops[ended[i]].until.Before(r.ops[ended[j]].until) })
+	for _, k := range ended {
+		if len(r.ops) < r.max {
+			break
+		}
+		delete(r.ops, k)
+	}
+	if len(r.ops) >= r.max {
+		return ErrFull
+	}
+	return nil
+}
+
+// CommitOp records that the operation id of owner, begun with BeginOp,
+// minted lease, with payload to hand out again on a replay. The record
+// lasts until keep after the lease's mint (after now when the lease is
+// already gone). Waiting BeginOp calls then answer. Call it once the mint
+// is final: checked and written to the audit log.
+func (r *Registry) CommitOp(owner, id, lease string, keep time.Duration, payload any) {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, ok := r.ops[opKey{owner, id}]
+	if !ok || rec.lease != "" {
+		return
+	}
+	start := now
+	if l, ok := r.leases[lease]; ok {
+		start = l.started
+	}
+	rec.lease, rec.until, rec.payload = lease, start.Add(keep), payload
+	close(rec.done)
+}
+
+// AbortOp drops the operation id of owner begun with BeginOp and not
+// committed: the mint failed, so the id is new again. Waiting BeginOp
+// calls then start it anew.
+func (r *Registry) AbortOp(owner, id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := opKey{owner, id}
+	rec, ok := r.ops[k]
+	if !ok || rec.lease != "" {
+		return
+	}
+	delete(r.ops, k)
+	close(rec.done)
 }
 
 // Prune drops expired tokens, closes their Done channels and returns how

@@ -1475,3 +1475,78 @@ func TestExternalModuleImportsOnlyPublicClient(t *testing.T) {
 	}
 	run("build", "./...")
 }
+
+// leaseServer answers POST and GET /v1/leases with the given bodies after
+// checking the signature, and keeps the last mint body.
+func leaseServer(t *testing.T, mint, list any) (*Client, *[]byte) {
+	t.Helper()
+	identity := newKey(t)
+	v := &verifier{serverFP: sign.Fingerprint(pubOf(identity)), nonces: sign.NewNonceCache(16)}
+	var seen []byte
+	srv := newFakeServer(t, identity, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if err := v.check(r, body); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credenza: " + err.Error()})
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/leases":
+			seen = body
+			writeJSON(w, http.StatusOK, mint)
+		case "GET /v1/leases":
+			writeJSON(w, http.StatusOK, list)
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "credenza: not found"})
+		}
+	})
+	cfg, key := testConfig(t, srv.url, pubOf(identity))
+	v.client = pubOf(key)
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, &seen
+}
+
+const exampleOp = "0123456789abcdef0123456789abcdef"
+
+func TestWireMintSendsOperationID(t *testing.T) {
+	c, seen := leaseServer(t, map[string]any{
+		"lease": "ls_example", "expires": time.Now().Add(time.Hour), "tokens": []any{}, "unset": []string{}, "local_login": []string{},
+	}, nil)
+	if _, err := c.Mint(context.Background(), MintRequest{Scope: "pool/a", OperationID: exampleOp}); err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(*seen, &body); err != nil || body["operation_id"] != exampleOp {
+		t.Fatalf("mint body %s, want the operation id", *seen)
+	}
+	if _, err := c.Mint(context.Background(), MintRequest{Scope: "pool/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(*seen), "operation_id") {
+		t.Fatalf("mint body %s carries an empty operation id", *seen)
+	}
+	for _, id := range []string{"x", strings.ToUpper(exampleOp), exampleOp + "0"} {
+		*seen = nil
+		if _, err := c.Mint(context.Background(), MintRequest{Scope: "pool/a", OperationID: id}); err == nil || *seen != nil {
+			t.Fatalf("operation id %q: %v, want a refusal before the request", id, err)
+		}
+	}
+}
+
+func TestWireLeasesHaveOperationID(t *testing.T) {
+	created := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	c, _ := leaseServer(t, nil, []any{
+		map[string]any{"lease": "ls_a", "scope": "pool/a", "presenters": []string{"pool-1"}, "expires": created.Add(time.Hour),
+			"operation_id": exampleOp, "created_at": created},
+		map[string]any{"lease": "ls_b", "scope": "pool/a", "presenters": []string{"pool-1"}, "expires": created.Add(time.Hour),
+			"created_at": created},
+	})
+	got, err := c.Leases(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].OperationID != exampleOp || !got[0].CreatedAt.Equal(created) || got[1].OperationID != "" {
+		t.Fatalf("Leases = %+v", got)
+	}
+}

@@ -478,8 +478,8 @@ func TestLeases(t *testing.T) {
 	b, _ := mint(t, r, other)
 	mint(t, r, spec("laptop-2", ghGrant()))
 	want := []LeaseInfo{
-		{Lease: a, Scope: "pool/app", Presenters: []string{"worker-1"}, Expires: t0.Add(time.Hour)},
-		{Lease: b, Scope: "pool/other", Presenters: []string{"worker-1"}, Expires: t0.Add(2 * time.Hour)},
+		{Lease: a, Scope: "pool/app", Presenters: []string{"worker-1"}, Expires: t0.Add(time.Hour), Created: t0},
+		{Lease: b, Scope: "pool/other", Presenters: []string{"worker-1"}, Expires: t0.Add(2 * time.Hour), Created: t0},
 	}
 	got := r.Leases("laptop")
 	if !reflect.DeepEqual(got, want) {
@@ -1001,5 +1001,203 @@ func TestSecretsFor(t *testing.T) {
 	}
 	if got := r.SecretsFor("worker-1"); len(got) != 0 {
 		t.Fatalf("SecretsFor(worker-1) after Revoke = %q, want none", got)
+	}
+}
+
+const (
+	opA = "0123456789abcdef0123456789abcdef"
+	opB = "fedcba9876543210fedcba9876543210"
+)
+
+// opMint runs one mint under the operation id op of owner with body, as
+// the service does: BeginOp, Mint, CommitOp. A replay is returned as is.
+func opMint(t *testing.T, r *Registry, owner, op, body string) (string, *OpReplay) {
+	t.Helper()
+	replay, err := r.BeginOp(owner, op, body)
+	if err != nil {
+		t.Fatalf("BeginOp: %v", err)
+	}
+	if replay != nil {
+		return replay.Lease, replay
+	}
+	s := spec(owner, ghGrant())
+	s.OperationID = op
+	lease, _ := mint(t, r, s)
+	r.CommitOp(owner, op, lease, maxSession, "payload")
+	return lease, nil
+}
+
+func TestOpReplayReturnsSameLease(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	lease, replay := opMint(t, r, "laptop", opA, "body-1")
+	if replay != nil {
+		t.Fatal("the first mint of an operation id was a replay")
+	}
+	got, replay := opMint(t, r, "laptop", opA, "body-1")
+	if replay == nil || got != lease {
+		t.Fatalf("replay = %+v, want lease %s", replay, lease)
+	}
+	if len(replay.Tokens) != 1 || replay.Tokens[0].Env != "GH_TOKEN" || !replay.Expires.Equal(t0.Add(time.Hour)) || replay.Payload != "payload" {
+		t.Fatalf("replay = %+v, want the lease's token, expiry and payload", replay)
+	}
+	if sc, ok := r.Lookup(replay.Tokens[0].Token); !ok || sc.Lease != lease {
+		t.Fatal("the replayed token is not the live token of the lease")
+	}
+	// Another owner's operation id is another key.
+	if _, replay := opMint(t, r, "laptop-2", opA, "body-1"); replay != nil {
+		t.Fatal("an operation id of another owner replayed the lease")
+	}
+	if n := len(r.Leases("laptop")); n != 1 {
+		t.Fatalf("laptop has %d leases, want 1", n)
+	}
+}
+
+func TestOpConflict(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	opMint(t, r, "laptop", opA, "body-1")
+	if _, err := r.BeginOp("laptop", opA, "body-2"); !errors.Is(err, ErrOpConflict) {
+		t.Fatalf("BeginOp with another body = %v, want ErrOpConflict", err)
+	}
+	// An operation in flight with another body is a conflict too, at once.
+	if replay, err := r.BeginOp("laptop", opB, "body-1"); replay != nil || err != nil {
+		t.Fatalf("BeginOp = %+v, %v", replay, err)
+	}
+	if _, err := r.BeginOp("laptop", opB, "body-2"); !errors.Is(err, ErrOpConflict) {
+		t.Fatalf("BeginOp in flight with another body = %v, want ErrOpConflict", err)
+	}
+}
+
+func TestOpGoneAfterRevokeOrExpiry(t *testing.T) {
+	c := &clock{now: t0}
+	r := NewRegistry(c.Now)
+	lease, _ := opMint(t, r, "laptop", opA, "body-1")
+	if _, err := r.Revoke(lease, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := r.BeginOp("laptop", opA, "body-1"); !errors.Is(err, ErrOpGone) || replay != nil {
+		t.Fatalf("BeginOp after revoke = %+v, %v; want ErrOpGone", replay, err)
+	}
+	opMint(t, r, "laptop", opB, "body-1")
+	c.Set(t0.Add(2 * time.Hour))
+	if replay, err := r.BeginOp("laptop", opB, "body-1"); !errors.Is(err, ErrOpGone) || replay != nil {
+		t.Fatalf("BeginOp after expiry = %+v, %v; want ErrOpGone", replay, err)
+	}
+}
+
+func TestOpAbortFreesID(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	if _, err := r.BeginOp("laptop", opA, "body-1"); err != nil {
+		t.Fatal(err)
+	}
+	r.AbortOp("laptop", opA)
+	if replay, err := r.BeginOp("laptop", opA, "body-2"); replay != nil || err != nil {
+		t.Fatalf("BeginOp after abort = %+v, %v; want a new operation", replay, err)
+	}
+}
+
+// TestOpConcurrentWaits: a second BeginOp of an operation in flight waits
+// for it and then replays its lease, or starts again after an abort.
+func TestOpConcurrentWaits(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	if _, err := r.BeginOp("laptop", opA, "body-1"); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		replay *OpReplay
+		err    error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		replay, err := r.BeginOp("laptop", opA, "body-1")
+		ch <- result{replay, err}
+	}()
+	select {
+	case res := <-ch:
+		t.Fatalf("BeginOp of an operation in flight returned at once: %+v", res)
+	case <-time.After(50 * time.Millisecond):
+	}
+	s := spec("laptop", ghGrant())
+	s.OperationID = opA
+	lease, _ := mint(t, r, s)
+	r.CommitOp("laptop", opA, lease, maxSession, nil)
+	res := <-ch
+	if res.err != nil || res.replay == nil || res.replay.Lease != lease {
+		t.Fatalf("waiting BeginOp = %+v, %v; want a replay of %s", res.replay, res.err, lease)
+	}
+
+	if _, err := r.BeginOp("laptop", opB, "body-1"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		replay, err := r.BeginOp("laptop", opB, "body-1")
+		ch <- result{replay, err}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	r.AbortOp("laptop", opB)
+	if res := <-ch; res.err != nil || res.replay != nil {
+		t.Fatalf("BeginOp after the abort = %+v, %v; want a new operation", res.replay, res.err)
+	}
+}
+
+// TestOpRecordTTL: a record lives until its lease's start plus the keep
+// given to CommitOp; after that the id starts a new operation.
+func TestOpRecordTTL(t *testing.T) {
+	c := &clock{now: t0}
+	r := NewRegistry(c.Now)
+	opMint(t, r, "laptop", opA, "body-1")
+	c.Set(t0.Add(maxSession - time.Second))
+	if _, err := r.BeginOp("laptop", opA, "body-1"); !errors.Is(err, ErrOpGone) {
+		t.Fatalf("BeginOp inside the keep = %v, want ErrOpGone", err)
+	}
+	c.Set(t0.Add(maxSession))
+	if replay, err := r.BeginOp("laptop", opA, "body-2"); replay != nil || err != nil {
+		t.Fatalf("BeginOp after the keep = %+v, %v; want a new operation", replay, err)
+	}
+	r.mu.RLock()
+	n := len(r.ops)
+	r.mu.RUnlock()
+	if n != 1 {
+		t.Fatalf("%d records, want the expired one dropped", n)
+	}
+}
+
+// TestMintRegistryBounded: the records stay within the cap. Records of
+// ended leases go first; when every record is in flight or holds a live
+// lease, a new operation is ErrFull.
+func TestMintRegistryBounded(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	r.max = 3
+	for i := range 10 {
+		op := fmt.Sprintf("%032x", i)
+		lease, _ := opMint(t, r, "laptop", op, "body")
+		if _, err := r.Revoke(lease, "laptop"); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.RLock()
+		n := len(r.ops)
+		r.mu.RUnlock()
+		if n > 3 {
+			t.Fatalf("%d records after %d operations, want at most 3", n, i+1)
+		}
+	}
+	for i := range 3 {
+		if _, err := r.BeginOp("laptop", fmt.Sprintf("%032x", 100+i), "body"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.BeginOp("laptop", opA, "body"); !errors.Is(err, ErrFull) {
+		t.Fatalf("BeginOp with every record in flight = %v, want ErrFull", err)
+	}
+}
+
+func TestLeasesCarryOperationAndStart(t *testing.T) {
+	r := NewRegistry((&clock{now: t0}).Now)
+	s := spec("laptop", ghGrant())
+	s.OperationID = opA
+	s.ScopeHash = "hash-1"
+	lease, _ := mint(t, r, s)
+	got := r.Leases("laptop")
+	if len(got) != 1 || got[0].Lease != lease || got[0].OperationID != opA || !got[0].Created.Equal(t0) || got[0].ScopeHash != "hash-1" {
+		t.Fatalf("Leases = %+v, want the operation id, start and scope hash", got)
 	}
 }

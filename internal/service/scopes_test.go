@@ -165,3 +165,54 @@ func TestSetScopesRenewableCannotWiden(t *testing.T) {
 		t.Fatal("scope stored")
 	}
 }
+
+// TestBorrowedRevisionCannotBeDeletedWithLeases: laptop mints pool/a, a
+// revision under backend's prefix the owner lent it. Neither backend's
+// snapshot nor the owner can remove or change it while laptop's lease
+// lives.
+func TestBorrowedRevisionCannotBeDeletedWithLeases(t *testing.T) {
+	e := newEnv(t)
+	if _, err := setScopes(e, as("backend"), map[string]policy.Scope{"pool/a": exampleScope("example-token")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.ClientSet(OwnerPrincipal, "laptop", client.Spec{
+		Perms: []client.Perm{client.Mint, client.Proxy}, Mint: []string{"laptop-dev", "pool/a"}, DefaultScope: "laptop-dev",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.svc.Mint(as("laptop"), MintRequest{Scope: "pool/a", Presenters: []string{"worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := setScopes(e, as("backend"), map[string]policy.Scope{})
+	if err != nil || !slices.Equal(snap.Retained, []string{"pool/a"}) {
+		t.Fatalf("apply without pool/a: %+v, %v; want it retained", snap, err)
+	}
+	if err := e.svc.ScopeRemoveBreakGlass(OwnerPrincipal, "pool/a"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("break-glass remove of the borrowed revision: %v, want ErrConflict", err)
+	}
+	changed := exampleScope("example-token")
+	changed.Grants[0].Allow[0].Paths = []string{"/v1/"}
+	if err := e.svc.ScopePutBreakGlass(OwnerPrincipal, "pool/a", changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("break-glass change of the borrowed revision: %v, want ErrConflict", err)
+	}
+	if _, err := setScopes(e, as("backend"), map[string]policy.Scope{"pool/a": changed}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("snapshot change of the borrowed revision: %v, want ErrConflict", err)
+	}
+	if _, ok := e.svc.State.View().Scopes["pool/a"]; !ok {
+		t.Fatal("the borrowed revision was removed")
+	}
+	if _, ok := e.svc.Tokens.Lookup(res.Tokens[0].Token); !ok {
+		t.Fatal("laptop's lease was revoked")
+	}
+	// Once laptop's lease ends, the next apply drops the revision.
+	if err := e.svc.Revoke(as("laptop"), res.Lease); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := setScopes(e, as("backend"), map[string]policy.Scope{}); err != nil || len(snap.Retained) != 0 {
+		t.Fatalf("apply after the lease ended: %+v, %v", snap, err)
+	}
+	if _, ok := e.svc.State.View().Scopes["pool/a"]; ok {
+		t.Fatal("the revision outlived its last lease and a later apply")
+	}
+}

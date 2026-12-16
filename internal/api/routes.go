@@ -179,15 +179,18 @@ type issuedJSON struct {
 
 func (s *Server) mint(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
 	var req struct {
-		Scope      string   `json:"scope"`
-		Envs       []string `json:"envs"`
-		Presenters []string `json:"presenters"`
+		Scope       string   `json:"scope"`
+		Envs        []string `json:"envs"`
+		Presenters  []string `json:"presenters"`
+		OperationID string   `json:"operation_id"`
 	}
 	if err := decode(body, &req); err != nil {
 		s.fail(w, err)
 		return
 	}
-	res, err := s.svc.Mint(p, service.MintRequest{Scope: req.Scope, Envs: req.Envs, Presenters: req.Presenters})
+	res, err := s.svc.Mint(p, service.MintRequest{
+		Scope: req.Scope, Envs: req.Envs, Presenters: req.Presenters, OperationID: req.OperationID,
+	})
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -207,15 +210,21 @@ func (s *Server) mint(w http.ResponseWriter, _ *http.Request, p service.Principa
 }
 
 func (s *Server) leases(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, _ []byte) {
+	// operation_id is absent for a lease minted without one.
 	type leaseJSON struct {
-		Lease      string    `json:"lease"`
-		Scope      string    `json:"scope"`
-		Presenters []string  `json:"presenters"`
-		Expires    time.Time `json:"expires"`
+		Lease       string    `json:"lease"`
+		Scope       string    `json:"scope"`
+		Presenters  []string  `json:"presenters"`
+		Expires     time.Time `json:"expires"`
+		OperationID string    `json:"operation_id,omitempty"`
+		CreatedAt   time.Time `json:"created_at"`
 	}
 	out := []leaseJSON{}
 	for _, l := range s.svc.Leases(p) {
-		out = append(out, leaseJSON{Lease: l.Lease, Scope: l.Scope, Presenters: nonNil(l.Presenters), Expires: l.Expires.UTC()})
+		out = append(out, leaseJSON{
+			Lease: l.Lease, Scope: l.Scope, Presenters: nonNil(l.Presenters), Expires: l.Expires.UTC(),
+			OperationID: l.OperationID, CreatedAt: l.Created.UTC(),
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -16,12 +16,19 @@ var leaseID = regexp.MustCompile(`^ls_[A-Za-z0-9_-]+$`)
 
 // MintRequest is the body of POST /v1/leases. An empty Scope asks for the
 // client's default scope; Presenters are the clients that may present the
-// tokens, none meaning the client itself.
+// tokens, none meaning the client itself. OperationID, when set, is 32
+// lowercase hex digits that make the mint idempotent: the same id with
+// the same request gets the same lease again while it lives, another
+// request is a 409 and a lease that ended is a 404.
 type MintRequest struct {
-	Scope      string   `json:"scope,omitempty"`
-	Envs       []string `json:"envs,omitempty"`
-	Presenters []string `json:"presenters,omitempty"`
+	Scope       string   `json:"scope,omitempty"`
+	Envs        []string `json:"envs,omitempty"`
+	Presenters  []string `json:"presenters,omitempty"`
+	OperationID string   `json:"operation_id,omitempty"`
 }
+
+// operationID is the form of a mint operation id.
+var operationID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Token is a surrogate for one secret of a scope: Value stands in for the
 // real credential only at the destination the secret is bound to. It is
@@ -49,16 +56,23 @@ type Lease struct {
 	LocalLogin []string  `json:"local_login"`
 }
 
-// LeaseInfo describes one live lease of the client.
+// LeaseInfo describes one live lease of the client. OperationID is empty
+// for a lease minted without one; CreatedAt is the mint time.
 type LeaseInfo struct {
-	ID         string    `json:"lease"`
-	Scope      string    `json:"scope"`
-	Presenters []string  `json:"presenters"`
-	Expires    time.Time `json:"expires"`
+	ID          string    `json:"lease"`
+	Scope       string    `json:"scope"`
+	Presenters  []string  `json:"presenters"`
+	Expires     time.Time `json:"expires"`
+	OperationID string    `json:"operation_id,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
-// Mint asks POST /v1/leases.
+// Mint asks POST /v1/leases. An OperationID of another form is refused
+// before any request.
 func (c *Client) Mint(ctx context.Context, req MintRequest) (*Lease, error) {
+	if req.OperationID != "" && !operationID.MatchString(req.OperationID) {
+		return nil, fmt.Errorf("operation id %q is not 32 lowercase hex digits", printable(req.OperationID, 40))
+	}
 	var l Lease
 	if err := c.Do(ctx, http.MethodPost, "/v1/leases", req, &l); err != nil {
 		return nil, err
