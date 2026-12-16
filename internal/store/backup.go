@@ -21,13 +21,18 @@ const backupTimeFormat = "20060102T150405.000000000Z"
 // written to a temporary file and renamed into place; only then are the
 // oldest other copies removed, in name order, so that keep copies remain
 // counting the one just written.
-func Backup(storePath, dir string, keep int, now time.Time) (err error) {
-	if keep < 1 {
-		return fmt.Errorf("backup keep %d must be at least 1", keep)
-	}
+func Backup(storePath, dir string, keep int, now time.Time) error {
 	blob, err := os.ReadFile(storePath)
 	if err != nil {
 		return err
+	}
+	return BackupBlob(blob, dir, keep, now)
+}
+
+// BackupBlob writes blob, a sealed store, as Backup writes its copy.
+func BackupBlob(blob []byte, dir string, keep int, now time.Time) (err error) {
+	if keep < 1 {
+		return fmt.Errorf("backup keep %d must be at least 1", keep)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

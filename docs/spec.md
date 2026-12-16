@@ -58,6 +58,10 @@ value, a refresh token or a real access token.
   drops it as presenter of other leases and closes its open connections.
   `credenza client rekey <name> <fingerprint>` gives it a newly enrolled
   key and a new proxy secret, keeps its leases and closes its connections.
+  It is also the break-glass of a snapshot writer: in the same audited
+  change the client's writer epoch rises by one (see "Snapshots and
+  generation"), so the old key and every plan made under the old epoch
+  are refused.
 - A fingerprint is the first 10 bytes of the SHA-256 of the public key,
   base32 without padding, in four groups: `AAAA-BBBB-CCCC-DDDD`.
 
@@ -75,13 +79,18 @@ value, a refresh token or a real access token.
 - `-default-scope` is the scope minted when a request names none; it must
   be in `-mint`. `client approve -mint <scope>` and `client set -mint`
   need the scope to exist.
-- A scope a client creates through `PUT /v1/scopes` joins that client's
+- A scope a client creates through `PUT /v1/snapshot` joins that client's
   own mint list; the owner does not add it.
+- The scope prefixes of two clients never overlap, nor do their host
+  prefixes: one may not start with the other (`pool` and `pool2/` overlap,
+  since both hold `pool2/x`). A scope prefix and a host prefix are
+  separate namespaces and may share text. `client approve` and `client
+  set` refuse an overlap.
 - A client with `scopes` cannot reach a secret the owner did not assign it,
   nor point a secret at another destination: the binding of a secret is
   the owner's (see "Secrets").
 - A client created through `hosts` has only `proxy`, accepts tokens from
-  its creator, and has a proxy secret that `PUT /v1/hosts` shows once.
+  its creator, and has a proxy secret that `PUT /v1/snapshot` shows once.
 - `-direct` (needs `proxy`) turns on direct pass-through (see "Network").
   `-max-conns` sets the client's proxy connection limit (0 for the default
   of 32, at most 256).
@@ -143,6 +152,11 @@ secret or lie inside one. The format is in [policy.md](policy.md).
 - A token is the grant's `token_prefix` (`crz_` when empty) followed by
   43 base64url characters (32 random bytes).
 - Replacing or removing a scope revokes every lease minted from it.
+- A scope under a client's scope prefix belongs to that client, which
+  writes it through `PUT /v1/snapshot`. The owner changes or removes it
+  only with `credenza scope set|rm -break-glass`, and not while it has a
+  live lease (409). Outside every client's prefix the owner verbs are as
+  above.
 
 ## Leases
 
@@ -262,9 +276,13 @@ A client with only `proxy` never reaches the API.
 | `POST /v1/leases/{id}/renew` | `mint` | renew a lease for other presenters |
 | `DELETE /v1/leases/{id}` | the lease's owner | revoke a lease |
 | `GET /v1/secrets` | `scopes` | the assigned secrets: name, hosts, header, type, profile, meta |
-| `PUT /v1/scopes` | `scopes` | `{"scopes": {...}}` becomes the whole set of scopes under the prefix |
-| `PUT /v1/hosts` | `hosts` | `{"hosts": [{"name", "from"}]}` becomes the whole set of host clients it created under the prefix |
-| `POST /v1/hosts/{name}/rekey` | `hosts` | a new proxy secret for one of its host clients |
+| `GET /v1/snapshot` | `scopes` and `hosts` | one read of the scopes and host clients under its prefixes, with the generation and its writer id and epoch |
+| `PUT /v1/snapshot` | `scopes` and `hosts` | the whole desired set of scopes and host clients, applied in one change if its precondition holds |
+| `POST /v1/hosts/{name}/rekey` | `hosts` | a new proxy secret for one of its host clients, with the precondition of a snapshot write |
+
+- The former `PUT /v1/scopes` and `PUT /v1/hosts` are gone (404): a
+  partial write without a generation could delete what another writer, or
+  an empty or restored writer, did not know about. Use `PUT /v1/snapshot`.
 
 - `GET /v1/self` is a public projection: names of secrets, never a value,
   and the proxy secret only for a client that holds `proxy`. `proxy_name`
@@ -277,9 +295,9 @@ A client with only `proxy` never reaches the API.
 - **Public Go client.** The package `github.com/dantoac/credenza/client/wire`
   is the client of this API for other programs: signed transport, server
   key pinning, the configuration file (`client.json`), enrollment, and a
-  typed method for `self`, `ca`, the lease routes, `secrets`, `scopes`
-  and `hosts`. Its signatures use no type of an internal package, and
-  `credenza` itself uses it.
+  typed method for `self`, `ca`, the lease routes, `secrets`, `snapshot`
+  (read and write) and the host rekey. Its signatures use no type of an
+  internal package, and `credenza` itself uses it.
 - The mint answer is `{"lease", "expires", "tokens", "unset",
   "local_login"}`; each token is `{"env", "token", "type"}` plus
   `"profile"` and `"meta"` for a renewable secret. Never a value.
@@ -287,6 +305,73 @@ A client with only `proxy` never reaches the API.
   listens; a client then prints the unlock hint, `credenza serve` by
   default. `serve -unlock-hint <text>` sets any other text (for example a
   tmux command); the default carries no path and no flag value.
+
+### Snapshots and generation
+
+A client with both `scopes` and `hosts` (a *writer*) keeps its scopes and
+host clients in step with its own desired state through one read and one
+compare-and-set write.
+
+- **Generation.** The store counts, in `generation`, the changes to what
+  a snapshot depends on: scopes, client records (without proxy secrets),
+  the public metadata of secrets (type, binding, profile name, meta) and
+  writer epochs. A change to a secret's value or refresh token, to a
+  profile, to a proxy secret or to the CA keeps it. Generation 0 means
+  the store never held a scope or a client; after the first commit it is
+  at least 1.
+- **Writer id and epoch.** The writer id is the fingerprint of the
+  client's key. Its writer epoch starts at 1 at approval and rises by one
+  at each `client rekey` (break-glass), which also replaces the key.
+  Reading a new epoch gives no authority: a write must come from the key
+  the epoch belongs to.
+- `GET /v1/snapshot` answers, from one read of the store:
+
+  ```
+  {"generation": 7, "writer_id": "AAAA-BBBB-CCCC-DDDD", "writer_epoch": 3,
+   "scopes": {"<name>": {...}}, "scope_hashes": {"<name>": "<64 hex>"},
+   "hosts": [{"name", "from", "created_by"}],
+   "foreign_hosts": [{"name", "created_by"}]}
+  ```
+
+  `scopes` are those under the scope prefix, in the format of
+  [policy.md](policy.md); `scope_hashes` is the SHA-256 of each as
+  stored. `hosts` are the host clients the writer created under its host
+  prefix; `foreign_hosts` are the other clients under that prefix, which
+  it cannot change. No member carries a proxy secret or a secret value.
+- `PUT /v1/snapshot` takes `{"generation", "writer_id", "writer_epoch",
+  "scopes", "hosts": [{"name", "from"}], "plan_hash"}`. Every member is
+  required; empty `scopes` and `hosts` empty the sets. `plan_hash` is 64
+  lowercase hex digits naming the writer's plan. In one change the server
+  checks that `writer_id` is the key that signed the request and the
+  stored one, that `writer_epoch` is the current one, and that
+  `generation` is the current one, then applies scopes and hosts as the
+  whole desired sets. The answer is `{"generation", "retained",
+  "created": [{"name", "proxy_secret"}], "warning"}`.
+- **Refusals.** Another generation is 409: read a new snapshot. Another
+  writer id or epoch is 403 (fenced): the writer stops and the owner
+  decides. Nothing is changed in either case and the audit log records a
+  deny with reason `generation` or `fenced`.
+- **Revisions in use.** A scope with a live lease is a revision in use.
+  Left out of the desired set it is kept and listed in `retained`; given
+  with other content it is 409. Publish a change under a new name; the
+  old revision goes once its last lease ends and a later write leaves it
+  out.
+- **Committed with warning.** When the change is saved but its backup or
+  audit write fails, the answer is still 200, with `warning`: the proxy
+  secrets in `created` are in force and are not shown again. A lost
+  answer is resolved by reading a new snapshot, and by a rekey of each
+  created host whose secret was not kept; resending the old write is
+  refused by its generation.
+- `POST /v1/hosts/{name}/rekey` takes `{"generation", "writer_id",
+  "writer_epoch"}` with the same checks and answers `{"proxy_secret",
+  "generation"}`; a proxy secret is not part of a snapshot, so the
+  generation stays.
+- **Restored store.** Every backup copy marks each writer for
+  reauthorization. A store restored from a backup serves reads but
+  refuses every snapshot write and host rekey (403) until the owner runs
+  `credenza client rekey` for that writer, which replaces its key and
+  raises its epoch: the restored generation and epoch give no authority by
+  themselves. A copy of the store made by other means carries no mark.
 
 ## Client: `credenza run`
 
@@ -542,15 +627,25 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
 ## Store, backup and unlock
 
 - One encrypted file, `<dir>/store.enc`, magic `CRZS`, format version 1:
-  secrets, profiles, scopes, clients, the server's Ed25519 identity key, the
-  credenza CA and the proxy CA. AES-256-GCM with a key derived by
-  PBKDF2-HMAC-SHA256 (600 000 iterations).
+  secrets, profiles, scopes, clients, the writer epochs, the snapshot
+  generation, the server's Ed25519 identity key, the credenza CA and the
+  proxy CA. AES-256-GCM with a key derived by PBKDF2-HMAC-SHA256 (600 000
+  iterations).
+- The data inside is version 4. A version 3 store is migrated when it is
+  opened, and saved as version 4 at the next change: it starts at
+  generation 1 (0 when empty) and every client with a key at writer epoch
+  1. A version 3 store whose clients have overlapping prefixes is refused
+  before anything is written (a preflight); fix the prefixes with the
+  previous credenza, then upgrade. A credenza that reads only version 3
+  refuses a version 4 store.
 - `credenza init` creates the empty store and the identity key.
   `credenza migrate` converts a credenza 2 store; it is the only way in
   from version 2 (see [runbook.md](runbook.md), R14).
-- After every change `serve` saves the store and copies it to
+- After every change `serve` saves the store and writes a copy to
   `<dir>/backup/store-<UTC time>.enc` (0600), keeping the newest
-  `-backup-keep` (30 by default). Rotation writes make no copy.
+  `-backup-keep` (30 by default). The copy holds the same data with every
+  writer marked for reauthorization (see "Snapshots and generation").
+  Rotation writes make no copy.
 - The owner verbs need a running `serve` (they use the admin socket),
   except five that work on the store file itself: `init` (no store yet);
   `passwd`, `ca init` and `migrate`, which refuse to run while `serve`

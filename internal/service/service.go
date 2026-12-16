@@ -157,6 +157,12 @@ func deny(reason, format string, args ...any) error {
 	return &deniedError{reason: reason, err: fmt.Errorf("%w: "+format, append([]any{ErrForbidden}, args...)...)}
 }
 
+// denyConflict returns an error wrapping ErrConflict that the audit log
+// records as a deny with reason.
+func denyConflict(reason, format string, args ...any) error {
+	return &deniedError{reason: reason, err: conflict(format, args...)}
+}
+
 // kindError is an error whose text is msg alone, without the prefix of
 // the kind it wraps: the API shows msg as it is.
 type kindError struct {
@@ -223,24 +229,32 @@ func (s *Service) refused(ev audit.Event, err error) error {
 	return err
 }
 
-// change runs fn on the stored data through State.Apply. A result the
-// store refuses is ErrConflict: fn already checked the request itself.
+// change runs fn on the stored data through State.Apply. A result whose
+// content the store refuses (store.Data.ValidateContent) is ErrConflict:
+// fn already checked the request itself.
 // After the save, done runs (when not nil), then ev is written as an
 // allow with the diff; fn may fill fields of ev. A refusal from fn is
 // written as a deny (see refused). A backup failure keeps the change and
 // is returned after the audit write.
 func (s *Service) change(ev *audit.Event, fn func(d *store.Data) error, done func()) ([]string, error) {
-	diff, err := s.State.Apply(func(d *store.Data) error {
+	diff, _, err := s.changeGen(ev, fn, done)
+	return diff, err
+}
+
+// changeGen is change that also returns the generation of the result
+// (see state.State.ApplyGen); 0 when nothing was saved.
+func (s *Service) changeGen(ev *audit.Event, fn func(d *store.Data) error, done func()) ([]string, uint64, error) {
+	diff, gen, err := s.State.ApplyGen(func(d *store.Data) error {
 		if err := fn(d); err != nil {
 			return err
 		}
-		if err := d.Validate(); err != nil {
+		if err := d.ValidateContent(); err != nil {
 			return conflict("%v", err)
 		}
 		return nil
 	})
 	if err != nil && !errors.Is(err, state.ErrBackup) {
-		return nil, s.refused(*ev, err)
+		return nil, 0, s.refused(*ev, err)
 	}
 	if done != nil {
 		done()
@@ -248,9 +262,9 @@ func (s *Service) change(ev *audit.Event, fn func(d *store.Data) error, done fun
 	ev.Decision = "allow"
 	ev.Diff = strings.Join(diff, "\n")
 	if werr := s.Audit.Write(*ev); werr != nil {
-		return diff, werr
+		return diff, gen, werr
 	}
-	return diff, err
+	return diff, gen, err
 }
 
 // revoked is the audit reason part for n tokens revoked by a change.
@@ -288,6 +302,7 @@ func caller(d *store.Data, p Principal, perm client.Perm) (client.Client, error)
 // client with the same name does not inherit them.
 func removeClient(d *store.Data, name string) {
 	delete(d.Clients, name)
+	delete(d.Writers, name)
 	for n, c := range d.Clients {
 		if !slices.Contains(c.Accept, name) && c.CreatedBy != name {
 			continue
@@ -298,6 +313,30 @@ func removeClient(d *store.Data, name string) {
 		}
 		d.Clients[n] = c
 	}
+}
+
+// leasedScopes returns the names of the scopes that hold a live lease of
+// a client of d. Call it inside a change, so it reads the stored clients.
+func (s *Service) leasedScopes(d *store.Data) map[string]bool {
+	out := map[string]bool{}
+	for name := range d.Clients {
+		for _, l := range s.Tokens.Leases(name) {
+			out[l.Scope] = true
+		}
+	}
+	return out
+}
+
+// managedBy returns the client of d whose scope prefix holds the scope
+// name, or "". Prefixes do not overlap (store.Data.Validate), so there is
+// at most one.
+func managedBy(d *store.Data, name string) string {
+	for _, n := range slices.Sorted(maps.Keys(d.Clients)) {
+		if p := d.Clients[n].ScopePrefix; p != "" && strings.HasPrefix(name, p) {
+			return n
+		}
+	}
+	return ""
 }
 
 // removeScopes deletes the scopes gone from d and drops them from every

@@ -40,9 +40,16 @@ import (
 
 // Data is the plaintext content of the store.
 type Data struct {
-	Version  int       `json:"version"` // 3
-	Identity *Identity `json:"identity,omitempty"`
-	CA       *CA       `json:"ca,omitempty"`
+	Version int `json:"version"` // DataVersion
+	// Generation counts the commits that changed what a snapshot depends
+	// on (see DependencyHash). Zero means no scope and no client was ever
+	// stored; state.State.Apply raises it, nothing else should.
+	Generation uint64 `json:"generation"`
+	// Writers holds the writer epoch of each client with a key, by name.
+	// See Writer.
+	Writers  map[string]Writer `json:"writers,omitempty"`
+	Identity *Identity         `json:"identity,omitempty"`
+	CA       *CA               `json:"ca,omitempty"`
 	// ProxyCA signs the proxy listener's certificate; serve creates it
 	// for its -proxy-name list. See ca.NewProxy.
 	ProxyCA *CA                      `json:"proxy_ca,omitempty"`
@@ -114,13 +121,17 @@ func (e *lockedError) Error() string {
 
 func (e *lockedError) Is(target error) bool { return target == ErrLocked }
 
+// DataVersion is the version of Data this credenza reads and writes.
+// Version 4 added Generation and Writers; Open migrates version 3.
+const DataVersion = 4
+
 // ErrLegacy is returned by Open for a store written by credenza 2.
 var ErrLegacy = errors.New("store is from credenza 2; run credenza migrate")
 
 const (
 	magic         = "CRZS"
 	formatVersion = 1
-	dataVersion   = 3
+	dataVersion   = DataVersion
 	saltSize      = 16
 	nonceSize     = 12
 	tagSize       = 16
@@ -138,32 +149,56 @@ func ValidSecretName(name string) bool {
 // Seal encrypts d under passphrase with iter PBKDF2 iterations, a new
 // random salt and a new random nonce.
 func Seal(d *Data, passphrase string, iter int) ([]byte, error) {
+	plain, err := encode(d)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(plain)
+	return sealPlain(plain, passphrase, iter)
+}
+
+// encode checks d and returns its JSON, which the caller clears.
+func encode(d *Data) ([]byte, error) {
 	if d == nil {
 		return nil, errors.New("store data is nil")
 	}
 	if d.Version != dataVersion {
 		return nil, fmt.Errorf("store data must have version %d", dataVersion)
 	}
-	if err := checkIterations(int64(iter)); err != nil {
-		return nil, err
-	}
 	plain, err := json.Marshal(d)
 	if err != nil {
 		return nil, errors.New("cannot encode store data")
 	}
-	defer clear(plain)
+	return plain, nil
+}
 
-	header := make([]byte, headerSize, headerSize+len(plain)+tagSize)
-	copy(header, magic)
-	header[4] = formatVersion
-	binary.BigEndian.PutUint32(header[5:9], uint32(iter))
-	salt, nonce := header[9:25], header[25:37]
-	if _, err := rand.Read(header[9:37]); err != nil {
-		return nil, fmt.Errorf("read random salt and nonce: %w", err)
+// sealPlain encrypts plain as Seal does.
+func sealPlain(plain []byte, passphrase string, iter int) ([]byte, error) {
+	if err := checkIterations(int64(iter)); err != nil {
+		return nil, err
+	}
+	salt := make([]byte, saltSize)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, fmt.Errorf("read random salt: %w", err)
 	}
 	aead, err := newAEAD(passphrase, salt, iter)
 	if err != nil {
 		return nil, err
+	}
+	return sealWith(aead, salt, iter, plain)
+}
+
+// sealWith encrypts plain with aead, derived from salt and iter, under a
+// new random nonce.
+func sealWith(aead cipher.AEAD, salt []byte, iter int, plain []byte) ([]byte, error) {
+	header := make([]byte, headerSize, headerSize+len(plain)+tagSize)
+	copy(header, magic)
+	header[4] = formatVersion
+	binary.BigEndian.PutUint32(header[5:9], uint32(iter))
+	copy(header[9:25], salt)
+	nonce := header[25:37]
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("read random nonce: %w", err)
 	}
 	// Seal forbids dst and additionalData to overlap, so the AAD is a copy.
 	return aead.Seal(header, nonce, plain, bytes.Clone(header)), nil
@@ -171,7 +206,10 @@ func Seal(d *Data, passphrase string, iter int) ([]byte, error) {
 
 // Open decrypts a blob made by Seal. Any authentication failure returns
 // ErrWrongPassphrase without a cause. A credenza 2 store returns ErrLegacy.
-// The data is validated, which also fills each grant's TTL; data that fails
+// Data version 3 is migrated to DataVersion in memory (see migrateV3);
+// the file changes on the next Save. A version 3 store that fails the
+// migration preflight is an error wrapping ErrPreflight. The data is
+// validated, which also fills each grant's TTL; data that fails
 // validation is an error.
 func Open(blob []byte, passphrase string) (*Data, error) {
 	if bytes.HasPrefix(blob, []byte(magicV2)) {
@@ -188,7 +226,8 @@ func Open(blob []byte, passphrase string) (*Data, error) {
 		// The cause text could quote plaintext bytes.
 		return nil, errors.New("cannot decode store data")
 	}
-	if d.Version != dataVersion {
+	migrated := d.Version == 3
+	if d.Version != dataVersion && !migrated {
 		return nil, fmt.Errorf("unsupported store data version %d", d.Version)
 	}
 	if d.Secrets == nil {
@@ -199,6 +238,11 @@ func Open(blob []byte, passphrase string) (*Data, error) {
 	}
 	if d.Clients == nil {
 		d.Clients = map[string]client.Client{}
+	}
+	if migrated {
+		if err := migrateV3(&d); err != nil {
+			return nil, err
+		}
 	}
 	if err := d.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid store data: %w", err)
@@ -244,11 +288,26 @@ func (d *Data) ProfileOf(name string) (policy.Profile, bool) {
 	return p, ok
 }
 
-// Validate checks names, stored profiles, secrets with their bindings and
-// profiles, scopes against the secrets, client records, and that every
-// scope, secret and client a client names exists. Validating a scope also
-// sets its grants' TTL.
+// Validate is ValidateContent plus the generation rule: generation 0
+// holds no scope and no client.
 func (d *Data) Validate() error {
+	if err := d.ValidateContent(); err != nil {
+		return err
+	}
+	if d.Generation == 0 && (len(d.Scopes) > 0 || len(d.Clients) > 0) {
+		return errors.New("store data at generation 0 holds scopes or clients")
+	}
+	return nil
+}
+
+// ValidateContent checks names, stored profiles, secrets with their
+// bindings and profiles, scopes against the secrets, client records, that
+// every scope, secret and client a client names exists, that no two
+// clients have overlapping prefixes (see checkPrefixes) and the writer
+// records. Validating a scope also sets its grants' TTL. A change checks
+// its content with it before state.State.ApplyGen sets the generation,
+// then the result with Validate.
+func (d *Data) ValidateContent() error {
 	if d.Version != dataVersion {
 		return fmt.Errorf("store data must have version %d", dataVersion)
 	}
@@ -313,7 +372,10 @@ func (d *Data) Validate() error {
 			}
 		}
 	}
-	return nil
+	if err := d.checkWriters(); err != nil {
+		return err
+	}
+	return checkPrefixes(d.Clients)
 }
 
 // validateSecret checks one secret's type, the fields its type allows,
@@ -364,7 +426,7 @@ func (d *Data) Clone() *Data {
 	if d == nil {
 		return nil
 	}
-	c := &Data{Version: d.Version}
+	c := &Data{Version: d.Version, Generation: d.Generation, Writers: maps.Clone(d.Writers)}
 	if d.Identity != nil {
 		id := *d.Identity
 		c.Identity = &id
@@ -469,11 +531,17 @@ func Load(path, passphrase string) (*Data, error) {
 
 // Save seals d with DefaultIterations, a new salt and a new nonce, and
 // replaces path atomically with a 0600 file.
-func Save(path string, d *Data, passphrase string) (err error) {
+func Save(path string, d *Data, passphrase string) error {
 	blob, err := Seal(d, passphrase, DefaultIterations)
 	if err != nil {
 		return err
 	}
+	return WriteFile(path, blob)
+}
+
+// WriteFile replaces path atomically with a 0600 file holding blob, a
+// sealed store.
+func WriteFile(path string, blob []byte) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".store-*")
 	if err != nil {

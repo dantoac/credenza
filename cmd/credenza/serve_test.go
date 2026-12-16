@@ -530,7 +530,11 @@ func TestServeStoreLockedIsRetryable(t *testing.T) {
 	dir := setupDir(t)
 	s := startServe(t, dir)
 	s.ownerSetup(t)
-	editor := s.enroll(t, "laptop", map[string]any{"perms": []string{"scopes"}, "scope_prefix": "pool/", "scope_secrets": []string{"example-token"}})
+	editor := s.enroll(t, "laptop", map[string]any{
+		"perms": []string{"scopes", "hosts"}, "scope_prefix": "pool/", "scope_secrets": []string{"example-token"}, "host_prefix": "pool-",
+	})
+	write := editor.precondition(t)
+	write["scopes"], write["hosts"], write["plan_hash"] = map[string]any{"pool/app": exampleScope}, []any{}, examplePlanHash
 	unlock, err := store.Lock(filepath.Join(dir, "store.enc"))
 	if err != nil {
 		t.Fatal(err)
@@ -540,7 +544,7 @@ func TestServeStoreLockedIsRetryable(t *testing.T) {
 	if code != http.StatusServiceUnavailable || string(out) != `{"error":"credenza: store is locked by another credenza process; retry"}`+"\n" {
 		t.Fatalf("admin write: status %d, body %s", code, out)
 	}
-	code, out = editor.do(t, "PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/app": exampleScope}})
+	code, out = editor.do(t, "PUT", "/v1/snapshot", write)
 	if code != http.StatusServiceUnavailable || string(out) != `{"error":"credenza: server busy, retry"}`+"\n" {
 		t.Fatalf("network write: status %d, body %s", code, out)
 	}
@@ -667,13 +671,14 @@ func TestServeUnlockHint(t *testing.T) {
 	}
 }
 
-// inStateApply reports whether the caller runs inside state.State.Apply.
+// inStateApply reports whether the caller runs inside state.State.Apply,
+// whose work is done by ApplyGen.
 func inStateApply() bool {
 	pcs := make([]uintptr, 64)
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
 	for {
 		f, more := frames.Next()
-		if strings.HasSuffix(f.Function, "/internal/state.(*State).Apply") {
+		if strings.HasSuffix(f.Function, "/internal/state.(*State).ApplyGen") {
 			return true
 		}
 		if !more {

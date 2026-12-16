@@ -430,7 +430,7 @@ func readV1Policy(path string) (map[string]policy.Scope, error) {
 // returned sorted; they keep no host.
 func convertV2(old *store.DataV2, scopes map[string]policy.Scope) (*store.Data, []string, error) {
 	d := &store.Data{
-		Version: 3,
+		Version: store.DataVersion,
 		CA:      old.CA,
 		Secrets: make(map[string]store.Secret, len(old.Secrets)),
 		Scopes:  scopes,
@@ -464,6 +464,11 @@ func convertV2(old *store.DataV2, scopes map[string]policy.Scope) (*store.Data, 
 		if !used[name] {
 			unbound = append(unbound, name)
 		}
+	}
+	// Generation 0 is reserved for a store that never held scopes or
+	// clients (see store.Data.Generation).
+	if len(d.Scopes) > 0 || len(d.Secrets) > 0 {
+		d.Generation = 1
 	}
 	return d, unbound, nil
 }

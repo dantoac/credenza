@@ -29,10 +29,11 @@ const testKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 func sampleData() *Data {
 	return &Data{
-		Version:  3,
-		Identity: &Identity{KeyPEM: "EXAMPLE-NOT-A-KEY-1"},
-		CA:       &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-2"},
-		ProxyCA:  &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-3"},
+		Version:    4,
+		Generation: 1,
+		Identity:   &Identity{KeyPEM: "EXAMPLE-NOT-A-KEY-1"},
+		CA:         &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-2"},
+		ProxyCA:    &CA{CertPEM: "-----BEGIN CERTIFICATE-----\n", KeyPEM: "EXAMPLE-NOT-A-KEY-3"},
 		Secrets: map[string]Secret{
 			"example": {
 				Value:   "EXAMPLE-NOT-A-SECRET-1",
@@ -77,7 +78,7 @@ func TestSealOpenV3RoundTrip(t *testing.T) {
 }
 
 func TestOpenWrongPassphrase(t *testing.T) {
-	blob, err := Seal(&Data{Version: 3, Secrets: map[string]Secret{"gh": {Value: "CANARY-VALUE"}}}, "right passphrase", MinIterations)
+	blob, err := Seal(&Data{Version: 4, Secrets: map[string]Secret{"gh": {Value: "CANARY-VALUE"}}}, "right passphrase", MinIterations)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestSealRejects(t *testing.T) {
 		errSubstr string
 	}{
 		{"nil data", nil, MinIterations, "nil"},
-		{"version 0", &Data{}, MinIterations, "version 3"},
+		{"version 0", &Data{}, MinIterations, "version 4"},
 		{"iterations below min", sampleData(), MinIterations - 1, "iterations"},
 		{"iterations above max", sampleData(), MaxIterations + 1, "iterations"},
 	}
@@ -250,7 +251,7 @@ func TestOpenIterationBounds(t *testing.T) {
 func TestSaveAtomicAndMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.enc")
-	first := &Data{Version: 3, Secrets: map[string]Secret{"a": {Value: "EXAMPLE-NOT-A-SECRET-2", Binding: policy.Binding{Header: "Authorization"}}}, Scopes: map[string]policy.Scope{}, Clients: map[string]client.Client{}}
+	first := &Data{Version: 4, Secrets: map[string]Secret{"a": {Value: "EXAMPLE-NOT-A-SECRET-2", Binding: policy.Binding{Header: "Authorization"}}}, Scopes: map[string]policy.Scope{}, Clients: map[string]client.Client{}}
 	second := sampleData()
 	for _, d := range []*Data{first, second} {
 		if err := Save(path, d, "right passphrase"); err != nil {
@@ -602,7 +603,7 @@ func TestValidateBuiltinProfileNameReserved(t *testing.T) {
 
 func TestEmptyTypeIsStatic(t *testing.T) {
 	s := Secret{Value: "EXAMPLE-NOT-A-SECRET", Binding: policy.Binding{Header: "Authorization"}}
-	d := &Data{Version: 3, Secrets: map[string]Secret{"example": s}}
+	d := &Data{Version: 4, Secrets: map[string]Secret{"example": s}}
 	if err := d.Validate(); err != nil {
 		t.Fatal(err)
 	}

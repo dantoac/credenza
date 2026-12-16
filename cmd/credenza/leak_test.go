@@ -197,10 +197,10 @@ func TestSecretNeverLeaks(t *testing.T) {
 	}
 	api(http.StatusOK, "GET", "/v1/leases", nil)
 
-	// A backend's /v1/* answers: its scopes, its view of the secrets, the
-	// host it creates and the renewal of a lease for that host. The PUT
-	// /v1/hosts answer carries the new host's proxy secret by design, and
-	// only that answer may.
+	// A backend's /v1/* answers: its snapshots, its view of the secrets,
+	// the host it creates and the renewal of a lease for that host. The
+	// PUT /v1/snapshot answer that creates the host carries its proxy
+	// secret by design, and only that answer may.
 	backend := s.enroll(t, "worker-1", map[string]any{
 		"perms":        []string{"scopes", "hosts", "mint"},
 		"scope_prefix": "pool/", "scope_secrets": []string{"example-token", "example-key", "example-oauth"}, "host_prefix": "pool-",
@@ -212,29 +212,39 @@ func TestSecretNeverLeaks(t *testing.T) {
 		if code != http.StatusOK || len(out) == 0 {
 			t.Fatalf("%s %s: status %d, body %d bytes", method, path, code, len(out))
 		}
-		if path == "/v1/hosts" {
+		if path == "/v1/snapshot" && method == "PUT" && strings.Contains(string(out), "proxy_secret") {
 			hostsAnswer = append(hostsAnswer, string(out))
 		} else {
 			responses = append(responses, string(out))
 		}
 		return out
 	}
-	backendDo("PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/app": map[string]any{"grants": []map[string]any{
+	// snapshotDo reads the snapshot, whose answer is scanned too, and
+	// writes scopes and hosts at its precondition.
+	snapshotDo := func(scopes map[string]any, hosts []any) []byte {
+		t.Helper()
+		var pre map[string]any
+		if err := json.Unmarshal(backendDo("GET", "/v1/snapshot", nil), &pre); err != nil {
+			t.Fatal(err)
+		}
+		return backendDo("PUT", "/v1/snapshot", map[string]any{
+			"generation": pre["generation"], "writer_id": pre["writer_id"], "writer_epoch": pre["writer_epoch"],
+			"scopes": scopes, "hosts": hosts, "plan_hash": examplePlanHash,
+		})
+	}
+	scopes := map[string]any{"pool/app": map[string]any{"grants": []map[string]any{
 		{"env": "EXAMPLE_TOKEN", "secret": "example-token", "ttl": "1h", "allow": allow},
 		{"env": "EXAMPLE_KEY", "secret": "example-key", "ttl": "1h", "allow": allow},
 		{"env": "OAUTH_TOKEN", "secret": "example-oauth", "ttl": "1h", "allow": allow},
-	}}}})
+	}}}
+	snapshotDo(scopes, []any{})
 	backendDo("GET", "/v1/secrets", nil)
-	var hosts struct {
-		Created map[string]string `json:"created"`
-	}
-	if err := json.Unmarshal(backendDo("PUT", "/v1/hosts", map[string]any{"hosts": []any{map[string]any{"name": "pool-1"}}}), &hosts); err != nil {
-		t.Fatal(err)
-	}
-	hostSecret := hosts.Created["pool-1"]
+	hostSecret := createdSecret(t, snapshotDo(scopes, []any{map[string]any{"name": "pool-1"}}), "pool-1")
 	if hostSecret == "" {
-		t.Fatal("PUT /v1/hosts created no pool-1")
+		t.Fatal("PUT /v1/snapshot created no pool-1")
 	}
+	// A third read and write: the snapshot answers never carry it.
+	snapshotDo(scopes, []any{map[string]any{"name": "pool-1"}})
 	var hostLease struct {
 		Lease  string `json:"lease"`
 		Tokens []struct {
@@ -490,7 +500,7 @@ func TestSecretNeverLeaks(t *testing.T) {
 	}{
 		{"log or output", logs, slices.Concat(values, []string{proxySecret, hostSecret}, tokens)},
 		{"response", responses, slices.Concat(values, []string{proxySecret, hostSecret})},
-		{"PUT /v1/hosts answer", hostsAnswer, append(slices.Clone(values), proxySecret)},
+		{"PUT /v1/snapshot answer", hostsAnswer, append(slices.Clone(values), proxySecret)},
 		{"client file", clientFiles, append(slices.Clone(values), hostSecret)},
 		{"Codex home", []string{rep.CodexAuth}, slices.Concat(values, []string{proxySecret, hostSecret})},
 		{"store file", stored, slices.Concat(values, []string{proxySecret, hostSecret})},

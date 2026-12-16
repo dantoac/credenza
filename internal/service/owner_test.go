@@ -214,11 +214,11 @@ func TestScopeVerbs(t *testing.T) {
 	if err := e.svc.ScopePut(OwnerPrincipal, "wide", s); !errors.Is(err, ErrUsage) {
 		t.Fatalf("scope wider than the binding: %v, want ErrUsage", err)
 	}
-	if err := e.svc.ScopePut(OwnerPrincipal, "pool/x", exampleScope("other-token")); err != nil {
+	if err := e.svc.ScopePut(OwnerPrincipal, "owner/x", exampleScope("other-token")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.svc.ScopeList(OwnerPrincipal)["pool/x"]; !ok {
-		t.Fatal("pool/x not listed")
+	if _, ok := e.svc.ScopeList(OwnerPrincipal)["owner/x"]; !ok {
+		t.Fatal("owner/x not listed")
 	}
 	if err := e.svc.ScopeRemove(OwnerPrincipal, "laptop-dev"); err != nil {
 		t.Fatal(err)

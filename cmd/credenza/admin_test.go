@@ -848,6 +848,34 @@ func TestScopeSetFromStdin(t *testing.T) {
 	}
 }
 
+// TestScopeBreakGlass: a scope under a client's scope prefix is that
+// client's; the owner changes or removes it only with -break-glass.
+func TestScopeBreakGlass(t *testing.T) {
+	dir := setupDir(t)
+	s := startServe(t, dir)
+	s.adminOK(t, "PUT", "/v1/admin/secrets/example-token", staticSecret)
+	s.enroll(t, "backend", map[string]any{
+		"perms": []string{"scopes", "hosts"}, "scope_prefix": "pool/", "scope_secrets": []string{"example-token"}, "host_prefix": "pool-",
+	})
+	raw := string(encodeBody(t, exampleScope))
+	f := credenzaIn(t, 1, raw, "scope", "set", "-dir", dir, "pool/x")
+	if got := f.errb.String(); !strings.Contains(got, "break-glass") {
+		t.Fatalf("scope set inside a managed prefix: stderr %q, want a break-glass hint", got)
+	}
+	assertOneLine(t, f.errb.String())
+	f = credenzaIn(t, 0, raw, "scope", "set", "-dir", dir, "-break-glass", "pool/x")
+	if got := f.errb.String(); got != "credenza: scope pool/x saved\n" {
+		t.Fatalf("scope set -break-glass: stderr %q", got)
+	}
+	if f := credenzaIn(t, 1, "", "scope", "rm", "-dir", dir, "pool/x"); !strings.Contains(f.errb.String(), "break-glass") {
+		t.Fatalf("scope rm inside a managed prefix: stderr %q", f.errb.String())
+	}
+	f = credenzaIn(t, 0, "", "scope", "rm", "-dir", dir, "-break-glass", "pool/x")
+	if got := f.errb.String(); got != "credenza: scope pool/x removed\n" {
+		t.Fatalf("scope rm -break-glass: stderr %q", got)
+	}
+}
+
 // TestPasswdRefusedWhileServing: passwd and ca init would change the store
 // under a running serve; both refuse before any prompt.
 func TestPasswdRefusedWhileServing(t *testing.T) {

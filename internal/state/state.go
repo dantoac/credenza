@@ -63,37 +63,57 @@ func (s *State) View() *store.Data {
 // meanwhile makes Apply fail instead of saving the store under the old
 // one. Nothing is published unless Save succeeds. A backup failure after
 // a successful Save returns the diff and an error wrapping ErrBackup; the
-// change stays published because it is already on disk.
+// change stays published because it is already on disk. See ApplyGen for
+// the generation.
 func (s *State) Apply(fn func(d *store.Data) error) (diff []string, err error) {
+	diff, _, err = s.ApplyGen(fn)
+	return diff, err
+}
+
+// ApplyGen is Apply that also returns the generation of the result. The
+// generation is the stored one plus one when the change moved what a
+// snapshot depends on (store.Data.DependencyHash), else the stored one;
+// whatever fn sets it to is ignored. The backup copy is sealed with every
+// writer marked for reauthorization (see store.Writer), so a store
+// restored from it gives no writer authority until the owner acts.
+func (s *State) ApplyGen(fn func(d *store.Data) error) (diff []string, generation uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := store.Lock(s.path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer unlock()
 
 	before, err := s.loadDisk()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	after := before.Clone()
 	if err := fn(after); err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	after.Generation = before.Generation
+	if after.DependencyHash() != before.DependencyHash() {
+		after.Generation++
 	}
 	if err := after.Validate(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if err := store.Save(s.path, after, string(s.pass)); err != nil {
-		return nil, err
+	blob, backup, err := store.SealWithBackup(after, string(s.pass), store.DefaultIterations)
+	if err != nil {
+		return nil, 0, err
 	}
-	berr := store.Backup(s.path, s.backupDir, s.keep, s.now())
+	if err := store.WriteFile(s.path, blob); err != nil {
+		return nil, 0, err
+	}
+	berr := store.BackupBlob(backup, s.backupDir, s.keep, s.now())
 	s.view.Store(after)
 	diff = Diff(before, after)
 	if berr != nil {
-		return diff, fmt.Errorf("%w: %w", ErrBackup, berr)
+		return diff, after.Generation, fmt.Errorf("%w: %w", ErrBackup, berr)
 	}
-	return diff, nil
+	return diff, after.Generation, nil
 }
 
 // loadDisk loads the store as it is on disk with serve's passphrase. The

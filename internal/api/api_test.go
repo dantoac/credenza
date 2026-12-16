@@ -90,6 +90,7 @@ type testEnv struct {
 	serverPub ed25519.PublicKey
 	sock      string
 	logs      *syncBuffer
+	dir       string // holds the store, its backup directory and the audit log
 }
 
 // newTestEnv starts a network server and an admin socket over a store
@@ -100,7 +101,8 @@ func newTestEnv(t *testing.T, edit func(cfg *Config)) *testEnv {
 	path := filepath.Join(dir, "store.enc")
 	bind := policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"}
 	d := &store.Data{
-		Version: 3,
+		Version:    4,
+		Generation: 1,
 		Secrets: map[string]store.Secret{
 			"example-token": {Value: "canary-1", Binding: bind},
 			"other-token":   {Value: "canary-2", Binding: bind},
@@ -168,7 +170,7 @@ func newTestEnv(t *testing.T, edit func(cfg *Config)) *testEnv {
 	t.Cleanup(func() { srv.Close() })
 	return &testEnv{
 		svc: svc, srv: srv, addr: ln.Addr().String(),
-		serverPub: idKey.Public().(ed25519.PublicKey), sock: sock, logs: logs,
+		serverPub: idKey.Public().(ed25519.PublicKey), sock: sock, logs: logs, dir: dir,
 	}
 }
 
@@ -812,8 +814,8 @@ func TestMintUncoveredHost(t *testing.T) {
 func TestPermissionChecked(t *testing.T) {
 	e := newTestEnv(t, nil)
 	key := e.approve(t, "laptop", laptopSpec)
-	if code, out := e.do(t, key, "PUT", "/v1/hosts", map[string]any{"hosts": []any{}}); code != http.StatusForbidden {
-		t.Fatalf("hosts without the permission: %d %s, want 403", code, out)
+	if code, out := e.do(t, key, "GET", "/v1/snapshot", nil); code != http.StatusForbidden {
+		t.Fatalf("snapshot without the permission: %d %s, want 403", code, out)
 	}
 	if code, out := e.do(t, nil, "GET", "/v1/leases", nil); code != http.StatusUnauthorized {
 		t.Fatalf("unsigned: %d %s, want 401", code, out)
@@ -822,32 +824,28 @@ func TestPermissionChecked(t *testing.T) {
 
 func TestScopesAndHosts(t *testing.T) {
 	e := newTestEnv(t, nil)
-	key := e.approve(t, "worker-1", client.Spec{
-		Perms:       []client.Perm{client.Scopes, client.Hosts, client.Mint},
-		ScopePrefix: "pool/", ScopeSecrets: []string{"example-token"}, HostPrefix: "pool-",
-	})
-	scope := map[string]any{"grants": []any{map[string]any{
-		"env": "EXAMPLE_TOKEN", "secret": "example-token", "ttl": "1h",
-		"allow": []any{map[string]any{"host": "api.example.com", "methods": []string{"GET"}, "paths": []string{"/"}}},
-	}}}
-	code, out := e.do(t, key, "PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/a": scope}})
-	var diff struct{ Diff []string }
-	if code != http.StatusOK || json.Unmarshal(out, &diff) != nil || len(diff.Diff) == 0 {
+	key := e.approve(t, "worker-1", writerSpec)
+	snap, _ := e.snapshot(t, key)
+	code, out := e.putSnapshot(t, key, snap, map[string]any{"pool/a": exampleScopeJSON}, []any{})
+	var first applyJSON
+	if code != http.StatusOK || json.Unmarshal(out, &first) != nil || first.Generation != snap.Generation+1 {
 		t.Fatalf("scopes: %d %s", code, out)
 	}
-	code, out = e.do(t, key, "PUT", "/v1/hosts", map[string]any{
-		"hosts": []any{map[string]any{"name": "pool-1", "from": []string{"192.0.2.0/24"}}},
-	})
-	var created struct{ Created map[string]string }
-	if code != http.StatusOK || json.Unmarshal(out, &created) != nil || created.Created["pool-1"] == "" {
+	snap, _ = e.snapshot(t, key)
+	code, out = e.putSnapshot(t, key, snap, map[string]any{"pool/a": exampleScopeJSON},
+		[]any{map[string]any{"name": "pool-1", "from": []string{"192.0.2.0/24"}}})
+	var created applyJSON
+	if code != http.StatusOK || json.Unmarshal(out, &created) != nil || len(created.Created) != 1 || created.Created[0].ProxySecret == "" {
 		t.Fatalf("hosts: %d %s", code, out)
 	}
-	code, out = e.do(t, key, "POST", "/v1/hosts/pool-1/rekey", nil)
+	code, out = e.do(t, key, "POST", "/v1/hosts/pool-1/rekey", map[string]any{
+		"generation": created.Generation, "writer_id": snap.WriterID, "writer_epoch": snap.WriterEpoch,
+	})
 	var rekey struct {
 		ProxySecret string `json:"proxy_secret"`
 	}
 	if code != http.StatusOK || json.Unmarshal(out, &rekey) != nil || rekey.ProxySecret == "" ||
-		rekey.ProxySecret == created.Created["pool-1"] {
+		rekey.ProxySecret == created.Created[0].ProxySecret {
 		t.Fatalf("rekey: %d %s", code, out)
 	}
 	if strings.Contains(e.logs.String(), rekey.ProxySecret) {
@@ -1035,22 +1033,22 @@ func TestDeclarativeBodiesRequired(t *testing.T) {
 		Perms:       []client.Perm{client.Scopes, client.Hosts},
 		ScopePrefix: "pool/", ScopeSecrets: []string{"example-token"}, HostPrefix: "pool-",
 	})
+	snap, _ := e.snapshot(t, key)
+	pre := fmt.Sprintf(`"generation":%d,"writer_id":%q,"writer_epoch":%d,"plan_hash":%q`, snap.Generation, snap.WriterID, snap.WriterEpoch, examplePlan)
 	for _, c := range []struct {
-		target string
-		body   any
-		want   int
+		body any
+		want int
 	}{
-		{"/v1/scopes", nil, 400},
-		{"/v1/scopes", `{}`, 400},
-		{"/v1/scopes", `{"scopes":null}`, 400},
-		{"/v1/scopes", `{"scopes":{}}`, 200},
-		{"/v1/hosts", nil, 400},
-		{"/v1/hosts", `{}`, 400},
-		{"/v1/hosts", `{"hosts":null}`, 400},
-		{"/v1/hosts", `{"hosts":[]}`, 200},
+		{nil, 400},
+		{`{}`, 400},
+		{`{` + pre + `,"hosts":[]}`, 400},
+		{`{` + pre + `,"scopes":null,"hosts":[]}`, 400},
+		{`{` + pre + `,"scopes":{}}`, 400},
+		{`{` + pre + `,"scopes":{},"hosts":null}`, 400},
+		{`{` + pre + `,"scopes":{},"hosts":[]}`, 200},
 	} {
-		if code, out := e.do(t, key, "PUT", c.target, c.body); code != c.want {
-			t.Errorf("PUT %s %v: %d %s, want %d", c.target, c.body, code, out, c.want)
+		if code, out := e.do(t, key, "PUT", "/v1/snapshot", c.body); code != c.want {
+			t.Errorf("PUT /v1/snapshot %v: %d %s, want %d", c.body, code, out, c.want)
 		}
 	}
 	e.approve(t, "laptop", laptopSpec)
@@ -1245,7 +1243,7 @@ func TestInvalidSignatureText(t *testing.T) {
 	e := newTestEnv(t, nil)
 	laptop := e.approve(t, "laptop", laptopSpec)
 	unknown := e.request(t, newKey(t), "GET", "/v1/self", nil, time.Now())
-	tampered := e.request(t, laptop, "PUT", "/v1/scopes", `{"scopes":{}}`, time.Now())
+	tampered := e.request(t, laptop, "PUT", "/v1/snapshot", `{"scopes":{}}`, time.Now())
 	tampered.Body = io.NopCloser(strings.NewReader(`{"scopes":{"x":{}}}`))
 	tampered.ContentLength = int64(len(`{"scopes":{"x":{}}}`))
 	var texts []string
@@ -1526,13 +1524,16 @@ func TestSelfProxySecretOnlyForProxyClient(t *testing.T) {
 		t.Fatalf("a proxy client gets no proxy secret: %v", m)
 	}
 	// A client that has the permission taken away stops being sent it.
-	both := backendSpec
+	// Its prefixes differ from backend's: two clients may not overlap.
+	without := backendSpec
+	without.ScopePrefix, without.HostPrefix = "team/", "team-"
+	both := without
 	both.Perms = append(slices.Clone(both.Perms), client.Proxy)
 	key := e.approve(t, "both", both)
 	if _, ok := selfMembers(t, e, key)["proxy_secret"]; !ok {
 		t.Fatal("a client with mint, scopes, hosts and proxy gets no proxy secret")
 	}
-	if err := e.svc.ClientSet(service.OwnerPrincipal, "both", backendSpec); err != nil {
+	if err := e.svc.ClientSet(service.OwnerPrincipal, "both", without); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := selfMembers(t, e, key)["proxy_secret"]; ok {

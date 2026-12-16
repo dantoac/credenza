@@ -234,13 +234,29 @@ func (s *Service) SecretList(p Principal) []SecretInfo {
 // ScopePut adds or replaces the scope name. A scope that does not fit
 // its secrets' bindings is ErrUsage. Replacing a scope with different
 // content revokes every lease minted from it, Self leases included; the
-// audit reason of a replace is "revoked=<n>".
+// audit reason of a replace is "revoked=<n>". A name under a client's
+// scope prefix is managed by that client through ApplySnapshot: the owner
+// changes it only with ScopePutBreakGlass, and a "managed" deny is
+// returned here.
 func (s *Service) ScopePut(p Principal, name string, sc policy.Scope) error {
+	return s.scopePut(p, name, sc, false)
+}
+
+// ScopePutBreakGlass is ScopePut that may change a scope under a client's
+// scope prefix, as long as the scope has no live lease: a revision in use
+// cannot change (a "leased" conflict). The change raises the generation,
+// so the managing client's plans made before it are refused. The audit
+// reason starts with "break-glass".
+func (s *Service) ScopePutBreakGlass(p Principal, name string, sc policy.Scope) error {
+	return s.scopePut(p, name, sc, true)
+}
+
+func (s *Service) scopePut(p Principal, name string, sc policy.Scope, breakGlass bool) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
 	ev := audit.Event{Event: "scope", Actor: p.Name, Scope: name}
-	var existed, changed bool
+	var existed, changed, managed bool
 	_, err := s.change(&ev, func(d *store.Data) error {
 		checked, err := checkScope(d, name, sc)
 		if err != nil {
@@ -249,6 +265,9 @@ func (s *Service) ScopePut(p Principal, name string, sc policy.Scope) error {
 		var old policy.Scope
 		old, existed = d.Scopes[name]
 		changed = existed && !reflect.DeepEqual(old, checked)
+		if managed, err = s.checkManaged(d, name, breakGlass, changed); err != nil {
+			return err
+		}
 		d.Scopes[name] = checked
 		return nil
 	}, func() {
@@ -259,25 +278,69 @@ func (s *Service) ScopePut(p Principal, name string, sc policy.Scope) error {
 		if existed {
 			ev.Reason = revoked(n)
 		}
+		if managed {
+			ev.Reason = strings.TrimSpace("break-glass " + ev.Reason)
+		}
 	})
 	return err
 }
 
+// checkManaged refuses an owner change to the scope name when a client's
+// scope prefix holds it: without breakGlass a "managed" deny, and with it
+// a "leased" conflict when the change touches a scope with a live lease
+// (touches is false for a put of the same content). It reports whether
+// the scope is managed.
+func (s *Service) checkManaged(d *store.Data, name string, breakGlass, touches bool) (bool, error) {
+	by := managedBy(d, name)
+	if by == "" {
+		return false, nil
+	}
+	if !breakGlass {
+		return true, deny("managed", "scope %q is under the scope prefix of client %q; changing it needs break-glass", name, by)
+	}
+	if touches && s.leasedScopes(d)[name] {
+		return true, denyConflict("leased", "scope %q has live leases; break-glass cannot change or remove it", name)
+	}
+	return true, nil
+}
+
 // ScopeRemove deletes the scope name, drops it from every client's Mint
 // and DefaultScope and revokes every lease minted from it, Self leases
-// included; the audit reason is "revoked=<n>".
+// included; the audit reason is "revoked=<n>". A name under a client's
+// scope prefix needs ScopeRemoveBreakGlass, as for ScopePut.
 func (s *Service) ScopeRemove(p Principal, name string) error {
+	return s.scopeRemove(p, name, false)
+}
+
+// ScopeRemoveBreakGlass is ScopeRemove that may remove a scope under a
+// client's scope prefix when it has no live lease (see
+// ScopePutBreakGlass).
+func (s *Service) ScopeRemoveBreakGlass(p Principal, name string) error {
+	return s.scopeRemove(p, name, true)
+}
+
+func (s *Service) scopeRemove(p Principal, name string, breakGlass bool) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
 	ev := audit.Event{Event: "scope", Actor: p.Name, Scope: name}
+	var managed bool
 	_, err := s.change(&ev, func(d *store.Data) error {
 		if _, ok := d.Scopes[name]; !ok {
 			return notFound("scope %q", name)
 		}
+		var err error
+		if managed, err = s.checkManaged(d, name, breakGlass, true); err != nil {
+			return err
+		}
 		removeScopes(d, func(n string) bool { return n == name })
 		return nil
-	}, func() { ev.Reason = revoked(s.Tokens.RevokeScope(name)) })
+	}, func() {
+		ev.Reason = revoked(s.Tokens.RevokeScope(name))
+		if managed {
+			ev.Reason = "break-glass " + ev.Reason
+		}
+	})
 	return err
 }
 
@@ -327,6 +390,10 @@ func (s *Service) ClientApprove(p Principal, name, fingerprint string, spec clie
 			return err
 		}
 		d.Clients[name] = c
+		if d.Writers == nil {
+			d.Writers = map[string]store.Writer{}
+		}
+		d.Writers[name] = store.Writer{Epoch: 1}
 		return nil
 	}, func() { s.dropPending(fingerprint) })
 	return err
@@ -435,7 +502,10 @@ func (s *Service) ClientRemove(p Principal, name string) error {
 
 // ClientRekey gives the client name the key pending under fingerprint and
 // a new proxy secret when it has the proxy permission, and closes its
-// connections. Its leases stay.
+// connections. Its leases stay. It is also the break-glass of a writer:
+// in the same change its writer epoch rises by one and a reauthorization
+// mark left by a restore is cleared, so plans of the old key or epoch are
+// fenced (see Precondition). The audit reason is "break-glass epoch=<n>".
 func (s *Service) ClientRekey(p Principal, name, fingerprint string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -464,6 +534,14 @@ func (s *Service) ClientRekey(p Principal, name, fingerprint string) error {
 			}
 		}
 		d.Clients[name] = c
+		if d.Writers == nil {
+			d.Writers = map[string]store.Writer{}
+		}
+		w := d.Writers[name]
+		w.Epoch++
+		w.Reauth = false
+		d.Writers[name] = w
+		ev.Reason = fmt.Sprintf("break-glass epoch=%d", w.Epoch)
 		return nil
 	}, func() {
 		s.dropPending(fingerprint)

@@ -16,6 +16,7 @@ import (
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 	"github.com/dantoac/credenza/internal/service"
+	"github.com/dantoac/credenza/internal/sign"
 )
 
 // networkRoutes are the routes of the network API. None of them is under
@@ -30,8 +31,8 @@ func (s *Server) networkRoutes() http.Handler {
 	mux.Handle("POST /v1/leases/{id}/renew", s.signed(s.renew))
 	mux.Handle("DELETE /v1/leases/{id}", s.signed(s.revoke))
 	mux.Handle("GET /v1/secrets", s.signed(s.secrets))
-	mux.Handle("PUT /v1/scopes", s.signed(s.setScopes))
-	mux.Handle("PUT /v1/hosts", s.signed(s.setHosts))
+	mux.Handle("GET /v1/snapshot", s.signed(s.snapshot))
+	mux.Handle("PUT /v1/snapshot", s.signed(s.applySnapshot))
 	mux.Handle("POST /v1/hosts/{name}/rekey", s.signed(s.rekeyHost))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// An unauthenticated connection past its lifetime ends after this
@@ -266,6 +267,77 @@ func (s *Server) secrets(w http.ResponseWriter, _ *http.Request, p service.Princ
 	writeJSON(w, http.StatusOK, secretsJSON(s.svc.SecretInfos(p)))
 }
 
+// savedWarning is the warning of a change that is in force although its
+// backup or audit write failed; the detail goes to the error log.
+const savedWarning = "saved, but the backup or audit write failed on the server"
+
+// preconditionJSON is service.Precondition on the wire. Every member is
+// required: a pointer left nil is a missing member.
+type preconditionJSON struct {
+	Generation  *uint64 `json:"generation"`
+	WriterID    *string `json:"writer_id"`
+	WriterEpoch *uint64 `json:"writer_epoch"`
+}
+
+func (j preconditionJSON) precondition() (service.Precondition, error) {
+	if j.Generation == nil || j.WriterID == nil || j.WriterEpoch == nil {
+		return service.Precondition{}, fmt.Errorf(`%w: request body needs "generation", "writer_id" and "writer_epoch"`, service.ErrUsage)
+	}
+	return service.Precondition{Generation: *j.Generation, WriterID: *j.WriterID, WriterEpoch: *j.WriterEpoch}, nil
+}
+
+// checkWriterID refuses a writer id that is not the fingerprint of the key
+// that signed the request: a client names only itself. The service checks
+// it again against the stored key inside the change.
+func checkWriterID(p service.Principal, c client.Client, pre service.Precondition) error {
+	pub, err := c.PublicKey()
+	if err != nil || pre.WriterID != sign.Fingerprint(pub) {
+		return fmt.Errorf("%w: writer %q fenced: writer_id is not the key that signed the request", service.ErrForbidden, p.Name)
+	}
+	return nil
+}
+
+type snapshotHostJSON struct {
+	Name      string         `json:"name"`
+	From      []netip.Prefix `json:"from"`
+	CreatedBy string         `json:"created_by"`
+}
+
+type foreignHostJSON struct {
+	Name      string `json:"name"`
+	CreatedBy string `json:"created_by"`
+}
+
+// snapshot answers what the client manages, from one read of the store:
+// generation, writer id and epoch, the scopes under its scope prefix with
+// their hashes, its hosts as name, from and created_by, and the other
+// clients under its host prefix as name and created_by. No member carries
+// a secret value or a proxy secret.
+func (s *Server) snapshot(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, _ []byte) {
+	snap, err := s.svc.Snapshot(p)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	hosts := make([]snapshotHostJSON, 0, len(snap.Hosts))
+	for _, h := range snap.Hosts {
+		hosts = append(hosts, snapshotHostJSON{Name: h.Name, From: nonNil(h.From), CreatedBy: h.CreatedBy})
+	}
+	foreign := make([]foreignHostJSON, 0, len(snap.ForeignHosts))
+	for _, h := range snap.ForeignHosts {
+		foreign = append(foreign, foreignHostJSON{Name: h.Name, CreatedBy: h.CreatedBy})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"generation":    snap.Generation,
+		"writer_id":     snap.WriterID,
+		"writer_epoch":  snap.WriterEpoch,
+		"scopes":        snap.Scopes,
+		"scope_hashes":  snap.ScopeHashes,
+		"hosts":         hosts,
+		"foreign_hosts": foreign,
+	})
+}
+
 // parseScopes decodes each raw scope strictly (policy.ParseScope).
 func parseScopes(raw map[string]json.RawMessage) (map[string]policy.Scope, error) {
 	out := make(map[string]policy.Scope, len(raw))
@@ -279,67 +351,63 @@ func parseScopes(raw map[string]json.RawMessage) (map[string]policy.Scope, error
 	return out, nil
 }
 
-func (s *Server) setScopes(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
-	var req struct {
-		Scopes map[string]json.RawMessage `json:"scopes"`
-	}
-	if err := decodeRequired(body, &req); err != nil {
-		s.fail(w, err)
-		return
-	}
-	// The desired set replaces the whole prefix: a missing member must
-	// not read as "delete everything". {"scopes":{}} empties it.
-	if req.Scopes == nil {
-		s.fail(w, fmt.Errorf(`%w: request body needs a "scopes" object`, service.ErrUsage))
-		return
-	}
-	desired, err := parseScopes(req.Scopes)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	diff, err := s.svc.SetScopes(p, desired)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"diff": nonNil(diff)})
+type createdJSON struct {
+	Name        string `json:"name"`
+	ProxySecret string `json:"proxy_secret"`
 }
 
-// savedWarning is the warning of a change that is in force although its
-// backup or audit write failed; the detail goes to the error log.
-const savedWarning = "saved, but the backup or audit write failed on the server"
-
-func (s *Server) setHosts(w http.ResponseWriter, _ *http.Request, p service.Principal, _ client.Client, body []byte) {
+// applySnapshot takes the whole desired set of the client with its
+// precondition and plan hash. The desired set replaces both prefixes, so
+// a missing "scopes" or "hosts" member is refused rather than read as
+// "delete everything"; empty ones empty the set. A change that is saved
+// although its backup or audit write failed is answered 200 with a
+// warning, because the proxy secrets of the created hosts are in force
+// and are not shown again.
+func (s *Server) applySnapshot(w http.ResponseWriter, _ *http.Request, p service.Principal, c client.Client, body []byte) {
 	var req struct {
-		Hosts []struct {
+		preconditionJSON
+		Scopes map[string]json.RawMessage `json:"scopes"`
+		Hosts  []struct {
 			Name string         `json:"name"`
 			From []netip.Prefix `json:"from"`
 		} `json:"hosts"`
+		PlanHash *string `json:"plan_hash"`
 	}
 	if err := decodeRequired(body, &req); err != nil {
 		s.fail(w, err)
 		return
 	}
-	// As for scopes: {"hosts":[]} empties the set, a missing member is
-	// refused.
-	if req.Hosts == nil {
-		s.fail(w, fmt.Errorf(`%w: request body needs a "hosts" array`, service.ErrUsage))
-		return
+	pre, err := req.precondition()
+	if err == nil && (req.Scopes == nil || req.Hosts == nil || req.PlanHash == nil) {
+		err = fmt.Errorf(`%w: request body needs "scopes", "hosts" and "plan_hash"`, service.ErrUsage)
 	}
-	desired := make([]service.HostSpec, 0, len(req.Hosts))
-	for _, h := range req.Hosts {
-		desired = append(desired, service.HostSpec{Name: h.Name, From: h.From})
-	}
-	created, err := s.svc.SetHosts(p, desired)
-	if err != nil && len(created) == 0 {
+	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	if created == nil {
-		created = map[string]string{}
+	if err := checkWriterID(p, c, pre); err != nil {
+		s.fail(w, err)
+		return
 	}
-	out := map[string]any{"created": created}
+	scopes, err := parseScopes(req.Scopes)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	hosts := make([]service.HostSpec, 0, len(req.Hosts))
+	for _, h := range req.Hosts {
+		hosts = append(hosts, service.HostSpec{Name: h.Name, From: h.From})
+	}
+	res, err := s.svc.ApplySnapshot(p, service.SnapshotRequest{Precondition: pre, Scopes: scopes, Hosts: hosts, PlanHash: *req.PlanHash})
+	if err != nil && !res.Committed {
+		s.fail(w, err)
+		return
+	}
+	created := make([]createdJSON, 0, len(res.Created))
+	for _, h := range res.Created {
+		created = append(created, createdJSON{Name: h.Name, ProxySecret: h.ProxySecret})
+	}
+	out := map[string]any{"generation": res.Generation, "retained": nonNil(res.Retained), "created": created}
 	if err != nil {
 		s.logf("%v", err)
 		out["warning"] = savedWarning
@@ -347,13 +415,29 @@ func (s *Server) setHosts(w http.ResponseWriter, _ *http.Request, p service.Prin
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) rekeyHost(w http.ResponseWriter, r *http.Request, p service.Principal, _ client.Client, _ []byte) {
-	secret, err := s.svc.RekeyHost(p, r.PathValue("name"))
+// rekeyHost takes the precondition of a snapshot write; the generation
+// answered is the same, since a proxy secret is not part of a snapshot.
+func (s *Server) rekeyHost(w http.ResponseWriter, r *http.Request, p service.Principal, c client.Client, body []byte) {
+	var req preconditionJSON
+	if err := decodeRequired(body, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	pre, err := req.precondition()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := checkWriterID(p, c, pre); err != nil {
+		s.fail(w, err)
+		return
+	}
+	secret, err := s.svc.RekeyHost(p, r.PathValue("name"), pre)
 	if err != nil && secret == "" {
 		s.fail(w, err)
 		return
 	}
-	out := map[string]any{"proxy_secret": secret}
+	out := map[string]any{"proxy_secret": secret, "generation": pre.Generation}
 	if err != nil {
 		s.logf("%v", err)
 		out["warning"] = savedWarning
@@ -471,21 +555,54 @@ func (s *Server) profileList(w http.ResponseWriter, _ *http.Request, _ []byte) e
 	return nil
 }
 
+// breakGlass reads the query parameter break_glass: absent is false, "1"
+// is true, anything else is ErrUsage.
+func breakGlass(r *http.Request) (bool, error) {
+	q := r.URL.Query()
+	if !q.Has("break_glass") {
+		return false, nil
+	}
+	if v := q["break_glass"]; len(v) == 1 && v[0] == "1" {
+		return true, nil
+	}
+	return false, fmt.Errorf(`%w: break_glass must be "1"`, service.ErrUsage)
+}
+
+// scopePut stores the scope in the body. With ?break_glass=1 it may
+// change a scope under a client's scope prefix (see
+// service.Service.ScopePutBreakGlass).
 func (s *Server) scopePut(w http.ResponseWriter, r *http.Request, body []byte) error {
 	name := r.PathValue("name")
+	bg, err := breakGlass(r)
+	if err != nil {
+		return err
+	}
 	sc, err := policy.ParseScope(body)
 	if err != nil {
 		return fmt.Errorf("%w: scope %q: %v", service.ErrUsage, name, err)
 	}
-	if err := s.svc.ScopePut(service.OwnerPrincipal, name, sc); err != nil {
+	put := s.svc.ScopePut
+	if bg {
+		put = s.svc.ScopePutBreakGlass
+	}
+	if err := put(service.OwnerPrincipal, name, sc); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
+// scopeRemove removes the scope; ?break_glass=1 as for scopePut.
 func (s *Server) scopeRemove(w http.ResponseWriter, r *http.Request, _ []byte) error {
-	if err := s.svc.ScopeRemove(service.OwnerPrincipal, r.PathValue("name")); err != nil {
+	bg, err := breakGlass(r)
+	if err != nil {
+		return err
+	}
+	remove := s.svc.ScopeRemove
+	if bg {
+		remove = s.svc.ScopeRemoveBreakGlass
+	}
+	if err := remove(service.OwnerPrincipal, r.PathValue("name")); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
