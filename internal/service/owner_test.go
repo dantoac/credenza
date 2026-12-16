@@ -425,7 +425,11 @@ func checkRevoked(t *testing.T, e *env, tok, event, reason string) {
 	}
 }
 
-func TestScopePutReplaceRevokes(t *testing.T) {
+// TestScopePutLeasedRefused: a scope with a live lease is a revision in
+// use, managed or not. The owner cannot change it (a "leased" conflict
+// that keeps the lease) until its leases end; the same content is no
+// change and passes.
+func TestScopePutLeasedRefused(t *testing.T) {
 	e := newEnv(t)
 	tok := selfLease(t, e)
 	// The same content changes nothing.
@@ -437,19 +441,51 @@ func TestScopePutReplaceRevokes(t *testing.T) {
 	}
 	narrower := exampleScope("example-token")
 	narrower.Grants[0].Allow[0].Methods = []string{"HEAD"}
+	err := e.svc.ScopePut(OwnerPrincipal, "laptop-dev", narrower)
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "live leases") {
+		t.Fatalf("ScopePut on a leased scope: %v, want a live leases conflict", err)
+	}
+	if ev := e.lastEvent(t, "scope"); ev.Decision != "deny" || ev.Reason != "leased" {
+		t.Fatalf("audit %+v, want deny reason leased", ev)
+	}
+	if _, ok := e.svc.Tokens.Lookup(tok); !ok {
+		t.Fatal("the refused ScopePut revoked the lease")
+	}
+	if store.ScopeHash(e.svc.State.View().Scopes["laptop-dev"]) != store.ScopeHash(exampleScope("example-token")) {
+		t.Fatal("the leased scope changed")
+	}
+	// Once its leases end the owner may change it.
+	e.clock.Add(DefaultMaxSelf)
+	e.svc.Tokens.Prune()
 	if err := e.svc.ScopePut(OwnerPrincipal, "laptop-dev", narrower); err != nil {
 		t.Fatal(err)
 	}
-	checkRevoked(t, e, tok, "scope", "revoked=1")
+	checkRevoked(t, e, tok, "scope", "revoked=0")
 }
 
-func TestScopeRemoveRevokes(t *testing.T) {
+func TestScopeRemoveLeasedRefused(t *testing.T) {
 	e := newEnv(t)
 	tok := selfLease(t, e)
+	if err := e.svc.ScopeRemove(OwnerPrincipal, "laptop-dev"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ScopeRemove of a leased scope: %v, want ErrConflict", err)
+	}
+	if _, ok := e.svc.State.View().Scopes["laptop-dev"]; !ok {
+		t.Fatal("the leased scope was removed")
+	}
+	if _, ok := e.svc.Tokens.Lookup(tok); !ok {
+		t.Fatal("the refused ScopeRemove revoked the lease")
+	}
+	// Taking the scope from the client's Mint revokes its leases; then
+	// the scope goes.
+	if err := e.svc.ClientSet(OwnerPrincipal, "laptop", client.Spec{
+		Perms: []client.Perm{client.Mint, client.Proxy}, Mint: []string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.svc.ScopeRemove(OwnerPrincipal, "laptop-dev"); err != nil {
 		t.Fatal(err)
 	}
-	checkRevoked(t, e, tok, "scope", "revoked=1")
+	checkRevoked(t, e, tok, "scope", "revoked=0")
 }
 
 func TestClientSetMintRemovalRevokes(t *testing.T) {
@@ -673,11 +709,16 @@ func issueCodexLease(t *testing.T, e *env) string {
 func TestSecretRemoveForgets(t *testing.T) {
 	e := newEnvWith(t, withCodex)
 	tok := issueCodexLease(t, e)
-	if err := e.svc.ScopeRemove(OwnerPrincipal, "codex-dev"); err != nil {
+	// A scope with a live lease cannot go: the lease ends first.
+	sc, ok := e.svc.Tokens.Lookup(tok)
+	if !ok {
+		t.Fatal("no live codex lease")
+	}
+	if err := e.svc.Revoke(as(sc.Owner), sc.Lease); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.svc.Tokens.Lookup(tok); ok {
-		t.Fatal("ScopeRemove left the lease live")
+	if err := e.svc.ScopeRemove(OwnerPrincipal, "codex-dev"); err != nil {
+		t.Fatal(err)
 	}
 	if err := e.svc.SecretRemove(OwnerPrincipal, "codex"); err != nil {
 		t.Fatal(err)

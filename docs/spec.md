@@ -151,7 +151,9 @@ secret or lie inside one. The format is in [policy.md](policy.md).
 
 - A token is the grant's `token_prefix` (`crz_` when empty) followed by
   43 base64url characters (32 random bytes).
-- Replacing or removing a scope revokes every lease minted from it.
+- A scope with a live lease is a revision in use: nobody changes or
+  removes it (409, see [Revisions in use](#revisions-in-use)). Replacing
+  or removing a scope without one revokes the leases left of it.
 - A scope under a client's scope prefix belongs to that client, which
   writes it through `PUT /v1/snapshot`. The owner changes or removes it
   only with `credenza scope set|rm -break-glass`, and not while it has a
@@ -184,6 +186,56 @@ Its id is `ls_` followed by 16 random bytes in base64url.
   its token is revoked or dropped, or within 5 seconds after its lease
   runs out.
 - `serve` holds at most 1024 live tokens.
+
+### Idempotent mint
+
+A mint may carry `"operation_id"`: 32 lowercase hex digits the client
+chooses, so that a mint whose answer was lost can be sent again.
+
+- The id belongs to the client that mints. It is bound to the canonical
+  request: the scope after the default scope is resolved, the env names
+  sorted and the presenters sorted without repeats (a lease for the
+  client itself is the same request with or without its own name).
+- The same id with the same request answers the same lease again, with
+  its live tokens, while the lease lives. Mints of one id sent at the
+  same time mint once. The audit log records an allow with reason
+  `replay`.
+- The same id with another request is 409. After the lease was revoked
+  or ran out the id is 404 (deny `gone`): a replay never answers a dead
+  token. Mint under a new id.
+- The record of an id is written only after the mint passed its last
+  check and its audit lines, lives in memory beside the tokens and lasts
+  `serve -max-session` (or `-max-self` when longer) after the mint. The
+  records are capped at 1024; at the cap the records of ended leases go
+  first, oldest first, and their ids become new again. A restart of
+  `serve` forgets every record, as it does every token: the same id then
+  mints a new lease and the old tokens are dead.
+- `GET /v1/leases` lists for each lease `{"lease", "scope",
+  "presenters", "expires", "operation_id", "created_at"}`;
+  `operation_id` is absent for a lease minted without one, and
+  `created_at` is the mint time.
+
+### Revisions in use
+
+A scope with a live lease is a revision in use. Its content does not
+change while a lease of it lives.
+
+- `PUT /v1/snapshot` keeps it when the desired set leaves it out and
+  refuses other content under its name (see
+  [Snapshots and generation](#snapshots-and-generation)).
+- `credenza scope set` with other content and `credenza scope rm`,
+  with or without `-break-glass`, answer 409 and change nothing. This is
+  a deliberate change: before, a replace or remove revoked the leases.
+  To change such a scope, publish the change under a new name, wait for
+  its leases to end, or take the scope from the clients that mint it
+  (`credenza client set`), which revokes their leases of it.
+- A renew checks that the scope's content hash is still the one the
+  lease was minted from; a scope changed behind `serve` ends the lease
+  (409, deny `revision`).
+- A mint and a change that keeps or removes scopes by their leases are
+  ordered: either the mint comes first and the change sees its lease, or
+  the change comes first and the mint is refused. A lease is never
+  answered on a revision the same change removes.
 
 ## Network
 
@@ -271,8 +323,8 @@ A client with only `proxy` never reaches the API.
 | `POST /v1/enroll` | none | register a key as pending |
 | `GET /v1/self` | enrolled | the client's name, permissions, assignments (default scope, `mint`, `scope_prefix`, `scope_secrets`, `host_prefix`, `from`, `direct`, `max_conns`), `proxy_port`, `proxy_name` when `serve` has a `-proxy-name`, the unlock hint, and `proxy_secret` only for a client with `proxy` |
 | `GET /v1/ca` | enrolled | the credenza CA, then the proxy CA (PEM) |
-| `POST /v1/leases` | `mint` | mint a lease: `{"scope", "envs", "presenters"}` |
-| `GET /v1/leases` | enrolled | the client's own live leases |
+| `POST /v1/leases` | `mint` | mint a lease: `{"scope", "envs", "presenters", "operation_id"}` |
+| `GET /v1/leases` | enrolled | the client's own live leases, with `operation_id` and `created_at` |
 | `POST /v1/leases/{id}/renew` | `mint` | renew a lease for other presenters |
 | `DELETE /v1/leases/{id}` | the lease's owner | revoke a lease |
 | `GET /v1/secrets` | `scopes` | the assigned secrets: name, hosts, header, type, profile, meta |

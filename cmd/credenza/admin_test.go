@@ -961,3 +961,39 @@ func TestServeHoldsLockWhileUnlocking(t *testing.T) {
 	// Once serve listens, the lock is free for the admin API's saves.
 	credenzaIn(t, 0, pipeValue+"\n", "secret", "add", "-dir", dir, "-host", "api.example.com", "example-token")
 }
+
+// TestScopeSetOnLeasedRevision: a scope with a live lease is a revision
+// in use. scope set with other content and scope rm refuse it with an
+// explanation and leave it as it is; the same content passes.
+func TestScopeSetOnLeasedRevision(t *testing.T) {
+	dir := setupDir(t)
+	s := startServe(t, dir)
+	s.ownerSetup(t)
+	laptop := s.enroll(t, "laptop", map[string]any{"perms": []string{"mint", "proxy"}, "mint": []string{"laptop-dev"}, "default_scope": "laptop-dev"})
+	laptop.lease(t, "laptop-dev")
+	before := credenzaIn(t, 0, "", "scope", "show", "-dir", dir, "laptop-dev").out.String()
+
+	same := string(encodeBody(t, exampleScope))
+	if f := credenzaIn(t, 0, same, "scope", "set", "-dir", dir, "laptop-dev"); f.errb.String() != "credenza: scope laptop-dev saved\n" {
+		t.Fatalf("scope set with the same content: stderr %q", f.errb.String())
+	}
+	changed := map[string]any{"grants": []map[string]any{{
+		"env": "EXAMPLE_TOKEN", "secret": "example-token", "ttl": "1h",
+		"allow": []map[string]any{{"host": "api.example.com", "methods": []string{"GET"}, "paths": []string{"/v2/"}}},
+	}}}
+	for _, args := range [][]string{
+		{"scope", "set", "-dir", dir, "laptop-dev"},
+		{"scope", "set", "-dir", dir, "-break-glass", "laptop-dev"},
+		{"scope", "rm", "-dir", dir, "laptop-dev"},
+	} {
+		f := credenzaIn(t, 1, string(encodeBody(t, changed)), args...)
+		got := f.errb.String()
+		assertOneLine(t, got)
+		if !strings.Contains(got, "live leases") || !strings.Contains(got, "new name") {
+			t.Fatalf("%v: stderr %q, want the live leases explanation", args, got)
+		}
+	}
+	if after := credenzaIn(t, 0, "", "scope", "show", "-dir", dir, "laptop-dev").out.String(); after != before {
+		t.Fatalf("the leased scope changed:\n%s\nwant\n%s", after, before)
+	}
+}
