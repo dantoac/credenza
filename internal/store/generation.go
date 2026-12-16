@@ -127,15 +127,44 @@ type depSecret struct {
 	Type    string            `json:"type"`
 	Profile string            `json:"profile,omitempty"`
 	Meta    map[string]string `json:"meta,omitempty"`
+	Routing *Routing          `json:"routing,omitempty"`
 	policy.Binding
+}
+
+// Routing is the public routing of a renewable secret's agent refresh:
+// the agent refresh mode of its profile ("stub" or "deny"), the token URL
+// and the path on its host that the proxy answers. It is all a client
+// sees of the profile; GET /v1/secrets publishes the same values.
+type Routing struct {
+	AgentRefresh     string `json:"agent_refresh"`
+	TokenURL         string `json:"token_url"`
+	AgentRefreshPath string `json:"agent_refresh_path"`
+}
+
+// Routing returns the routing of sec, or nil. It is set only for a
+// renewable secret whose profile (built-in or stored) exists, is valid
+// and has an agent refresh mode and path; a static secret, or a renewable
+// one whose profile does not intercept the agent's refresh, has none.
+func (d *Data) Routing(sec Secret) *Routing {
+	if !sec.Renewable() {
+		return nil
+	}
+	pr, ok := d.ProfileOf(sec.Profile)
+	if !ok || pr.AgentRefresh == "" || pr.AgentRefreshPath == "" || pr.Validate() != nil {
+		return nil
+	}
+	return &Routing{AgentRefresh: pr.AgentRefresh, TokenURL: pr.TokenURL, AgentRefreshPath: pr.AgentRefreshPath}
 }
 
 // DependencyHash is the SHA-256 of what a snapshot of scopes and hosts
 // depends on: the scopes, the client records without their proxy secret,
-// the public metadata of the secrets (type, binding, profile name and
-// meta, never a value or refresh token) and the writer epochs. Profiles,
-// the CA, the identity and the reauthorization marks are left out, so a
-// change to them alone keeps the generation.
+// the public metadata of the secrets (type, binding, profile name, meta
+// and the routing of an agent refresh, see Routing; never a value or
+// refresh token) and the writer epochs. The rest of a profile (client
+// id, extra members, lifetime, margin, encoding, scheme, and the token
+// URL of a profile without agent refresh), the CA, the identity and the
+// reauthorization marks are left out, so a change to them alone keeps the
+// generation.
 func (d *Data) DependencyHash() [32]byte {
 	deps := struct {
 		Scopes  map[string]policy.Scope  `json:"scopes"`
@@ -157,7 +186,7 @@ func (d *Data) DependencyHash() [32]byte {
 		if typ == "" {
 			typ = TypeStatic
 		}
-		deps.Secrets[name] = depSecret{Type: typ, Profile: s.Profile, Meta: s.Meta, Binding: s.Binding}
+		deps.Secrets[name] = depSecret{Type: typ, Profile: s.Profile, Meta: s.Meta, Routing: d.Routing(s), Binding: s.Binding}
 	}
 	for name, w := range d.Writers {
 		deps.Writers[name] = w.Epoch

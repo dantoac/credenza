@@ -183,11 +183,22 @@ credenza client approve -perm mint,scopes,hosts -from 192.0.2.10/32 \
   backend AAAA-BBBB-CCCC-DDDD
 ```
 
-The backend then sends the whole set of its scopes in one signed request,
-`PUT /v1/scopes`:
+Before it writes, the backend checks what it may use. `GET /v1/secrets`
+gives the public metadata of its assigned secrets, deny paths included
+(`"deny_paths": ["/admin/"]`), and, for a renewable secret whose profile
+intercepts the agent's refresh, its `routing`; never a value (see
+"Public metadata" in [spec.md](spec.md)).
+
+The backend reads what it manages in one signed request, `GET
+/v1/snapshot`, and then sends the whole desired set of its scopes and host
+clients in one signed request, `PUT /v1/snapshot`, naming the generation
+and its writer id and epoch from that read:
 
 ```json
 {
+  "generation": 7,
+  "writer_id": "AAAA-BBBB-CCCC-DDDD",
+  "writer_epoch": 1,
   "scopes": {
     "pool/app": {
       "grants": [
@@ -195,19 +206,29 @@ The backend then sends the whole set of its scopes in one signed request,
          "allow": [{"host": "api.example.com", "methods": ["GET"], "paths": ["/v1/"]}]}
       ]
     }
-  }
+  },
+  "hosts": [{"name": "worker-1", "from": ["192.0.2.20/32"]}],
+  "plan_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
-The answer lists the change (`{"diff": [...]}`). Scopes under `pool/`
-that the request leaves out are deleted and their leases revoked;
-`{"scopes": {}}` deletes them all. `pool/app` joins the backend's own mint
-list. With `PUT /v1/hosts` (`{"hosts": [{"name": "worker-1", "from":
-["192.0.2.20/32"]}]}`) it creates `worker-1`, a client with only `proxy`
-that accepts the backend's tokens, and gets its proxy secret once. A
-lease for `worker-1` is `POST /v1/leases` with `{"scope": "pool/app",
-"presenters": ["worker-1"]}`; each token lasts the grant's `ttl` and the
-backend renews it with `POST /v1/leases/<id>/renew`.
+The server applies it in one change only if the generation is still the
+current one (else 409: read again) and the writer id and epoch are the
+backend's current ones (else 403, fenced: stop and ask the owner). The
+answer is `{"generation": 8, "retained": [], "created": [{"name":
+"worker-1", "proxy_secret": "..."}]}`. Scopes under `pool/` that the
+request leaves out are deleted and their leases revoked, except a scope
+with a live lease, which is kept and listed in `retained`; `"scopes": {}`
+deletes the rest. `pool/app` joins the backend's own mint list.
+`worker-1` becomes a client with only `proxy` that accepts the backend's
+tokens, and its proxy secret is in `created` once; a host the request
+leaves out is removed. A lost answer is resolved by reading a new snapshot
+and by `POST /v1/hosts/worker-1/rekey` with the same precondition, never
+by resending the old write. A lease for `worker-1` is `POST /v1/leases`
+with `{"scope": "pool/app", "presenters": ["worker-1"]}`; each token lasts
+the grant's `ttl` and the backend renews it with `POST
+/v1/leases/<id>/renew`. The former `PUT /v1/scopes` and `PUT /v1/hosts`
+are gone. See "Snapshots and generation" in [spec.md](spec.md).
 
 ## Renewable secrets
 

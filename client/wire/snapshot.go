@@ -6,8 +6,10 @@ package wire
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -16,25 +18,161 @@ import (
 	"sort"
 
 	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/internal/store"
 )
 
-// SecretInfo is the public description of an assigned secret: where it is
-// bound and what kind it is, never its value.
+// SecretInfo is the public description of an assigned secret: where it
+// is bound, the paths it must never reach and what kind it is, never its
+// value. Profile and Meta are set for a renewable secret only, and
+// Routing for one whose profile intercepts the agent's own refresh.
 type SecretInfo struct {
-	Name    string            `json:"name"`
-	Hosts   []string          `json:"hosts"`
-	Header  string            `json:"header"`
-	Type    string            `json:"type"`
-	Profile string            `json:"profile,omitempty"`
-	Meta    map[string]string `json:"meta,omitempty"`
+	Name      string            `json:"name"`
+	Hosts     []string          `json:"hosts"`
+	Header    string            `json:"header"`
+	DenyPaths []string          `json:"deny_paths,omitempty"`
+	Type      string            `json:"type"`
+	Profile   string            `json:"profile,omitempty"`
+	Meta      map[string]string `json:"meta,omitempty"`
+	Routing   *SecretRouting    `json:"routing,omitempty"`
 }
 
-// Secrets asks GET /v1/secrets: the secrets assigned to the client, which
-// needs the scopes permission.
+// SecretRouting is the public routing of a renewable secret's agent
+// refresh: the mode ("stub" or "deny"), the token URL and the path on its
+// host that the proxy answers in place of the provider.
+type SecretRouting struct {
+	AgentRefresh     string `json:"agent_refresh"`
+	TokenURL         string `json:"token_url"`
+	AgentRefreshPath string `json:"agent_refresh_path"`
+}
+
+// Secret types, as GET /v1/secrets names them.
+const (
+	TypeStatic  = "static"
+	TypeRefresh = "refresh"
+)
+
+// secretAnswer is one element of GET /v1/secrets as sent. Pointers tell
+// an absent member from an empty one. It is decoded strictly: a member
+// it does not name, such as a value or a refresh token, fails closed.
+type secretAnswer struct {
+	Name      *string           `json:"name"`
+	Hosts     []string          `json:"hosts"`
+	Header    *string           `json:"header"`
+	DenyPaths []string          `json:"deny_paths"`
+	Type      *string           `json:"type"`
+	Profile   string            `json:"profile"`
+	Meta      map[string]string `json:"meta"`
+	Routing   *routingAnswer    `json:"routing"`
+}
+
+type routingAnswer struct {
+	AgentRefresh     *string `json:"agent_refresh"`
+	TokenURL         *string `json:"token_url"`
+	AgentRefreshPath *string `json:"agent_refresh_path"`
+}
+
+// check validates one secret and returns its typed description. The
+// error never quotes a server text that could be a value.
+func (a *secretAnswer) check() (SecretInfo, error) {
+	if a.Name == nil || a.Hosts == nil || a.Header == nil || a.Type == nil {
+		return SecretInfo{}, errors.New("the server sent a secret without name, hosts, header or type")
+	}
+	if !store.ValidSecretName(*a.Name) {
+		return SecretInfo{}, errors.New("the server sent a secret name that is not valid")
+	}
+	b := policy.Binding{Hosts: a.Hosts, Header: *a.Header, DenyPaths: a.DenyPaths}
+	if len(a.Hosts) > maxNames || len(a.DenyPaths) > maxNames || b.Validate() != nil {
+		return SecretInfo{}, fmt.Errorf("the server sent secret %s with hosts, a header or deny paths that are not valid", *a.Name)
+	}
+	info := SecretInfo{
+		Name: *a.Name, Hosts: slices.Clone(a.Hosts), Header: *a.Header, DenyPaths: slices.Clone(a.DenyPaths), Type: *a.Type,
+	}
+	switch *a.Type {
+	case TypeStatic:
+		if a.Profile != "" || a.Meta != nil || a.Routing != nil {
+			return SecretInfo{}, fmt.Errorf("the server sent static secret %s with a profile, meta or routing", *a.Name)
+		}
+		return info, nil
+	case TypeRefresh:
+	default:
+		return SecretInfo{}, fmt.Errorf("the server sent secret %s with a type that is neither %q nor %q", *a.Name, TypeStatic, TypeRefresh)
+	}
+	if !policy.ValidProfileName(a.Profile) || policy.CheckMeta(a.Meta) != nil {
+		return SecretInfo{}, fmt.Errorf("the server sent renewable secret %s with a profile name or meta that is not valid", *a.Name)
+	}
+	info.Profile, info.Meta = a.Profile, maps.Clone(a.Meta)
+	if a.Routing != nil {
+		r, err := a.Routing.check()
+		if err != nil {
+			return SecretInfo{}, fmt.Errorf("the server sent renewable secret %s with routing that %w", *a.Name, err)
+		}
+		info.Routing = r
+	}
+	return info, nil
+}
+
+// check validates the routing by the server's own profile rules: the
+// members are set in a profile whose other members are fixed, valid
+// placeholders, and the profile must validate.
+func (r *routingAnswer) check() (*SecretRouting, error) {
+	if r.AgentRefresh == nil || r.TokenURL == nil || r.AgentRefreshPath == nil {
+		return nil, errors.New("lacks agent_refresh, token_url or agent_refresh_path")
+	}
+	if *r.AgentRefresh == "" {
+		return nil, errors.New("has no agent refresh mode")
+	}
+	pr := policy.Profile{
+		TokenURL: *r.TokenURL, ClientID: "placeholder", Encoding: "json", Scheme: "Bearer", Lifetime: []string{"expires_in"},
+		AgentRefresh: *r.AgentRefresh, AgentRefreshPath: *r.AgentRefreshPath,
+	}
+	if pr.Validate() != nil {
+		return nil, errors.New("is not valid")
+	}
+	return &SecretRouting{AgentRefresh: *r.AgentRefresh, TokenURL: *r.TokenURL, AgentRefreshPath: *r.AgentRefreshPath}, nil
+}
+
+// Secrets asks GET /v1/secrets: the public metadata of the secrets
+// assigned to the client, which needs the scopes permission. The answer
+// is validated and fails closed with a *BadAnswerError: an element with a
+// member this client does not know (a value, a refresh token, anything
+// else), a missing or invalid member, a static secret with a profile, or
+// a name sent twice.
 func (c *Client) Secrets(ctx context.Context) ([]SecretInfo, error) {
-	var out []SecretInfo
-	if err := c.Do(ctx, http.MethodGet, "/v1/secrets", nil, &out); err != nil {
+	var raw []json.RawMessage
+	if err := c.Do(ctx, http.MethodGet, "/v1/secrets", nil, &raw); err != nil {
 		return nil, err
+	}
+	out, err := checkSecrets(raw)
+	if err != nil {
+		return nil, &BadAnswerError{URL: c.base, Err: err}
+	}
+	return out, nil
+}
+
+func checkSecrets(raw []json.RawMessage) ([]SecretInfo, error) {
+	if raw == nil {
+		return nil, errors.New("the server sent no secret list")
+	}
+	if len(raw) > maxNames {
+		return nil, errors.New("the server sent too many secrets")
+	}
+	out := make([]SecretInfo, 0, len(raw))
+	seen := map[string]bool{}
+	for _, r := range raw {
+		var a secretAnswer
+		if err := jsonv2.Unmarshal(r, &a, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return nil, errors.New("the server sent a secret with a member this client does not know, or malformed")
+		}
+		info, err := a.check()
+		if err != nil {
+			return nil, err
+		}
+		if seen[info.Name] {
+			return nil, fmt.Errorf("the server sent secret %s twice", info.Name)
+		}
+		seen[info.Name] = true
+		out = append(out, info)
 	}
 	return out, nil
 }

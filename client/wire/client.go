@@ -10,9 +10,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +29,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/sign"
 )
 
@@ -303,4 +309,112 @@ func transportError(ctx context.Context, err error, base, hint string) error {
 		return &UnreachableError{URL: base, Hint: hint}
 	}
 	return fmt.Errorf("credenza at %s: %w", base, err)
+}
+
+// CAMetadata is the answer of GET /v1/ca/metadata: the interception CA,
+// which signs the hosts the proxy intercepts, and the proxy CA, which
+// signs the proxy listener, each as one PEM certificate under its own
+// label, the name clients reach the proxy by, and the generation of the
+// three (CAGeneration). A consumer that keeps the CAs compares
+// generations to see a change.
+type CAMetadata struct {
+	Generation     string
+	ProxyName      string
+	InterceptionCA []byte
+	ProxyCA        []byte
+}
+
+// caMetadataAnswer is the body of GET /v1/ca/metadata as sent; it is
+// decoded strictly, so a member this client does not know fails closed.
+type caMetadataAnswer struct {
+	Generation     *string `json:"generation"`
+	ProxyName      *string `json:"proxy_name"`
+	InterceptionCA *string `json:"interception_ca"`
+	ProxyCA        *string `json:"proxy_ca"`
+}
+
+// CAMetadata asks GET /v1/ca/metadata. The answer fails closed with a
+// *BadAnswerError unless it has exactly its four members, each CA is
+// exactly one PEM block holding a CA certificate and nothing else, so
+// two blocks in all, the proxy CA has the proxy CA common name and the
+// interception CA does not, the proxy name is a valid proxy name and the
+// generation equals CAGeneration of what was sent.
+func (c *Client) CAMetadata(ctx context.Context) (*CAMetadata, error) {
+	var raw []byte
+	if err := c.Do(ctx, http.MethodGet, "/v1/ca/metadata", nil, &raw); err != nil {
+		return nil, err
+	}
+	m, err := checkCAMetadata(raw)
+	if err != nil {
+		return nil, &BadAnswerError{URL: c.base, Err: err}
+	}
+	return m, nil
+}
+
+func checkCAMetadata(raw []byte) (*CAMetadata, error) {
+	var a caMetadataAnswer
+	if err := jsonv2.Unmarshal(raw, &a, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return nil, errors.New("the server sent CA metadata with a member this client does not know, or malformed")
+	}
+	if a.Generation == nil || a.ProxyName == nil || a.InterceptionCA == nil || a.ProxyCA == nil {
+		return nil, errors.New("the server sent CA metadata without generation, proxy_name, interception_ca or proxy_ca")
+	}
+	interception, err := oneCACert([]byte(*a.InterceptionCA))
+	if err != nil {
+		return nil, fmt.Errorf("the server sent an interception CA that %w", err)
+	}
+	proxy, err := oneCACert([]byte(*a.ProxyCA))
+	if err != nil {
+		return nil, fmt.Errorf("the server sent a proxy CA that %w", err)
+	}
+	if proxy.Subject.CommonName != ca.ProxyName || interception.Subject.CommonName == ca.ProxyName {
+		return nil, errors.New("the server sent CAs whose common names do not match their labels")
+	}
+	if err := ca.ValidProxyName(*a.ProxyName); err != nil {
+		return nil, fmt.Errorf("the server sent a proxy name that is not valid: %v", err)
+	}
+	if *a.Generation != CAGeneration(*a.InterceptionCA, *a.ProxyCA, *a.ProxyName) {
+		return nil, errors.New("the server sent a CA generation that does not match the CAs and the proxy name")
+	}
+	return &CAMetadata{
+		Generation: *a.Generation, ProxyName: *a.ProxyName,
+		InterceptionCA: []byte(*a.InterceptionCA), ProxyCA: []byte(*a.ProxyCA),
+	}, nil
+}
+
+// oneCACert parses b as exactly one PEM CERTIFICATE block holding a CA
+// certificate: b must be the standard encoding of that block, with
+// nothing but white space around it.
+func oneCACert(b []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(b)
+	if block == nil {
+		return nil, errors.New("is not PEM")
+	}
+	if !bytes.Equal(bytes.TrimSpace(pem.EncodeToMemory(block)), bytes.TrimSpace(b)) {
+		return nil, errors.New("is not exactly one PEM block")
+	}
+	if block.Type != "CERTIFICATE" {
+		return nil, errors.New("is not a certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, errors.New("does not parse as a certificate")
+	}
+	if !cert.BasicConstraintsValid || !cert.IsCA {
+		return nil, errors.New("is not a CA certificate")
+	}
+	return cert, nil
+}
+
+// CAGeneration is the generation of GET /v1/ca/metadata: the lowercase
+// hex SHA-256 over the interception CA PEM, the proxy CA PEM and the
+// proxy name, in that order, each preceded by its length in bytes as an
+// unsigned 64-bit big-endian integer.
+func CAGeneration(interceptionCA, proxyCA, proxyName string) string {
+	h := sha256.New()
+	for _, f := range []string{interceptionCA, proxyCA, proxyName} {
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(f))))
+		h.Write([]byte(f))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dantoac/credenza/client/wire"
 	"github.com/dantoac/credenza/internal/audit"
 	"github.com/dantoac/credenza/internal/ca"
 	"github.com/dantoac/credenza/internal/client"
@@ -1589,6 +1590,214 @@ func TestSelfProxyNameIsOptionalAndSeparateFromListenerPort(t *testing.T) {
 	key := e.approve(t, "laptop", laptopSpec)
 	if _, ok := selfMembers(t, e, key)["proxy_name"]; ok {
 		t.Fatal("self sends a proxy name when the server has none")
+	}
+}
+
+// putExampleRefresh stores the profile example-profile, with an agent
+// refresh mode when agentRefresh is set and a confidential extra member,
+// the renewable secret example-refresh on it and the static secret
+// example-deny with deny paths, and approves worker-1 with the scopes
+// permission over them.
+func (e *testEnv) putExampleRefresh(t *testing.T, agentRefresh string) ed25519.PrivateKey {
+	t.Helper()
+	pr := map[string]any{
+		"token_url": "https://auth.example.com/oauth/token", "client_id": "example-client",
+		"encoding": "form", "scheme": "Bearer", "lifetime": []string{"expires_in"}, "meta": []string{"account_id"},
+		"extra": map[string]any{"client_secret": "EXAMPLE-NOT-A-SECRET-EXTRA"},
+	}
+	if agentRefresh != "" {
+		pr["agent_refresh"], pr["agent_refresh_path"] = agentRefresh, "/oauth/token"
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/profiles/example-profile", map[string]any{"profile": pr}); code != http.StatusNoContent {
+		t.Fatalf("profile put: %d %s", code, out)
+	}
+	put := map[string]any{
+		"type": "refresh", "refresh_token": "EXAMPLE-NOT-A-SECRET-REFRESH", "profile": "example-profile",
+		"meta": map[string]string{"account_id": "public-id"}, "hosts": []string{"api.example.com"},
+		"header": "Authorization", "deny_paths": []string{"/admin/"},
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/secrets/example-refresh", put); code != http.StatusNoContent {
+		t.Fatalf("secret put: %d %s", code, out)
+	}
+	put = map[string]any{
+		"value": "EXAMPLE-NOT-A-SECRET-VALUE", "hosts": []string{"api.example.com"}, "header": "X-Api-Key",
+		"deny_paths": []string{"/admin/", "/billing"},
+	}
+	if code, out := e.admin(t, "PUT", "/v1/admin/secrets/example-deny", put); code != http.StatusNoContent {
+		t.Fatalf("secret put: %d %s", code, out)
+	}
+	return e.approve(t, "worker-1", client.Spec{
+		Perms: []client.Perm{client.Scopes}, ScopePrefix: "pool/", ScopeSecrets: []string{"example-deny", "example-refresh"},
+	})
+}
+
+// secretMembers asks GET /v1/secrets and returns the members of each
+// secret, by name.
+func secretMembers(t *testing.T, e *testEnv, key ed25519.PrivateKey) map[string]map[string]json.RawMessage {
+	t.Helper()
+	code, out := e.do(t, key, "GET", "/v1/secrets", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/secrets: %d %s", code, out)
+	}
+	var list []map[string]json.RawMessage
+	if err := json.Unmarshal(out, &list); err != nil {
+		t.Fatalf("GET /v1/secrets %s: %v", out, err)
+	}
+	byName := map[string]map[string]json.RawMessage{}
+	for _, m := range list {
+		var name string
+		json.Unmarshal(m["name"], &name)
+		byName[name] = m
+	}
+	return byName
+}
+
+func TestSecretMetadataIncludesDenyPaths(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.putExampleRefresh(t, "")
+	got := secretMembers(t, e, key)
+	if string(got["example-deny"]["deny_paths"]) != `["/admin/","/billing"]` ||
+		string(got["example-refresh"]["deny_paths"]) != `["/admin/"]` {
+		t.Fatalf("deny_paths: %s / %s", got["example-deny"]["deny_paths"], got["example-refresh"]["deny_paths"])
+	}
+}
+
+func TestSecretMetadataIncludesPublicProfileRouting(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.putExampleRefresh(t, "stub")
+	got := secretMembers(t, e, key)["example-refresh"]
+	want := `{"agent_refresh":"stub","token_url":"https://auth.example.com/oauth/token","agent_refresh_path":"/oauth/token"}`
+	if string(got["routing"]) != want || string(got["type"]) != `"refresh"` || string(got["profile"]) != `"example-profile"` ||
+		string(got["meta"]) != `{"account_id":"public-id"}` {
+		t.Fatalf("example-refresh = %v", got)
+	}
+}
+
+func TestSecretMetadataNeverContainsSecretMaterial(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.putExampleRefresh(t, "stub")
+	allowed := []string{"name", "hosts", "header", "deny_paths", "type", "profile", "meta", "routing"}
+	code, out := e.do(t, key, "GET", "/v1/secrets", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/secrets: %d %s", code, out)
+	}
+	_, admin := e.admin(t, "GET", "/v1/admin/secrets", nil)
+	for _, body := range [][]byte{out, admin} {
+		var list []map[string]json.RawMessage
+		if err := json.Unmarshal(body, &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range list {
+			for k := range m {
+				if !slices.Contains(allowed, k) {
+					t.Errorf("secret metadata has the member %q: %s", k, body)
+				}
+			}
+		}
+		for _, leak := range []string{"EXAMPLE-NOT-A-SECRET", "canary-", "client_secret", "example-client", "refresh_token", "extra"} {
+			if bytes.Contains(body, []byte(leak)) {
+				t.Errorf("secret metadata carries %q: %s", leak, body)
+			}
+		}
+	}
+}
+
+func TestSecretMetadataStaticOmitsRouting(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.putExampleRefresh(t, "stub")
+	got := secretMembers(t, e, key)["example-deny"]
+	for _, k := range []string{"routing", "profile", "meta"} {
+		if _, ok := got[k]; ok {
+			t.Fatalf("static secret has %q: %v", k, got)
+		}
+	}
+	if string(got["type"]) != `"static"` {
+		t.Fatalf("static secret type %s", got["type"])
+	}
+}
+
+func TestSecretMetadataRefreshWithoutAgentRefreshOmitsRouting(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key := e.putExampleRefresh(t, "")
+	got := secretMembers(t, e, key)["example-refresh"]
+	if _, ok := got["routing"]; ok || string(got["type"]) != `"refresh"` {
+		t.Fatalf("refresh secret without agent refresh = %v", got)
+	}
+}
+
+// caEnv is a test env whose interception and proxy CAs are real; edit
+// may change the proxy CA PEM and the proxy name after they are set.
+func caEnv(t *testing.T, edit func(cfg *Config)) (*testEnv, []byte, []byte) {
+	t.Helper()
+	certPEM, keyPEM, err := ca.New(ca.DefaultName, []string{"example.com"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := ca.Load(certPEM, keyPEM, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyPEM, _, err := ca.NewProxy([]string{"proxy.example.test"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEnv(t, func(cfg *Config) {
+		cfg.Service.CA = ca.NewLive(root)
+		cfg.ProxyCA = proxyPEM
+		cfg.ProxyName = "proxy.example.test"
+		if edit != nil {
+			edit(cfg)
+		}
+	})
+	return e, certPEM, proxyPEM
+}
+
+func TestCAMetadataLabeledAndGenerationStable(t *testing.T) {
+	e, certPEM, proxyPEM := caEnv(t, nil)
+	key := e.approve(t, "laptop", laptopSpec)
+	code, out := e.do(t, key, "GET", "/v1/ca/metadata", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/ca/metadata: %d %s", code, out)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("GET /v1/ca/metadata %s: %v", out, err)
+	}
+	if got["interception_ca"] != string(certPEM) || got["proxy_ca"] != string(proxyPEM) ||
+		got["proxy_name"] != "proxy.example.test" || len(got) != 4 {
+		t.Fatalf("GET /v1/ca/metadata = %s", out)
+	}
+	// The server and the public client compute the same generation.
+	if want := wire.CAGeneration(string(certPEM), string(proxyPEM), "proxy.example.test"); got["generation"] != want {
+		t.Fatalf("generation %s, want %s", got["generation"], want)
+	}
+	if _, again := e.do(t, key, "GET", "/v1/ca/metadata", nil); !bytes.Equal(again, out) {
+		t.Fatalf("second read %s, want %s", again, out)
+	}
+	// GET /v1/ca still answers both CAs as one PEM.
+	if code, pemOut := e.do(t, key, "GET", "/v1/ca", nil); code != http.StatusOK || !bytes.Equal(pemOut, append(certPEM, proxyPEM...)) {
+		t.Fatalf("GET /v1/ca: %d %s", code, pemOut)
+	}
+	if code, _ := e.do(t, newKey(t), "GET", "/v1/ca/metadata", nil); code == http.StatusOK {
+		t.Fatal("GET /v1/ca/metadata answered an unknown key")
+	}
+}
+
+func TestCAMetadataRejectsExtraOrMissingPEM(t *testing.T) {
+	for name, edit := range map[string]func(cfg *Config){
+		"extra proxy PEM": func(cfg *Config) { cfg.ProxyCA = append(slices.Clone(cfg.ProxyCA), cfg.ProxyCA...) },
+		"no proxy PEM":    func(cfg *Config) { cfg.ProxyCA = nil },
+		"fake CA":         func(cfg *Config) { cfg.Service.CA = fakeCA{} },
+		"no proxy name":   func(cfg *Config) { cfg.ProxyName = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _, _ := caEnv(t, edit)
+			key := e.approve(t, "laptop", laptopSpec)
+			code, out := e.do(t, key, "GET", "/v1/ca/metadata", nil)
+			if code != http.StatusInternalServerError || bytes.Contains(out, []byte("BEGIN")) {
+				t.Fatalf("GET /v1/ca/metadata: %d %s, want 500 without PEM", code, out)
+			}
+		})
 	}
 }
 

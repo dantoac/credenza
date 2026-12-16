@@ -26,6 +26,7 @@ func (s *Server) networkRoutes() http.Handler {
 	mux.HandleFunc("POST /v1/enroll", s.enrollKey)
 	mux.Handle("GET /v1/self", s.signed(s.self))
 	mux.Handle("GET /v1/ca", s.signed(s.ca))
+	mux.Handle("GET /v1/ca/metadata", s.signed(s.caMetadata))
 	mux.Handle("POST /v1/leases", s.signed(s.mint))
 	mux.Handle("GET /v1/leases", s.signed(s.leases))
 	mux.Handle("POST /v1/leases/{id}/renew", s.signed(s.renew))
@@ -161,6 +162,24 @@ func (s *Server) ca(w http.ResponseWriter, _ *http.Request, _ service.Principal,
 	writePEM(w, append(s.svc.CA.CertPEM(), s.cfg.ProxyCA...))
 }
 
+// caMetadata answers the same two CAs as ca, each under its own label,
+// with the proxy name and their generation (service.CAGeneration). A CA
+// or a proxy name that does not pass service.CAMetadataOf is an internal
+// error: no metadata is better than metadata a client cannot trust.
+func (s *Server) caMetadata(w http.ResponseWriter, _ *http.Request, _ service.Principal, _ client.Client, _ []byte) {
+	m, err := service.CAMetadataOf(s.svc.CA.CertPEM(), s.cfg.ProxyCA, s.cfg.ProxyName)
+	if err != nil {
+		s.fail(w, fmt.Errorf("CA metadata: %w", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"generation":      m.Generation,
+		"proxy_name":      m.ProxyName,
+		"interception_ca": m.InterceptionCA,
+		"proxy_ca":        m.ProxyCA,
+	})
+}
+
 func writePEM(w http.ResponseWriter, pem []byte) {
 	w.Header().Set("Content-Type", "application/x-pem-file")
 	w.Header().Set("Cache-Control", "no-store")
@@ -247,23 +266,36 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, p service.Princi
 }
 
 type secretJSON struct {
-	Name    string            `json:"name"`
-	Hosts   []string          `json:"hosts"`
-	Header  string            `json:"header"`
-	Type    string            `json:"type"`
-	Profile string            `json:"profile,omitempty"`
-	Meta    map[string]string `json:"meta,omitempty"`
+	Name      string            `json:"name"`
+	Hosts     []string          `json:"hosts"`
+	Header    string            `json:"header"`
+	DenyPaths []string          `json:"deny_paths"`
+	Type      string            `json:"type"`
+	Profile   string            `json:"profile,omitempty"`
+	Meta      map[string]string `json:"meta,omitempty"`
+	Routing   *routingJSON      `json:"routing,omitempty"`
 }
 
-// secretsJSON lists secrets by name, hosts, header, type, profile and
-// meta: there is no field for a value or a refresh token.
+type routingJSON struct {
+	AgentRefresh     string `json:"agent_refresh"`
+	TokenURL         string `json:"token_url"`
+	AgentRefreshPath string `json:"agent_refresh_path"`
+}
+
+// secretsJSON lists secrets by name, hosts, header, deny paths, type,
+// profile, meta and the routing of an agent refresh: there is no field
+// for a value, a refresh token or a profile's client id or extra members.
 func secretsJSON(infos []service.SecretInfo) []secretJSON {
 	out := make([]secretJSON, 0, len(infos))
 	for _, i := range infos {
-		out = append(out, secretJSON{
-			Name: i.Name, Hosts: nonNil(i.Hosts), Header: i.Header,
+		j := secretJSON{
+			Name: i.Name, Hosts: nonNil(i.Hosts), Header: i.Header, DenyPaths: nonNil(i.DenyPaths),
 			Type: i.Type, Profile: i.Profile, Meta: i.Meta,
-		})
+		}
+		if r := i.Routing; r != nil {
+			j.Routing = &routingJSON{AgentRefresh: r.AgentRefresh, TokenURL: r.TokenURL, AgentRefreshPath: r.AgentRefreshPath}
+		}
+		out = append(out, j)
 	}
 	return out
 }
