@@ -404,6 +404,58 @@ func (c *apiClient) do(t *testing.T, method, path string, body any) (int, []byte
 	return doRequest(t, c.hc, c.signed(t, method, path, body))
 }
 
+// examplePlanHash is the plan hash the tests send with a snapshot write.
+const examplePlanHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// precondition reads GET /v1/snapshot and returns its precondition as
+// the members of a write.
+func (c *apiClient) precondition(t *testing.T) map[string]any {
+	t.Helper()
+	code, out := c.do(t, "GET", "/v1/snapshot", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/snapshot as %s: status %d, body %s", c.name, code, out)
+	}
+	var pre struct {
+		Generation  uint64 `json:"generation"`
+		WriterID    string `json:"writer_id"`
+		WriterEpoch uint64 `json:"writer_epoch"`
+	}
+	if err := json.Unmarshal(out, &pre); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{"generation": pre.Generation, "writer_id": pre.WriterID, "writer_epoch": pre.WriterEpoch}
+}
+
+// applySnapshot writes scopes and hosts as the client's whole desired set
+// at the precondition it reads first, as a writer does.
+func (c *apiClient) applySnapshot(t *testing.T, scopes map[string]any, hosts []any) (int, []byte) {
+	t.Helper()
+	body := c.precondition(t)
+	body["scopes"], body["hosts"], body["plan_hash"] = scopes, hosts, examplePlanHash
+	return c.do(t, "PUT", "/v1/snapshot", body)
+}
+
+// createdSecret returns the proxy secret of the host name in the answer
+// of a snapshot write, "" when the write did not create it.
+func createdSecret(t *testing.T, out []byte, name string) string {
+	t.Helper()
+	var ans struct {
+		Created []struct {
+			Name        string `json:"name"`
+			ProxySecret string `json:"proxy_secret"`
+		} `json:"created"`
+	}
+	if err := json.Unmarshal(out, &ans); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range ans.Created {
+		if h.Name == name {
+			return h.ProxySecret
+		}
+	}
+	return ""
+}
+
 // lease mints a lease of scope and returns the tokens by env name.
 func (c *apiClient) lease(t *testing.T, scope string) map[string]string {
 	t.Helper()

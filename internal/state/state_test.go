@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -26,7 +27,7 @@ func TestMain(m *testing.M) {
 
 func baseData() *store.Data {
 	return &store.Data{
-		Version: 3,
+		Version: 4,
 		Secrets: map[string]store.Secret{
 			"example-token": {
 				Value:   "canary-1",
@@ -235,16 +236,19 @@ func TestApplyWritesBackup(t *testing.T) {
 			t.Fatalf("after Apply %d: backups = %q, want %d", i+1, got, i+1)
 		}
 	}
+	// The newest backup holds the stored data; it differs from the store
+	// file only in the reauthorization marks of the writers, which this
+	// store has none of.
 	got := listDir(t, backupDir)
-	blob, err := os.ReadFile(filepath.Join(backupDir, got[len(got)-1]))
+	backup, err := store.Load(filepath.Join(backupDir, got[len(got)-1]), testPass)
 	if err != nil {
 		t.Fatal(err)
 	}
-	disk, err := os.ReadFile(path)
+	disk, err := store.Load(path, testPass)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(blob) != string(disk) {
+	if !reflect.DeepEqual(backup, disk) {
 		t.Fatal("newest backup differs from the store file")
 	}
 }

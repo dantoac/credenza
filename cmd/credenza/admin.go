@@ -216,7 +216,7 @@ func (c *cli) create(path string) error {
 		return err
 	}
 	return c.save(path, &store.Data{
-		Version:  3,
+		Version:  store.DataVersion,
 		Identity: id,
 		Secrets:  map[string]store.Secret{},
 		Scopes:   map[string]policy.Scope{},
@@ -495,12 +495,23 @@ func (c *cli) scopeName(cmd *command) (string, int, bool) {
 	return name, exitOK, true
 }
 
+// breakGlassQuery is the query that lets the owner change a scope under a
+// client's scope prefix, a revision without live leases; "" when on is
+// false. See docs/spec.md.
+func breakGlassQuery(on bool) string {
+	if on {
+		return "?break_glass=1"
+	}
+	return ""
+}
+
 // maxScope bounds a scope read from standard input; the admin socket
 // takes request bodies up to 256 KiB.
 const maxScope = 256 << 10
 
 func (c *cli) scopeSet(args []string) int {
-	cmd := newCommand("scope set", "credenza scope set [-dir <dir>] <name> < scope.json")
+	cmd := newCommand("scope set", "credenza scope set [-dir <dir>] [-break-glass] <name> < scope.json")
+	breakGlass := cmd.fs.Bool("break-glass", false, "change a scope under a client's scope prefix")
 	if code, ok := c.parse(cmd, args, 1); !ok {
 		return code
 	}
@@ -518,14 +529,15 @@ func (c *cli) scopeSet(args []string) int {
 	if len(raw) > maxScope {
 		return c.fail(fmt.Errorf("scope is longer than %d bytes", maxScope))
 	}
-	if err := adminDo(*cmd.dir, "PUT", "/v1/admin/scopes/"+name, raw, nil); err != nil {
+	if err := adminDo(*cmd.dir, "PUT", "/v1/admin/scopes/"+name+breakGlassQuery(*breakGlass), raw, nil); err != nil {
 		return c.fail(err)
 	}
 	return c.done("scope %s saved", name)
 }
 
 func (c *cli) scopeRm(args []string) int {
-	cmd := newCommand("scope rm", "credenza scope rm [-dir <dir>] <name>")
+	cmd := newCommand("scope rm", "credenza scope rm [-dir <dir>] [-break-glass] <name>")
+	breakGlass := cmd.fs.Bool("break-glass", false, "remove a scope under a client's scope prefix")
 	if code, ok := c.parse(cmd, args, 1); !ok {
 		return code
 	}
@@ -533,7 +545,7 @@ func (c *cli) scopeRm(args []string) int {
 	if !ok {
 		return code
 	}
-	if err := adminDo(*cmd.dir, "DELETE", "/v1/admin/scopes/"+name, nil, nil); err != nil {
+	if err := adminDo(*cmd.dir, "DELETE", "/v1/admin/scopes/"+name+breakGlassQuery(*breakGlass), nil, nil); err != nil {
 		return c.fail(err)
 	}
 	return c.done("scope %s removed", name)

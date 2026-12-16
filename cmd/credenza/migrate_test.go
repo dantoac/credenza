@@ -134,7 +134,7 @@ func TestMigrateV2ToV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Version != 3 || d.Identity == nil || d.CA == nil {
+	if d.Version != store.DataVersion || d.Identity == nil || d.CA == nil {
 		t.Fatalf("data %+v: want version 3 with identity and CA", d)
 	}
 	s, ok := d.Secrets["example-app"]

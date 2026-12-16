@@ -114,21 +114,19 @@ func TestE2EBackendFlow(t *testing.T) {
 		"scope_prefix": "pool/", "scope_secrets": []string{"example-token"}, "host_prefix": "pool-",
 	})
 
-	if code, out := backend.do(t, "PUT", "/v1/scopes", map[string]any{"scopes": map[string]any{"pool/app": exampleScope}}); code != http.StatusOK {
-		t.Fatalf("PUT /v1/scopes: status %d, body %s", code, out)
+	scopes := map[string]any{"pool/app": exampleScope}
+	if code, out := backend.applySnapshot(t, scopes, []any{}); code != http.StatusOK {
+		t.Fatalf("PUT /v1/snapshot with pool/app: status %d, body %s", code, out)
 	}
 	// The scopes a client sets join its own mint list.
 	if mint, _ := s.clients(t)["worker-1"]["mint"].([]any); len(mint) != 1 || mint[0] != "pool/app" {
-		t.Fatalf("worker-1 mints %v after PUT /v1/scopes, want [pool/app]", mint)
+		t.Fatalf("worker-1 mints %v after PUT /v1/snapshot, want [pool/app]", mint)
 	}
-	code, out := backend.do(t, "PUT", "/v1/hosts", map[string]any{"hosts": []any{map[string]any{"name": "pool-1"}}})
-	var hosts struct {
-		Created map[string]string `json:"created"`
+	code, out := backend.applySnapshot(t, scopes, []any{map[string]any{"name": "pool-1"}})
+	if code != http.StatusOK || createdSecret(t, out, "pool-1") == "" {
+		t.Fatalf("PUT /v1/snapshot with pool-1: status %d", code)
 	}
-	if code != http.StatusOK || json.Unmarshal(out, &hosts) != nil || hosts.Created["pool-1"] == "" {
-		t.Fatalf("PUT /v1/hosts: status %d", code)
-	}
-	host := &apiClient{s: s, name: "pool-1", proxySecret: hosts.Created["pool-1"]}
+	host := &apiClient{s: s, name: "pool-1", proxySecret: createdSecret(t, out, "pool-1")}
 
 	code, out = backend.do(t, "POST", "/v1/leases", map[string]any{"scope": "pool/app", "presenters": []string{"pool-1"}})
 	var lease struct {
@@ -173,8 +171,8 @@ func TestE2EBackendFlow(t *testing.T) {
 
 	// The backend drops the host: its connection closes and its proxy
 	// secret no longer opens a tunnel.
-	if code, out := backend.do(t, "PUT", "/v1/hosts", map[string]any{"hosts": []any{}}); code != http.StatusOK {
-		t.Fatalf("PUT /v1/hosts without pool-1: status %d, body %s", code, out)
+	if code, out := backend.applySnapshot(t, scopes, []any{}); code != http.StatusOK {
+		t.Fatalf("PUT /v1/snapshot without pool-1: status %d, body %s", code, out)
 	}
 	tunnel.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := tr.ReadByte(); err == nil || isTimeout(err) {

@@ -49,15 +49,15 @@ func TestNoValueInAuditOrErrors(t *testing.T) {
 	keep(err)
 	_, err = e.svc.Mint(as("laptop"), MintRequest{Scope: "shared"})
 	keep(err)
-	created, err := e.svc.SetHosts(as("backend"), []HostSpec{{Name: "pool-1"}, {Name: "pool-2"}})
+	created, err := setHosts(e, as("backend"), []HostSpec{{Name: "pool-1"}, {Name: "pool-2"}})
 	keep(err)
 	for _, s := range created {
 		values = append(values, s)
 	}
-	rekeyed, err := e.svc.RekeyHost(as("backend"), "pool-1")
+	rekeyed, err := e.svc.RekeyHost(as("backend"), "pool-1", precondition(e, as("backend")))
 	keep(err)
 	values = append(values, rekeyed)
-	_, err = e.svc.SetHosts(as("backend"), []HostSpec{{Name: "pool-1"}})
+	_, err = setHosts(e, as("backend"), []HostSpec{{Name: "pool-1"}})
 	keep(err)
 	fp, err := e.svc.Enroll(newKey(t), netip.MustParseAddr("192.0.2.30"))
 	keep(err)

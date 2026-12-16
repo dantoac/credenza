@@ -203,7 +203,9 @@ func baseData(t *testing.T) *store.Data {
 	t.Helper()
 	bind := policy.Binding{Hosts: []string{"api.example.com"}, Header: "Authorization"}
 	return &store.Data{
-		Version: 3,
+		Version:    4,
+		Generation: 1,
+		Writers:    map[string]store.Writer{"backend": {Epoch: 1}, "laptop": {Epoch: 1}, "worker-1": {Epoch: 1}},
 		Secrets: map[string]store.Secret{
 			"example-token": {Value: "canary-1", Binding: bind},
 			"other-token":   {Value: "canary-2", Binding: bind},
