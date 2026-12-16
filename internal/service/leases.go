@@ -4,10 +4,14 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"time"
 
@@ -23,11 +27,45 @@ const MaxMintEnvs = 3
 
 // MintRequest asks for a lease on Scope (empty: the client's
 // DefaultScope), narrowed to the grants of Envs when not empty, for the
-// clients in Presenters (empty: the minting client itself).
+// clients in Presenters (empty: the minting client itself). OperationID,
+// when not empty, is 32 lowercase hex digits that make the mint
+// idempotent (see Mint).
 type MintRequest struct {
-	Scope      string
-	Envs       []string
-	Presenters []string
+	Scope       string
+	Envs        []string
+	Presenters  []string
+	OperationID string
+}
+
+var operationID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// mintBody is the canonical form of a mint request, the one an operation
+// id is bound to: the scope after the default is resolved, the env names
+// sorted and the presenters as presentersFor returns them (sorted, and
+// [owner] for a Self lease however it was asked).
+func mintBody(scope string, envs, presenters []string) string {
+	envs = slices.Clone(envs)
+	slices.Sort(envs)
+	raw, _ := json.Marshal(struct {
+		Scope      string   `json:"scope"`
+		Envs       []string `json:"envs"`
+		Presenters []string `json:"presenters"`
+	}{scope, envs, presenters})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// mintPayload is what a replay of an operation id hands out again
+// besides the lease's live tokens.
+type mintPayload struct {
+	secrets           map[string]SecretMeta
+	unset, localLogin []string
+}
+
+// opKeep is how long the record of an operation id lasts after its mint:
+// as long as the longest lease may live.
+func (s *Service) opKeep() time.Duration {
+	return max(s.maxSession(), s.maxSelf())
 }
 
 // MintResult is a minted lease: its id, the earliest expiry of its
@@ -96,6 +134,20 @@ func (s *Service) needsLogin(d *store.Data, grants []policy.Grant) (string, erro
 // one allow per grant, with the lease id, after the registry insert, and
 // a failed write revokes the lease. The result describes the secret of
 // each env (SecretMeta).
+//
+// With an OperationID the mint is idempotent for p (token.BeginOp): the
+// same id with the same canonical request (mintBody) hands out the lease
+// it minted again, with its live tokens, while it lives (an allow with
+// reason "replay"); with another request it is an "operation" conflict;
+// after the lease was revoked or ran out it is ErrNotFound (a deny
+// "gone"), never a dead token. Concurrent mints of one id mint once. The
+// record is written only once the mint is checked and audited, and lasts
+// as long as the longest lease may (opKeep); a restart forgets it.
+//
+// The registry insert and the check against the published store happen
+// while the mint holds the registry (token.Registry.HoldMints), so a
+// change that keeps or removes scopes by their leases sees the lease or
+// is seen by the check.
 func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	ev := audit.Event{Event: "mint", Actor: p.Name, Scope: r.Scope}
 	d := s.State.View()
@@ -116,6 +168,9 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	}
 	if err := checkEnvs(r.Envs); err != nil {
 		return MintResult{}, err
+	}
+	if r.OperationID != "" && !operationID.MatchString(r.OperationID) {
+		return MintResult{}, usage("operation_id must be 32 lowercase hex digits")
 	}
 	sc, ok := d.Scopes[name]
 	if !ok || !slices.Contains(c.Mint, name) {
@@ -141,21 +196,63 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	if err := s.checkHosts(grants); err != nil {
 		return MintResult{}, err
 	}
+	if r.OperationID == "" {
+		return s.mintNew(ev, p, name, sc, grants, bindings, metas, presenters, self, "")
+	}
+	replay, err := s.Tokens.BeginOp(p.Name, r.OperationID, mintBody(name, r.Envs, presenters))
+	switch {
+	case errors.Is(err, token.ErrOpConflict):
+		return MintResult{}, s.refused(ev, denyConflict("operation", "operation id %s was used with another request", r.OperationID))
+	case errors.Is(err, token.ErrOpGone):
+		return MintResult{}, s.gone(ev, "gone", "the lease of operation id %s has ended; mint under a new operation id", r.OperationID)
+	case errors.Is(err, token.ErrFull):
+		return MintResult{}, conflict("%v", err)
+	case err != nil:
+		return MintResult{}, err
+	case replay != nil:
+		return s.replayMint(ev, replay)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			s.Tokens.AbortOp(p.Name, r.OperationID)
+		}
+	}()
+	res, err := s.mintNew(ev, p, name, sc, grants, bindings, metas, presenters, self, r.OperationID)
+	if err != nil {
+		return MintResult{}, err
+	}
+	s.Tokens.CommitOp(p.Name, r.OperationID, res.Lease, s.opKeep(),
+		mintPayload{secrets: res.Secrets, unset: res.Unset, localLogin: res.LocalLogin})
+	committed = true
+	return res, nil
+}
+
+// mintNew is the second half of Mint: the registry insert, the check
+// against the published store and the audit allows.
+func (s *Service) mintNew(ev audit.Event, p Principal, name string, sc policy.Scope, grants []policy.Grant, bindings map[string]policy.Binding, metas map[string]SecretMeta, presenters []string, self bool, op string) (MintResult, error) {
+	release := s.Tokens.HoldMints()
 	id, exp, issued, err := s.Tokens.Mint(token.MintSpec{
 		Owner: p.Name, Scope: name, Presenters: presenters,
 		Grants: grants, Bindings: bindings, Self: self, SelfTTL: s.maxSelf(),
+		OperationID: op, ScopeHash: store.ScopeHash(sc),
 	})
 	if errors.Is(err, token.ErrFull) {
+		release()
 		return MintResult{}, conflict("%v", err)
 	}
 	if err != nil {
+		release()
 		return MintResult{}, err
 	}
 	// A change saved since the view was read (a client, presenter, scope
 	// or secret binding changed or removed) revoked its leases before this
 	// one existed: check again against the view now, which a later change
-	// cannot miss, since it revokes after it publishes.
-	if err := recheckMint(s.State.View(), p, name, sc, grants, bindings, metas, presenters, self); err != nil {
+	// cannot miss, since it revokes after it publishes. A change that
+	// keeps or removes scopes by their leases waits for release.
+	err = recheckMint(s.State.View(), p, name, sc, grants, bindings, metas, presenters, self)
+	release()
+	if err != nil {
 		s.Tokens.Revoke(id, p.Name)
 		return MintResult{}, s.refused(ev, err)
 	}
@@ -174,14 +271,32 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	return res, nil
 }
 
+// replayMint hands out again the live lease of an operation id and writes
+// an allow with reason "replay"; a failed write hands out nothing.
+func (s *Service) replayMint(ev audit.Event, replay *token.OpReplay) (MintResult, error) {
+	ev.Lease, ev.Decision, ev.Reason = replay.Lease, "allow", "replay"
+	if err := s.Audit.Write(ev); err != nil {
+		return MintResult{}, err
+	}
+	pl, _ := replay.Payload.(mintPayload)
+	return MintResult{
+		Lease: replay.Lease, Expires: replay.Expires, Tokens: replay.Tokens,
+		Secrets: maps.Clone(pl.secrets), Unset: slices.Clone(pl.unset), LocalLogin: slices.Clone(pl.localLogin),
+	}, nil
+}
+
 // Renew extends the lease of p: it re-reads the scope, applies its grants
 // to the live tokens and moves their expiry (token.Registry.Renew). A
 // lease p does not own is ErrNotFound, like an unknown one, so a client
 // cannot probe lease ids. When p lost the mint permission or the scope,
 // or a presenter no longer exists, lost proxy or no longer accepts p, the
-// lease is revoked and the renew refused. A Self lease cannot be
-// renewed (ErrConflict); a lease at its max session is revoked
-// (ErrNotFound).
+// lease is revoked and the renew refused. A scope whose content hash is
+// not the one the lease was minted from is a "revision" conflict that
+// also revokes the lease: a revision in use never changes under it. A
+// Self lease cannot be renewed (ErrConflict); a lease at its max session
+// is revoked (ErrNotFound). The store is read and the lease extended
+// while the renew holds the registry (token.Registry.HoldMints), so no
+// change of the scope lands between the check and the renew.
 func (s *Service) Renew(p Principal, lease string) (time.Time, error) {
 	ev := audit.Event{Event: "renew", Actor: p.Name, Lease: lease}
 	leases := s.Tokens.Leases(p.Name)
@@ -190,6 +305,13 @@ func (s *Service) Renew(p Principal, lease string) (time.Time, error) {
 		return time.Time{}, s.gone(ev, "gone", "lease %q", lease)
 	}
 	ev.Scope = leases[i].Scope
+	// The CA check may issue a leaf: it runs before the registry is held.
+	if sc, ok := s.State.View().Scopes[ev.Scope]; ok {
+		if err := s.checkHosts(sc.Grants); err != nil {
+			return time.Time{}, err
+		}
+	}
+	release := s.Tokens.HoldMints()
 	d := s.State.View()
 	c, err := caller(d, p, client.Mint)
 	if err == nil {
@@ -202,15 +324,19 @@ func (s *Service) Renew(p Principal, lease string) (time.Time, error) {
 	if err == nil && !slices.Equal(leases[i].Presenters, []string{p.Name}) {
 		err = checkPresenters(d, p.Name, leases[i].Presenters)
 	}
+	if err == nil && store.ScopeHash(d.Scopes[ev.Scope]) != leases[i].ScopeHash {
+		err = denyConflict("revision", "scope %q changed since the lease was minted; mint a new lease", ev.Scope)
+	}
 	if err != nil {
+		release()
 		s.Tokens.Revoke(lease, p.Name)
 		return time.Time{}, s.refused(ev, err)
 	}
+	// The content is the one minted, whose hosts the CA covered then and
+	// above; the CA only widens.
 	grants := d.Scopes[ev.Scope].Grants
-	if err := s.checkHosts(grants); err != nil {
-		return time.Time{}, err
-	}
 	exp, err := s.Tokens.Renew(lease, p.Name, grants, bindingsFor(d, grants), s.maxSession())
+	release()
 	switch {
 	case errors.Is(err, token.ErrSelfLease):
 		return time.Time{}, conflict("%v", err)

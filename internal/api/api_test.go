@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1797,4 +1799,133 @@ func TestCAMetadataRejectsExtraOrMissingPEM(t *testing.T) {
 			}
 		})
 	}
+}
+
+const exampleOp = "0123456789abcdef0123456789abcdef"
+
+// writerLease approves worker-1 as a writer, stores pool/r000001 and the
+// host pool-1 through a snapshot, and mints a lease of it for pool-1
+// under exampleOp. It returns the writer's key and the mint answer.
+func writerLease(t *testing.T, e *testEnv) (ed25519.PrivateKey, []byte) {
+	t.Helper()
+	key := e.approve(t, "worker-1", writerSpec)
+	snap, _ := e.snapshot(t, key)
+	code, out := e.putSnapshot(t, key, snap, map[string]any{"pool/r000001": exampleScopeJSON},
+		[]any{map[string]any{"name": "pool-1", "from": []string{}}})
+	if code != http.StatusOK {
+		t.Fatalf("snapshot: %d %s", code, out)
+	}
+	code, out = e.do(t, key, "POST", "/v1/leases", map[string]any{
+		"scope": "pool/r000001", "presenters": []string{"pool-1"}, "operation_id": exampleOp,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("mint: %d %s", code, out)
+	}
+	return key, out
+}
+
+func TestMintOperationIDOverAPI(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key, first := writerLease(t, e)
+	var a, b struct {
+		Lease  string           `json:"lease"`
+		Tokens []map[string]any `json:"tokens"`
+	}
+	if err := json.Unmarshal(first, &a); err != nil {
+		t.Fatal(err)
+	}
+	code, out := e.do(t, key, "POST", "/v1/leases", map[string]any{
+		"presenters": []string{"pool-1", "pool-1"}, "scope": "pool/r000001", "operation_id": exampleOp,
+	})
+	if code != http.StatusOK || json.Unmarshal(out, &b) != nil || b.Lease != a.Lease || !reflect.DeepEqual(a.Tokens, b.Tokens) {
+		t.Fatalf("replay: %d %s, want lease %s again", code, out, a.Lease)
+	}
+	code, out = e.do(t, key, "POST", "/v1/leases", map[string]any{
+		"scope": "pool/r000001", "presenters": []string{"pool-1"}, "envs": []string{"EXAMPLE_TOKEN"}, "operation_id": exampleOp,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("same id, other body: %d %s, want 409", code, out)
+	}
+	code, out = e.do(t, key, "POST", "/v1/leases", map[string]any{"scope": "pool/r000001", "operation_id": "not-hex"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("bad operation id: %d %s, want 400", code, out)
+	}
+	if code, out = e.do(t, key, "DELETE", "/v1/leases/"+a.Lease, nil); code != http.StatusNoContent {
+		t.Fatalf("revoke: %d %s", code, out)
+	}
+	code, out = e.do(t, key, "POST", "/v1/leases", map[string]any{
+		"scope": "pool/r000001", "presenters": []string{"pool-1"}, "operation_id": exampleOp,
+	})
+	if code != http.StatusNotFound || strings.Contains(string(out), "crz_") {
+		t.Fatalf("replay after revoke: %d %s, want 404 without a token", code, out)
+	}
+}
+
+func TestLeaseListingExposesOperationID(t *testing.T) {
+	e := newTestEnv(t, nil)
+	before := time.Now().Add(-time.Second)
+	key, first := writerLease(t, e)
+	code, out := e.do(t, key, "GET", "/v1/leases", nil)
+	var list []struct {
+		Lease       string    `json:"lease"`
+		OperationID string    `json:"operation_id"`
+		CreatedAt   time.Time `json:"created_at"`
+	}
+	if code != http.StatusOK || json.Unmarshal(out, &list) != nil || len(list) != 1 {
+		t.Fatalf("leases: %d %s", code, out)
+	}
+	if !strings.Contains(string(first), list[0].Lease) || list[0].OperationID != exampleOp ||
+		list[0].CreatedAt.Before(before) || list[0].CreatedAt.After(time.Now()) {
+		t.Fatalf("lease %+v, want the operation id and the mint time", list[0])
+	}
+	// A lease minted without an id lists none.
+	if code, out = e.do(t, key, "POST", "/v1/leases", map[string]any{"scope": "pool/r000001", "presenters": []string{"pool-1"}}); code != http.StatusOK {
+		t.Fatalf("mint: %d %s", code, out)
+	}
+	if _, out = e.do(t, key, "GET", "/v1/leases", nil); strings.Count(string(out), `"operation_id"`) != 1 || strings.Count(string(out), `"created_at"`) != 2 {
+		t.Fatalf("leases %s, want one operation id and two creation times", out)
+	}
+}
+
+// TestOldRevisionRenewSurvivesNewRevisionAgainstRealCredenza: through the
+// network API, a writer replaces revision r000001 by r000002 while a lease
+// of r000001 lives. The old revision is retained and its lease renews;
+// once the lease ends, the next write drops it.
+func TestOldRevisionRenewSurvivesNewRevisionAgainstRealCredenza(t *testing.T) {
+	e := newTestEnv(t, nil)
+	key, first := writerLease(t, e)
+	var lease struct {
+		Lease string `json:"lease"`
+	}
+	if err := json.Unmarshal(first, &lease); err != nil {
+		t.Fatal(err)
+	}
+	hosts := []any{map[string]any{"name": "pool-1", "from": []string{}}}
+	snap, _ := e.snapshot(t, key)
+	code, out := e.putSnapshot(t, key, snap, map[string]any{"pool/r000002": exampleScopeJSON}, hosts)
+	var res applyJSON
+	if code != http.StatusOK || json.Unmarshal(out, &res) != nil || !slices.Equal(res.Retained, []string{"pool/r000001"}) {
+		t.Fatalf("new revision: %d %s, want r000001 retained", code, out)
+	}
+	if code, out = e.do(t, key, "POST", "/v1/leases/"+lease.Lease+"/renew", nil); code != http.StatusOK {
+		t.Fatalf("renew of the old revision: %d %s", code, out)
+	}
+	snap, _ = e.snapshot(t, key)
+	if _, ok := snap.Scopes["pool/r000001"]; !ok {
+		t.Fatal("the retained revision is missing from the snapshot")
+	}
+	if code, out = e.do(t, key, "DELETE", "/v1/leases/"+lease.Lease, nil); code != http.StatusNoContent {
+		t.Fatalf("revoke: %d %s", code, out)
+	}
+	code, out = e.putSnapshot(t, key, snap, map[string]any{"pool/r000002": exampleScopeJSON}, hosts)
+	if code != http.StatusOK || json.Unmarshal(out, &res) != nil || len(res.Retained) != 0 {
+		t.Fatalf("write after the lease ended: %d %s", code, out)
+	}
+	if snap, _ = e.snapshot(t, key); len(snap.Scopes) != 1 {
+		t.Fatalf("scopes %v, want only r000002", mapsKeys(snap.Scopes))
+	}
+}
+
+func mapsKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
 }

@@ -198,6 +198,9 @@ func (s *Service) Snapshot(p Principal) (Snapshot, error) {
 // audit write failed, the result is Committed and comes with the error:
 // the created secrets are in force and are not shown again.
 func (s *Service) ApplySnapshot(p Principal, r SnapshotRequest) (SnapshotResult, error) {
+	// No mint lands between the read of the leased scopes and the
+	// published change (token.Registry.Freeze).
+	defer s.Tokens.Freeze()()
 	ev := audit.Event{Event: "scope", Actor: p.Name}
 	var res SnapshotResult
 	var affected, removed, moved []string

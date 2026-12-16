@@ -497,7 +497,8 @@ func (c *cli) scopeName(cmd *command) (string, int, bool) {
 
 // breakGlassQuery is the query that lets the owner change a scope under a
 // client's scope prefix, a revision without live leases; "" when on is
-// false. See docs/spec.md.
+// false. See docs/spec.md. No flag changes or removes a scope with a live
+// lease: serve answers 409 with the reason, which the command prints.
 func breakGlassQuery(on bool) string {
 	if on {
 		return "?break_glass=1"
@@ -511,7 +512,7 @@ const maxScope = 256 << 10
 
 func (c *cli) scopeSet(args []string) int {
 	cmd := newCommand("scope set", "credenza scope set [-dir <dir>] [-break-glass] <name> < scope.json")
-	breakGlass := cmd.fs.Bool("break-glass", false, "change a scope under a client's scope prefix")
+	breakGlass := cmd.fs.Bool("break-glass", false, "change a scope under a client's scope prefix (never one with live leases)")
 	if code, ok := c.parse(cmd, args, 1); !ok {
 		return code
 	}
@@ -537,7 +538,7 @@ func (c *cli) scopeSet(args []string) int {
 
 func (c *cli) scopeRm(args []string) int {
 	cmd := newCommand("scope rm", "credenza scope rm [-dir <dir>] [-break-glass] <name>")
-	breakGlass := cmd.fs.Bool("break-glass", false, "remove a scope under a client's scope prefix")
+	breakGlass := cmd.fs.Bool("break-glass", false, "remove a scope under a client's scope prefix (never one with live leases)")
 	if code, ok := c.parse(cmd, args, 1); !ok {
 		return code
 	}

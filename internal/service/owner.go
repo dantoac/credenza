@@ -232,12 +232,14 @@ func (s *Service) SecretList(p Principal) []SecretInfo {
 }
 
 // ScopePut adds or replaces the scope name. A scope that does not fit
-// its secrets' bindings is ErrUsage. Replacing a scope with different
-// content revokes every lease minted from it, Self leases included; the
-// audit reason of a replace is "revoked=<n>". A name under a client's
-// scope prefix is managed by that client through ApplySnapshot: the owner
-// changes it only with ScopePutBreakGlass, and a "managed" deny is
-// returned here.
+// its secrets' bindings is ErrUsage. A scope with a live lease is a
+// revision in use: replacing it with different content is a "leased"
+// conflict (refuseLeased), and the same content is no change. Replacing
+// a scope without live leases revokes the leases left of it (expired
+// ones), Self leases included; the audit reason of a replace is
+// "revoked=<n>". A name under a client's scope prefix is managed by that
+// client through ApplySnapshot: the owner changes it only with
+// ScopePutBreakGlass, and a "managed" deny is returned here.
 func (s *Service) ScopePut(p Principal, name string, sc policy.Scope) error {
 	return s.scopePut(p, name, sc, false)
 }
@@ -255,6 +257,8 @@ func (s *Service) scopePut(p Principal, name string, sc policy.Scope, breakGlass
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
+	// No mint lands between the lease check and the published change.
+	defer s.Tokens.Freeze()()
 	ev := audit.Event{Event: "scope", Actor: p.Name, Scope: name}
 	var existed, changed, managed bool
 	_, err := s.change(&ev, func(d *store.Data) error {
@@ -265,8 +269,13 @@ func (s *Service) scopePut(p Principal, name string, sc policy.Scope, breakGlass
 		var old policy.Scope
 		old, existed = d.Scopes[name]
 		changed = existed && !reflect.DeepEqual(old, checked)
-		if managed, err = s.checkManaged(d, name, breakGlass, changed); err != nil {
+		if managed, err = checkManaged(d, name, breakGlass); err != nil {
 			return err
+		}
+		if changed {
+			if err := s.refuseLeased(d, name); err != nil {
+				return err
+			}
 		}
 		d.Scopes[name] = checked
 		return nil
@@ -286,11 +295,9 @@ func (s *Service) scopePut(p Principal, name string, sc policy.Scope, breakGlass
 }
 
 // checkManaged refuses an owner change to the scope name when a client's
-// scope prefix holds it: without breakGlass a "managed" deny, and with it
-// a "leased" conflict when the change touches a scope with a live lease
-// (touches is false for a put of the same content). It reports whether
-// the scope is managed.
-func (s *Service) checkManaged(d *store.Data, name string, breakGlass, touches bool) (bool, error) {
+// scope prefix holds it and breakGlass is false (a "managed" deny). It
+// reports whether the scope is managed.
+func checkManaged(d *store.Data, name string, breakGlass bool) (bool, error) {
 	by := managedBy(d, name)
 	if by == "" {
 		return false, nil
@@ -298,15 +305,25 @@ func (s *Service) checkManaged(d *store.Data, name string, breakGlass, touches b
 	if !breakGlass {
 		return true, deny("managed", "scope %q is under the scope prefix of client %q; changing it needs break-glass", name, by)
 	}
-	if touches && s.leasedScopes(d)[name] {
-		return true, denyConflict("leased", "scope %q has live leases; break-glass cannot change or remove it", name)
-	}
 	return true, nil
 }
 
+// refuseLeased returns a "leased" conflict when the scope name holds a
+// live lease: a revision in use is neither changed nor removed, by the
+// owner or with break-glass. Call it inside a change, holding
+// token.Registry.Freeze.
+func (s *Service) refuseLeased(d *store.Data, name string) error {
+	if !s.leasedScopes(d)[name] {
+		return nil
+	}
+	return denyConflict("leased", "scope %q has live leases; it cannot change or be removed until they end "+
+		"(or the scope is taken from the clients that mint it); publish the change under a new name", name)
+}
+
 // ScopeRemove deletes the scope name, drops it from every client's Mint
-// and DefaultScope and revokes every lease minted from it, Self leases
-// included; the audit reason is "revoked=<n>". A name under a client's
+// and DefaultScope and revokes the leases left of it (expired ones), Self
+// leases included; the audit reason is "revoked=<n>". A scope with a live
+// lease is a "leased" conflict, as for ScopePut. A name under a client's
 // scope prefix needs ScopeRemoveBreakGlass, as for ScopePut.
 func (s *Service) ScopeRemove(p Principal, name string) error {
 	return s.scopeRemove(p, name, false)
@@ -323,6 +340,7 @@ func (s *Service) scopeRemove(p Principal, name string, breakGlass bool) error {
 	if err := ownerOnly(p); err != nil {
 		return err
 	}
+	defer s.Tokens.Freeze()()
 	ev := audit.Event{Event: "scope", Actor: p.Name, Scope: name}
 	var managed bool
 	_, err := s.change(&ev, func(d *store.Data) error {
@@ -330,7 +348,10 @@ func (s *Service) scopeRemove(p Principal, name string, breakGlass bool) error {
 			return notFound("scope %q", name)
 		}
 		var err error
-		if managed, err = s.checkManaged(d, name, breakGlass, true); err != nil {
+		if managed, err = checkManaged(d, name, breakGlass); err != nil {
+			return err
+		}
+		if err := s.refuseLeased(d, name); err != nil {
 			return err
 		}
 		removeScopes(d, func(n string) bool { return n == name })
