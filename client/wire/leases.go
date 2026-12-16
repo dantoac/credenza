@@ -6,6 +6,7 @@ package wire
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
@@ -47,6 +48,11 @@ func (t Token) String() string { return fmt.Sprintf("token(env=%s type=%s)", t.E
 // GoString is String, for %#v.
 func (t Token) GoString() string { return t.String() }
 
+// LogValue is String, so a slog handler, the JSON one included, shows no
+// value. slog does not ask the elements of a slice: log a Token or a
+// Lease, not a slice of tokens.
+func (t Token) LogValue() slog.Value { return slog.StringValue(t.String()) }
+
 // Lease is the answer of POST /v1/leases.
 type Lease struct {
 	ID         string    `json:"lease"`
@@ -54,6 +60,20 @@ type Lease struct {
 	Tokens     []Token   `json:"tokens"`
 	Unset      []string  `json:"unset"`
 	LocalLogin []string  `json:"local_login"`
+}
+
+// LogValue names the lease, its expiry and the variables its tokens fill,
+// never a token value (see Token.LogValue).
+func (l Lease) LogValue() slog.Value {
+	envs := make([]string, len(l.Tokens))
+	for i, t := range l.Tokens {
+		envs[i] = t.Env
+	}
+	return slog.GroupValue(
+		slog.String("lease", l.ID),
+		slog.Time("expires", l.Expires),
+		slog.Any("envs", envs),
+	)
 }
 
 // LeaseInfo describes one live lease of the client. OperationID is empty

@@ -709,6 +709,39 @@ Check: `credenza version` prints the new version; the pane shows
 `credenza: serving proxy on ...`. A restart invalidates every token:
 upgrade when no agent runs, or start them again after.
 
+### Upgrade to data version 4
+
+A credenza with data version 4 migrates a version 3 store when it opens
+it and saves it as version 4 at the next change. There is no way back:
+a credenza that reads only version 3 refuses the new store.
+
+1. Before the upgrade, make an off-host backup (R13). A version 3 store
+   whose clients have overlapping scope or host prefixes is refused
+   before anything is written; fix the prefixes with the old binary
+   first.
+2. Upgrade as in steps 1 to 4 above.
+3. List the writer clients, the ones with `scopes` and `hosts` in
+   `PERMS`: `sudo -iu credenza credenza client list`. The migration marks
+   each of them for reauthorization. Until then a writer can read
+   snapshots, mint and renew, but every `PUT /v1/snapshot` and host
+   rekey it sends is refused with 403 and the audit reason `fenced`.
+4. For each writer, once: enroll it again, with a new key, from the
+   machine it runs on (`credenza enroll -force <url>` as in R10, or the
+   same call of the client library), then on the Pi run `credenza client rekey <name>
+   <fingerprint>` with the fingerprint it printed, comparing the keys as
+   for `client approve`. The rekey replaces the key and raises the
+   writer epoch.
+5. The writer reads a new snapshot before its next write: plans made
+   before the rekey carry the old epoch and stay fenced.
+
+Check: the audit log has one `client` line per writer with reason
+`break-glass epoch=<n>`, and the writer's next snapshot write succeeds.
+Clients without `scopes` and `hosts` need nothing. Restoring one of
+`serve`'s own copies, `backup/store-*.enc` (R17), marks the writers the
+same way and needs the same rekeys. A copy of `store.enc` itself (R13)
+carries no mark: after restoring one, rekey each writer the same way
+anyway, so no plan from before the restore keeps its authority.
+
 ### Migrate from credenza 2
 
 The only way from a credenza 2 store to credenza 3 is `credenza

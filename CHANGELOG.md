@@ -1,5 +1,115 @@
 # Changelog
 
+## Unreleased
+
+A program that manages scopes and host clients now reads them in one
+snapshot and writes the whole desired set back in one change, guarded by
+a generation and by its writer key and epoch. The store moves to data
+version 4. See [docs/spec.md](docs/spec.md), "Snapshots and generation",
+"Idempotent mint", "Revisions in use" and "Public metadata", and, to
+upgrade, [docs/runbook.md](docs/runbook.md), R14, "Upgrade to data
+version 4".
+
+### Breaking
+
+- The store's data version is 4. A version 3 store is migrated when it
+  is opened and saved as version 4 at its next change; a credenza that
+  reads only version 3 refuses it, so there is no way back without a
+  backup. A version 3 store whose clients have overlapping scope or host
+  prefixes is refused before anything is written: fix the prefixes with
+  the previous binary first.
+- After the migration every writer client (one with `scopes` and
+  `hosts`) is refused snapshot writes and host rekeys (403, reason
+  `fenced`) until the owner reauthorizes it, once: enroll it again
+  (`credenza enroll -force`) and run `credenza client rekey <name>
+  <fingerprint>`. The same holds after restoring one of `serve`'s backup
+  copies.
+- `PUT /v1/scopes` and `PUT /v1/hosts` are gone (404). Use
+  `GET /v1/snapshot` and `PUT /v1/snapshot`.
+- `POST /v1/hosts/{name}/rekey` needs the precondition of a snapshot
+  write in its body: `generation`, `writer_id` and `writer_epoch`.
+- Every host in a snapshot needs `from`. A host without it, or with
+  `null`, is refused with 400; `[]` means any network.
+- `credenza scope set` and `credenza scope rm` refuse a scope with live
+  leases with 409 (`leased`), for every scope, not only those under a
+  client's prefix. They used to replace or remove it and revoke its
+  leases. Publish the change under a new name, or wait for the leases to
+  end.
+- `credenza scope set` and `credenza scope rm` on a scope under a
+  client's scope prefix need `-break-glass` (403, reason `managed`,
+  without it).
+- A renewal of a lease whose scope changed since the mint is refused
+  with 409 (reason `revision`) and the lease is revoked; mint a new one.
+- For programs built against earlier development versions of
+  `client/wire`:
+  - a `HostSpec` with a nil `From` is refused before it is sent; write
+    `[]string{}` for any network;
+  - `ApplySnapshot`, `RekeyHost`, `Snapshot` and `Self` return a
+    `*BadAnswerError` for answers they used to accept;
+  - an `APIError` literal without field names no longer compiles
+    (`APIError` has a new `Code` field);
+  - `SetScopes`, `SetHosts` and `HostsResult` are gone, with the routes
+    they called.
+
+### Added
+
+- Public Go packages for other programs. `client/wire` is the client of
+  the signed API: transport, server key pinning, `client.json`,
+  enrollment, `self`, the CA and its metadata, leases, secret metadata,
+  snapshots and the host rekey; it uses no internal type, and `credenza`
+  itself uses it. `client/codex` prepares a temporary Codex home behind a
+  credenza proxy, either sharing the user's Codex state, as `credenza
+  run` does, or isolated from it with a template configuration that must
+  store credentials in a file.
+- Enrollment follows the permissions: a client approved without `proxy`
+  gets no proxy secret, and one approved with it is refused if the
+  server sends none.
+- Snapshots: `GET /v1/snapshot` reads the scopes, host clients,
+  generation, writer id and writer epoch of a client from one view, with
+  a hash per scope; `PUT /v1/snapshot` applies the whole desired set in
+  one change only when the generation, writer id (the fingerprint of the
+  signing key) and writer epoch are the current ones. Its answer carries
+  the new generation, the scopes kept for their leases (`retained`) and
+  the proxy secret of each host created, once. A change saved whose
+  backup or audit write failed answers 200 with `warning`.
+- Writer fencing: a writer epoch per client, 1 at approval, raised by
+  `credenza client rekey`, which also replaces the key. A plan signed by
+  another key or carrying another epoch is refused (403, `fenced`).
+- Retired scopes: a scope with live leases that a snapshot leaves out is
+  kept for those leases only. They still renew; a new mint of it is
+  refused (403, `retired`). `scope set` on it, or naming it again in a
+  snapshot, clears the mark.
+- Stable 409 codes: a conflict answers `{"error": "...", "code": ...}`
+  with `generation` (read a new snapshot), `leased` (a scope with live
+  leases cannot change) or `foreign` (the host name belongs to another
+  client); `client/wire` exposes it as `APIError.Code`.
+- Idempotent mint: `POST /v1/leases` takes an optional `operation_id`
+  (32 lowercase hex digits). The same id with the same request returns
+  the same live lease (audit allow `replay`); with another request it is
+  409 (`operation`); after the lease ended it is 404 (`gone`).
+  `GET /v1/leases` shows `operation_id` and `created_at`.
+- Public metadata: `GET /v1/secrets` gives the assigned secrets' names,
+  hosts, header, deny paths, type, profile, public meta and refresh
+  routing, never a value; `GET /v1/ca/metadata` gives the credenza CA and
+  the proxy CA under their own labels, with `proxy_name` and their
+  generation.
+- Audit: `client` lines `add`, `rm` and `from` for each host a snapshot
+  created, removed or moved, each with its own diff; the reasons listed
+  above. See [docs/policy.md](docs/policy.md), "Reasons".
+- `client/wire` types that carry a proxy secret or a token
+  (`CreatedHost`, `SnapshotResult`, `RekeyResult`, `Token`, `Lease`)
+  have a `LogValue`, so `log/slog` never prints the secret. Log the
+  value itself, not a slice of them: `slog` does not ask the elements of
+  a slice.
+
+### Changed
+
+- The generation of a snapshot counts scopes, clients without their
+  proxy secrets, the public metadata of secrets, routing changes of a
+  profile and writer epochs. A secret's value, a refresh token, a proxy
+  secret or the CA does not move it.
+- Scope and host prefixes of different clients may not overlap.
+
 ## 3.0.0
 
 Not released yet. credenza 3 replaces the SSH channels, the policy file

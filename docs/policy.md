@@ -106,8 +106,8 @@ refuses a scope when:
 
 A broad rule such as `/` is accepted: the proxy applies the deny paths
 again on every request. Every rule host must also be inside the CA, or
-mint fails. Replacing or removing a scope revokes every lease minted from
-it; a secret a scope uses cannot be removed.
+mint fails. A scope with live leases cannot be replaced or removed (409,
+reason `leased`); a secret a scope uses cannot be removed.
 
 ## Path rules
 
@@ -218,13 +218,18 @@ backend's current ones (else 403, fenced: stop and ask the owner). The
 answer is `{"generation": 8, "retained": [], "created": [{"name":
 "worker-1", "proxy_secret": "..."}]}`. Scopes under `pool/` that the
 request leaves out are deleted and their leases revoked, except a scope
-with a live lease, which is kept and listed in `retained`; `"scopes": {}`
-deletes the rest. `pool/app` joins the backend's own mint list.
+with a live lease, which is kept, listed in `retained` and retired: its
+leases still renew, a new mint of it is refused; `"scopes": {}` deletes
+the rest. A request that changes the content of a scope with a live lease
+is refused (409, `"code": "leased"`); a stale generation is 409 with
+`"code": "generation"` and a host another client created is 409 with
+`"code": "foreign"`. `pool/app` joins the backend's own mint list.
 `worker-1` becomes a client with only `proxy` that accepts the backend's
-tokens, and its proxy secret is in `created` once; a host the request
-leaves out is removed. A lost answer is resolved by reading a new snapshot
-and by `POST /v1/hosts/worker-1/rekey` with the same precondition, never
-by resending the old write. A lease for `worker-1` is `POST /v1/leases`
+tokens (every host needs `from`; `[]` means any network), and its proxy
+secret is in `created` once; a host the request leaves out is removed.
+A lost answer is resolved by reading a new snapshot and by `POST
+/v1/hosts/worker-1/rekey` with the same precondition, never by resending
+the old write. A lease for `worker-1` is `POST /v1/leases`
 with `{"scope": "pool/app", "presenters": ["worker-1"]}`; each token lasts
 the grant's `ttl` and the backend renews it with `POST
 /v1/leases/<id>/renew`. The former `PUT /v1/scopes` and `PUT /v1/hosts`
@@ -390,19 +395,20 @@ asks without credentials, gets 401 and repeats with them.
 
 | Event | Reasons |
 |---|---|
-| `mint` | allow: one line per grant, with the lease; deny: `perm`, `scope`, `env`, `presenter`, `needs-login` |
-| `renew` | allow; deny: `gone` (no such lease), `max-session`, `perm`, `scope`, `presenter` |
+| `mint` | allow: one line per grant, with the lease; allow `replay` when an `operation_id` hands out its live lease again; deny: `perm`, `scope`, `env`, `presenter`, `needs-login`, `retired` (403, the scope stays only for the leases it has), `operation` (409, the `operation_id` was used with another request), `gone` (404, the lease of the `operation_id` has ended) |
+| `renew` | allow; deny: `gone` (no such lease), `max-session`, `perm`, `scope`, `presenter`, `revision` (409, the scope changed since the mint; the lease is revoked) |
 | `revoke` | allow |
 | `secret` | `add`, `replace revoked=<n>`, `rm revoked=<n>` |
-| `scope` | `revoked=<n>` on a replace or removal; deny: `perm`, `prefix`, `secret` |
-| `client` | `revoked=<n>` on `client set`; deny: `perm`, `prefix` |
+| `scope` | owner `scope set` or `scope rm`: `revoked=<n>` on a replace or removal, prefixed with `break-glass` for a scope under a client's scope prefix; `PUT /v1/snapshot`: `retained=<n> revoked=<n>`; deny: `perm`, `prefix`, `secret`, `fenced` (403, a writer whose key, id or epoch is not the current one, or that waits for `client rekey`), `managed` (403, an owner change under a client's scope prefix without break-glass), `generation` (409), `leased` (409, the change would alter or remove a scope with live leases), `foreign` (409, the plan names a host another client created) |
+| `client` | allow with no reason on `client approve`, `client rm` and a host rekey; `revoked=<n>` on `client set`; `break-glass epoch=<n>` on `client rekey`; one line per host a `PUT /v1/snapshot` changed, with its own diff: `add` (created), `rm` (removed), `from` (its `from` changed); deny: `perm`, `prefix`, `fenced`, `generation` (409) on `POST /v1/hosts/<name>/rekey` |
 | `ca` | allow with `host`, the domain `ca add-domain` added; `proxy-ca new`, `proxy-ca reissue` when `serve` makes the proxy CA; deny: `invalid-domain`, `unconstrained` |
 | `enroll` | `fp=<fingerprint>` with `addr`; deny: `source` (too many pending from one source), `full` (16 pending) |
 | `refresh` | allow: `trigger=<request\|background\|maintenance\|stale> rotated=<yes\|no> expires=<time>`, or `trigger=<t> rotated=<yes\|no> result=discarded` for a renewal that finished after its secret or profile was replaced (access token dropped, a rotated refresh token still saved); deny: `needs-login <code>`, `transient`, `rotate-write` |
 | `profile` | `add`, `replace revoked=<n>`, `rm` |
 
 A change of the store also carries `diff`, one line per change, never a
-value.
+value. A scope a snapshot kept only for its leases shows as
+`~ scope <name> retired=true`.
 
 ## Widening a rule from audit denials
 
@@ -412,10 +418,14 @@ sudo grep '"decision":"deny"' /srv/credenza/audit.log | tail -n 20
 
 For a `scope` denial, add its method and path to the matching rule, as
 narrowly as the request needs, and load the scope again with
-`credenza scope set`. The change revokes the scope's leases; new ones get
-the new rules. A `host` denial needs a new rule host, which must be a
-host of the secret: change the secret first (`secret add -replace`, with
-the value again) and check the CA covers it.
+`credenza scope set`. New leases get the new rules. While the scope has
+live leases the change is refused (409 `leased`): wait for them to end,
+or load the wider rules under a new scope name and give that name to
+the clients that mint it. A scope under a client's scope prefix is that
+client's to change; the owner needs `-break-glass`. A `host` denial
+needs a new rule host, which must be a host of the secret: change the
+secret first (`secret add -replace`, with the value again) and check the
+CA covers it.
 
 ## Notes for Claude Code
 
