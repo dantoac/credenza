@@ -54,7 +54,7 @@ func TestNoValueInAuditOrErrors(t *testing.T) {
 	for _, s := range created {
 		values = append(values, s)
 	}
-	rekeyed, err := e.svc.RekeyHost(as("backend"), "pool-1", precondition(e, as("backend")))
+	rekeyed, err := e.svc.RekeyHost(signed(e, "backend"), "pool-1", precondition(e, as("backend")))
 	keep(err)
 	values = append(values, rekeyed)
 	_, err = setHosts(e, as("backend"), []HostSpec{{Name: "pool-1"}})

@@ -244,3 +244,21 @@ func exampleProfile() policy.Profile {
 		Meta:     []string{"account_id"},
 	}
 }
+
+func TestDiffShowsRetired(t *testing.T) {
+	s, _, _ := newState(t)
+	if _, err := s.Apply(addScope("pool/a")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		fn   func(d *store.Data) error
+		want string
+	}{
+		{func(d *store.Data) error { d.Retired = map[string]bool{"pool/a": true}; return nil }, "~ scope pool/a retired=true"},
+		{func(d *store.Data) error { delete(d.Retired, "pool/a"); return nil }, "~ scope pool/a retired=null"},
+	} {
+		if diff, err := s.Apply(c.fn); err != nil || len(diff) != 1 || diff[0] != c.want {
+			t.Fatalf("diff %q, %v; want %q", diff, err, c.want)
+		}
+	}
+}

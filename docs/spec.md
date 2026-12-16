@@ -59,7 +59,7 @@ value, a refresh token or a real access token.
   `credenza client rekey <name> <fingerprint>` gives it a newly enrolled
   key and a new proxy secret, keeps its leases and closes its connections.
   It is also the break-glass of a snapshot writer: in the same audited
-  change the client's writer epoch rises by one (see "Snapshots and
+  change the client's writer epoch rises (see "Snapshots and
   generation"), so the old key and every plan made under the old epoch
   are refused.
 - A fingerprint is the first 10 bytes of the SHA-256 of the public key,
@@ -199,7 +199,8 @@ chooses, so that a mint whose answer was lost can be sent again.
 - The same id with the same request answers the same lease again, with
   its live tokens, while the lease lives. Mints of one id sent at the
   same time mint once. The audit log records an allow with reason
-  `replay`.
+  `replay`. A replay opens no lease, so it is answered also after the
+  scope was retired (see [Revisions in use](#revisions-in-use)).
 - The same id with another request is 409. After the lease was revoked
   or ran out the id is 404 (deny `gone`): a replay never answers a dead
   token. Mint under a new id.
@@ -223,6 +224,12 @@ change while a lease of it lives.
 - `PUT /v1/snapshot` keeps it when the desired set leaves it out and
   refuses other content under its name (see
   [Snapshots and generation](#snapshots-and-generation)).
+- A scope kept that way is *retired*: its leases renew as before, up to
+  `-max-session`, and no client opens a new lease on it (403, deny
+  `retired`), so it drains. The mark lasts until the scope is back in its
+  writer's desired set, the owner sets it with `credenza scope set`, or
+  the scope is removed. It is saved in the store, and the audit diff
+  shows it as `~ scope <name> retired=true`.
 - `credenza scope set` with other content and `credenza scope rm`,
   with or without `-break-glass`, answer 409 and change nothing. This is
   a deliberate change: before, a replace or remove revoked the leases.
@@ -352,7 +359,9 @@ A client with only `proxy` never reaches the API.
   `secrets`, `snapshot` (read and write) and the host rekey. Its
   signatures use no type of an internal package, and `credenza` itself
   uses it. The `secrets` and `ca/metadata` methods validate the answer and
-  fail closed, as described under "Public metadata".
+  fail closed, as described under "Public metadata"; so do the snapshot
+  methods and the host rekey, as described under "Snapshots and
+  generation".
 - The mint answer is `{"lease", "expires", "tokens", "unset",
   "local_login"}`; each token is `{"env", "token", "type"}` plus
   `"profile"` and `"meta"` for a renewable secret. Never a value.
@@ -424,17 +433,23 @@ host clients in step with its own desired state through one read and one
 compare-and-set write.
 
 - **Generation.** The store counts, in `generation`, the changes to what
-  a snapshot depends on: scopes, client records (without proxy secrets),
-  the public metadata of secrets (type, binding, profile name, meta) and
-  writer epochs. A change to a secret's value or refresh token, to a
-  profile, to a proxy secret or to the CA keeps it. Generation 0 means
-  the store never held a scope or a client; after the first commit it is
-  at least 1.
+  a snapshot depends on: scopes and which of them are retired, client
+  records (without proxy secrets), the public metadata of secrets (type,
+  binding, profile name, meta and `routing`, see "Public metadata") and
+  writer epochs. A change to a profile that changes the routing it gives
+  a secret (`agent_refresh`, `agent_refresh_path`, or the `token_url` of a
+  profile with both) moves it; any other change to a profile keeps it, as
+  does a change to a secret's value or refresh token, to a proxy secret or
+  to the CA. Generation 0 means the store never held a scope or a client;
+  after the first commit it is at least 1.
 - **Writer id and epoch.** The writer id is the fingerprint of the
   client's key. Its writer epoch starts at 1 at approval and rises by one
-  at each `client rekey` (break-glass), which also replaces the key.
-  Reading a new epoch gives no authority: a write must come from the key
-  the epoch belongs to.
+  at each `client rekey` (break-glass), which also replaces the key. A
+  rekey that reauthorizes a writer (see "Restored or upgraded store")
+  raises it at least to the current time in Unix milliseconds instead, so
+  it does not repeat an epoch used before the restore. Compare epochs for
+  equality; their steps mean nothing. Reading a new epoch gives no
+  authority: a write must come from the key the epoch belongs to.
 - `GET /v1/snapshot` answers, from one read of the store:
 
   ```
@@ -451,24 +466,44 @@ compare-and-set write.
   it cannot change. No member carries a proxy secret or a secret value.
 - `PUT /v1/snapshot` takes `{"generation", "writer_id", "writer_epoch",
   "scopes", "hosts": [{"name", "from"}], "plan_hash"}`. Every member is
-  required; empty `scopes` and `hosts` empty the sets. `plan_hash` is 64
+  required; empty `scopes` and `hosts` empty the sets. A host whose `from`
+  is absent or `null` is 400; `[]` means any network. `plan_hash` is 64
   lowercase hex digits naming the writer's plan. In one change the server
   checks that `writer_id` is the key that signed the request and the
   stored one, that `writer_epoch` is the current one, and that
   `generation` is the current one, then applies scopes and hosts as the
   whole desired sets. The answer is `{"generation", "retained",
   "created": [{"name", "proxy_secret"}], "warning"}`.
-- **Refusals.** Another generation is 409: read a new snapshot. Another
-  writer id or epoch is 403 (fenced): the writer stops and the owner
-  decides. Nothing is changed in either case and the audit log records a
-  deny with reason `generation` or `fenced`.
+- **Refusals.** Another writer id or epoch, or a `writer_id` that is not
+  the key that signed the request, is 403 (fenced): the writer stops and
+  the owner decides. A conflict is 409 with a stable `code` beside
+  `error`, `{"error": "...", "code": "generation"}`:
+
+  | `code` | Meaning | What the writer does |
+  |---|---|---|
+  | `generation` | the store moved on since the snapshot the write names | reads a new snapshot and plans again |
+  | `leased` | the write gives a scope with a live lease other content | publishes the change under a new name; reading again does not help |
+  | `foreign` | the write names a host client another principal created (one of `foreign_hosts`) | gives up that name; reading again does not help |
+
+  The owner's refusals for a live lease carry `leased` too. Any other 409
+  has no `code`. Nothing is changed in any of these cases and the audit
+  log records a deny whose reason is `fenced` or the code.
 - **Revisions in use.** A scope with a live lease is a revision in use.
-  Left out of the desired set it is kept and listed in `retained`; given
-  with other content it is 409. Publish a change under a new name; the
-  old revision goes once its last lease ends and a later write leaves it
-  out.
-- **Committed with warning.** When the change is saved but its backup or
-  audit write fails, the answer is still 200, with `warning`: the proxy
+  Left out of the desired set it is kept, listed in `retained` and retired
+  (see [Revisions in use](#revisions-in-use)); given with other content it
+  is 409. Publish a change under a new name; the old revision goes once
+  its last lease ends and a later write leaves it out. A retained scope
+  stays in the writer's mint list only if it was there: keeping a scope
+  for another client's lease does not let the writer mint it. `scopes` in
+  a later read still lists it, so a writer that wants it back sends a
+  write that names it.
+- **Audit.** A write is one `scope` event with the whole difference, which
+  is cut at 4096 bytes, and one `client` event for each host client it
+  created (reason `add`), removed (`rm`) or gave other networks (`from`),
+  with the difference of that client.
+- **Committed with warning.** When the change is saved but a step after
+  that fails (the sync of the store's directory, the backup copy or an
+  audit write), the answer is still 200, with `warning`: the proxy
   secrets in `created` are in force and are not shown again. A lost
   answer is resolved by reading a new snapshot, and by a rekey of each
   created host whose secret was not kept; resending the old write is
@@ -477,12 +512,34 @@ compare-and-set write.
   "writer_epoch"}` with the same checks and answers `{"proxy_secret",
   "generation"}`; a proxy secret is not part of a snapshot, so the
   generation stays.
-- **Restored store.** Every backup copy marks each writer for
-  reauthorization. A store restored from a backup serves reads but
-  refuses every snapshot write and host rekey (403) until the owner runs
-  `credenza client rekey` for that writer, which replaces its key and
-  raises its epoch: the restored generation and epoch give no authority by
-  themselves. A copy of the store made by other means carries no mark.
+- **Restored or upgraded store.** Every backup copy marks each writer for
+  reauthorization, and so does the migration of a version 3 store, which
+  cannot tell an upgrade from an old copy put back. A marked store serves
+  reads, mints, renewals and the proxy, but refuses every snapshot write
+  and host rekey (403) until the owner runs `credenza client rekey` for
+  that writer, which replaces its key and raises its epoch: the restored
+  generation and epoch give no authority by themselves. So after the
+  upgrade from a version 3 store each writer client needs, once, a new
+  enrollment (`credenza enroll -force`) and `credenza client rekey`. A
+  copy of the store made by other means, such as a copy of `store.enc`
+  itself, carries no mark.
+- **Client checks.** `client/wire` refuses with a `*BadAnswerError`:
+  - a snapshot without one of its members, with a host without `from`, a
+    scope without its hash or a hash without its scope, an invalid scope,
+    host or network, or any proxy secret;
+  - a write answer without `generation`, `retained` or `created`, with an
+    older generation than the plan's, with a retained name that is not a
+    scope name, or with a created host that is not in the plan, is named
+    twice or has no proxy secret of 43 base64url characters;
+  - a rekey answer without such a secret or at another generation.
+
+  After a refused write or rekey answer the change may be in force: read a
+  new snapshot, and rekey the hosts whose secret was not kept. A `warning`
+  is cleaned for printing, never refused. A plan with a host whose
+  networks are nil is refused before it is sent. The `code` of a 409 is
+  `APIError.Code`. The results and each created host hide their proxy
+  secrets from `fmt` and from `log/slog`; a slice of created hosts given
+  to a JSON `slog` handler does not.
 
 ## Client: `credenza run`
 
@@ -738,14 +795,16 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
 ## Store, backup and unlock
 
 - One encrypted file, `<dir>/store.enc`, magic `CRZS`, format version 1:
-  secrets, profiles, scopes, clients, the writer epochs, the snapshot
-  generation, the server's Ed25519 identity key, the credenza CA and the
-  proxy CA. AES-256-GCM with a key derived by PBKDF2-HMAC-SHA256 (600 000
-  iterations).
+  secrets, profiles, scopes and the marks of the retired ones, clients,
+  the writer epochs, the snapshot generation, the server's Ed25519
+  identity key, the credenza CA and the proxy CA. AES-256-GCM with a key
+  derived by PBKDF2-HMAC-SHA256 (600 000 iterations).
 - The data inside is version 4. A version 3 store is migrated when it is
   opened, and saved as version 4 at the next change: it starts at
   generation 1 (0 when empty) and every client with a key at writer epoch
-  1. A version 3 store whose clients have overlapping prefixes is refused
+  1, marked for reauthorization: each writer client needs `credenza client
+  rekey` before its next snapshot write (see "Snapshots and generation").
+  A version 3 store whose clients have overlapping prefixes is refused
   before anything is written (a preflight); fix the prefixes with the
   previous credenza, then upgrade. A credenza that reads only version 3
   refuses a version 4 store.

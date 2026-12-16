@@ -239,12 +239,12 @@ func TestSecretNeverLeaks(t *testing.T) {
 	}}}
 	snapshotDo(scopes, []any{})
 	backendDo("GET", "/v1/secrets", nil)
-	hostSecret := createdSecret(t, snapshotDo(scopes, []any{map[string]any{"name": "pool-1"}}), "pool-1")
+	hostSecret := createdSecret(t, snapshotDo(scopes, []any{map[string]any{"name": "pool-1", "from": []string{}}}), "pool-1")
 	if hostSecret == "" {
 		t.Fatal("PUT /v1/snapshot created no pool-1")
 	}
 	// A third read and write: the snapshot answers never carry it.
-	snapshotDo(scopes, []any{map[string]any{"name": "pool-1"}})
+	snapshotDo(scopes, []any{map[string]any{"name": "pool-1", "from": []string{}}})
 	var hostLease struct {
 		Lease  string `json:"lease"`
 		Tokens []struct {

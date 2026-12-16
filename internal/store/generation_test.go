@@ -6,6 +6,8 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -100,8 +102,10 @@ func TestMigrateVersion3SetsGenerationAndWriters(t *testing.T) {
 		t.Fatalf("generation %d of a migrated store with objects, want 1", got.Generation)
 	}
 	for _, name := range []string{"laptop", "writer-a", "writer-b"} {
-		if w := got.Writers[name]; w.Epoch != 1 || w.Reauth {
-			t.Fatalf("writer %s = %+v after migration, want epoch 1", name, w)
+		// An upgrade and a restored old copy look the same: no writer keeps
+		// its authority until the owner replaces its key.
+		if w := got.Writers[name]; w.Epoch != 1 || !w.Reauth {
+			t.Fatalf("writer %s = %+v after migration, want epoch 1 marked for reauthorization", name, w)
 		}
 	}
 
@@ -259,6 +263,9 @@ func TestDependencyHash(t *testing.T) {
 	if same(func(d *Data) { d.Writers["writer-a"] = Writer{Epoch: 2} }) {
 		t.Fatal("writer epochs are not in the dependency set")
 	}
+	if same(func(d *Data) { d.Retired = map[string]bool{"laptop-dev": true} }) {
+		t.Fatal("retired scopes are not in the dependency set")
+	}
 }
 
 // routedData is writerData with the stored profile example-profile, with
@@ -361,5 +368,64 @@ func TestSealWithBackupMarksWriters(t *testing.T) {
 	}
 	if d.Writers["writer-a"].Reauth {
 		t.Fatal("SealWithBackup changed its input")
+	}
+}
+
+func TestRetiredScopes(t *testing.T) {
+	d := writerData(func(a, b *client.Client) {})
+	d.Retired = map[string]bool{"laptop-dev": true}
+	blob, err := Seal(d, "right passphrase", MinIterations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(blob, "right passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Retired["laptop-dev"] {
+		t.Fatalf("retired scopes %v after a round trip, want laptop-dev", got.Retired)
+	}
+	c := d.Clone()
+	delete(c.Retired, "laptop-dev")
+	if !d.Retired["laptop-dev"] {
+		t.Fatal("a clone shares the retired scopes")
+	}
+	d.Retired["gone"] = true
+	if err := d.Validate(); err == nil || !strings.Contains(err.Error(), "gone") {
+		t.Fatalf("Validate of a retired scope that does not exist: %v, want an error", err)
+	}
+}
+
+// TestWriteFileDirSync: a directory sync that fails after the rename is
+// told apart from a file that was not replaced.
+func TestWriteFileDirSync(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.enc")
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	write := func(mode os.FileMode, content string) error {
+		t.Helper()
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		err := WriteFile(path, []byte(content))
+		if cerr := os.Chmod(dir, 0o700); cerr != nil {
+			t.Fatal(cerr)
+		}
+		return err
+	}
+	if err := write(0o700, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(0o500, "two"); err == nil || errors.Is(err, ErrNotSynced) {
+		t.Fatalf("WriteFile in a read-only directory: %v, want an error that is not ErrNotSynced", err)
+	}
+	if err := write(0o300, "three"); !errors.Is(err, ErrNotSynced) {
+		t.Fatalf("WriteFile with a failing directory sync: %v, want ErrNotSynced", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "three" {
+		t.Fatalf("file holds %q (%v), want three", got, err)
 	}
 }

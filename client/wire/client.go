@@ -40,11 +40,12 @@ const DefaultUnlockHint = "credenza serve"
 // maxResponse is the largest response body read.
 const maxResponse = 1 << 20
 
-// maxMessage and maxHint bound, in bytes, the server texts kept: an
-// error message and the unlock hint.
+// maxMessage, maxHint and maxCode bound, in bytes, the server texts kept:
+// an error message or a warning, the unlock hint and an error code.
 const (
 	maxMessage = 512
 	maxHint    = 256
+	maxCode    = 64
 )
 
 const (
@@ -56,13 +57,28 @@ const (
 // pinned at enrollment.
 var ErrServerKeyChanged = errors.New("server key changed")
 
+// Codes of a 409 answer to a snapshot write or a host rekey (APIError.Code).
+const (
+	// CodeGeneration: the store moved on since the snapshot the write
+	// names; read a new one and plan again.
+	CodeGeneration = "generation"
+	// CodeLeased: the plan changes a scope with a live lease. Reading again
+	// does not help; publish the change under a new name.
+	CodeLeased = "leased"
+	// CodeForeign: the plan names a host client another principal created.
+	// Reading again does not help; it is in Snapshot.ForeignHosts.
+	CodeForeign = "foreign"
+)
+
 // APIError is an error answer of the API. Message is the server's text
 // without its "credenza: " prefix; Pending is set for a key that waits
-// for the owner's approval.
+// for the owner's approval. Code is a stable word for a caller to act on,
+// one of the Code constants, or empty when the answer has none.
 type APIError struct {
 	Status  int
 	Message string
 	Pending bool
+	Code    string
 }
 
 func (e *APIError) Error() string {
@@ -261,10 +277,11 @@ func apiError(status int, raw []byte) error {
 	var body struct {
 		Error   string `json:"error"`
 		Pending bool   `json:"pending"`
+		Code    string `json:"code"`
 	}
 	json.Unmarshal(raw, &body)
 	msg := printable(strings.TrimPrefix(body.Error, "credenza: "), maxMessage)
-	return &APIError{Status: status, Message: msg, Pending: body.Pending}
+	return &APIError{Status: status, Message: msg, Pending: body.Pending, Code: printable(body.Code, maxCode)}
 }
 
 // printable makes a server text safe to print: white space becomes one

@@ -20,6 +20,14 @@ import (
 // is on disk and published; only the backup copy is missing.
 var ErrBackup = errors.New("change saved, but the backup failed")
 
+// Saved reports whether err, returned by Apply or ApplyGen, comes with a
+// change that is on disk and published although a step after the save
+// failed: the sync of the store's directory (store.ErrNotSynced) or the
+// backup copy (ErrBackup). Any other error means nothing changed.
+func Saved(err error) bool {
+	return errors.Is(err, store.ErrNotSynced) || errors.Is(err, ErrBackup)
+}
+
 // State is the live store of a running serve.
 type State struct {
 	path string
@@ -61,10 +69,10 @@ func (s *State) View() *store.Data {
 // change. Reading the disk, not the published view, keeps changes made
 // meanwhile by another credenza process, and a passphrase changed
 // meanwhile makes Apply fail instead of saving the store under the old
-// one. Nothing is published unless Save succeeds. A backup failure after
-// a successful Save returns the diff and an error wrapping ErrBackup; the
-// change stays published because it is already on disk. See ApplyGen for
-// the generation.
+// one. Nothing is published unless the store file is replaced. A failure
+// after that, of the directory sync or the backup, returns the diff and an
+// error Saved reports; the change is published because it is already on
+// disk. See ApplyGen for the generation.
 func (s *State) Apply(fn func(d *store.Data) error) (diff []string, err error) {
 	diff, _, err = s.ApplyGen(fn)
 	return diff, err
@@ -104,16 +112,19 @@ func (s *State) ApplyGen(fn func(d *store.Data) error) (diff []string, generatio
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := store.WriteFile(s.path, blob); err != nil {
-		return nil, 0, err
+	warn := store.WriteFile(s.path, blob)
+	if warn != nil && !errors.Is(warn, store.ErrNotSynced) {
+		return nil, 0, warn
 	}
-	berr := store.BackupBlob(backup, s.backupDir, s.keep, s.now())
+	if berr := store.BackupBlob(backup, s.backupDir, s.keep, s.now()); berr != nil {
+		berr = fmt.Errorf("%w: %w", ErrBackup, berr)
+		if warn != nil {
+			berr = fmt.Errorf("%w; %w", warn, berr)
+		}
+		warn = berr
+	}
 	s.view.Store(after)
-	diff = Diff(before, after)
-	if berr != nil {
-		return diff, after.Generation, fmt.Errorf("%w: %w", ErrBackup, berr)
-	}
-	return diff, after.Generation, nil
+	return Diff(before, after), after.Generation, warn
 }
 
 // loadDisk loads the store as it is on disk with serve's passphrase. The

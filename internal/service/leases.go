@@ -128,17 +128,19 @@ func (s *Service) needsLogin(d *store.Data, grants []policy.Grant) (string, erro
 // the presenters (ErrUsage), each presenter must exist, hold proxy and
 // accept p, and the lease follows the grants' TTL.
 // Every rule host must pass the CA. A grant whose renewable secret waits
-// for a new login refuses the mint with ErrConflict. Refusals are
-// written to the audit log as "mint" denies with reason "perm", "scope",
-// "env", "presenter" or "needs-login" (naming the secret); a mint writes
-// one allow per grant, with the lease id, after the registry insert, and
-// a failed write revokes the lease. The result describes the secret of
-// each env (SecretMeta).
+// for a new login refuses the mint with ErrConflict. A retired scope
+// (store.Data.Retired) takes no new lease. Refusals are written to the
+// audit log as "mint" denies with reason "perm", "scope", "env",
+// "presenter", "retired" or "needs-login" (naming the secret); a mint
+// writes one allow per grant, with the lease id, after the registry
+// insert, and a failed write revokes the lease. The result describes the
+// secret of each env (SecretMeta).
 //
 // With an OperationID the mint is idempotent for p (token.BeginOp): the
 // same id with the same canonical request (mintBody) hands out the lease
 // it minted again, with its live tokens, while it lives (an allow with
-// reason "replay"); with another request it is an "operation" conflict;
+// reason "replay"), also on a scope retired since, as it opens no lease;
+// with another request it is an "operation" conflict;
 // after the lease was revoked or ran out it is ErrNotFound (a deny
 // "gone"), never a dead token. Concurrent mints of one id mint once. The
 // record is written only once the mint is checked and audited, and lasts
@@ -228,9 +230,22 @@ func (s *Service) Mint(p Principal, r MintRequest) (MintResult, error) {
 	return res, nil
 }
 
-// mintNew is the second half of Mint: the registry insert, the check
-// against the published store and the audit allows.
+// refuseRetired refuses a new lease on the scope name when its writer
+// retired it (a "retired" deny).
+func refuseRetired(d *store.Data, name string) error {
+	if !d.Retired[name] {
+		return nil
+	}
+	return deny("retired", "scope %q is retired: it stays only for the leases it has", name)
+}
+
+// mintNew is the second half of Mint: the refusal of a retired scope, the
+// registry insert, the check against the published store and the audit
+// allows.
 func (s *Service) mintNew(ev audit.Event, p Principal, name string, sc policy.Scope, grants []policy.Grant, bindings map[string]policy.Binding, metas map[string]SecretMeta, presenters []string, self bool, op string) (MintResult, error) {
+	if err := refuseRetired(s.State.View(), name); err != nil {
+		return MintResult{}, s.refused(ev, err)
+	}
 	release := s.Tokens.HoldMints()
 	id, exp, issued, err := s.Tokens.Mint(token.MintSpec{
 		Owner: p.Name, Scope: name, Presenters: presenters,
@@ -292,7 +307,8 @@ func (s *Service) replayMint(ev audit.Event, replay *token.OpReplay) (MintResult
 // or a presenter no longer exists, lost proxy or no longer accepts p, the
 // lease is revoked and the renew refused. A scope whose content hash is
 // not the one the lease was minted from is a "revision" conflict that
-// also revokes the lease: a revision in use never changes under it. A
+// also revokes the lease: a revision in use never changes under it. The
+// lease of a retired scope renews as any other. A
 // Self lease cannot be renewed (ErrConflict); a lease at its max session
 // is revoked (ErrNotFound). The store is read and the lease extended
 // while the renew holds the registry (token.Registry.HoldMints), so no
@@ -395,6 +411,9 @@ func recheckMint(d *store.Data, p Principal, scope string, sc policy.Scope, gran
 	now, ok := d.Scopes[scope]
 	if !ok || !slices.Contains(c.Mint, scope) {
 		return deny("scope", "client %q may not mint scope %q", p.Name, scope)
+	}
+	if err := refuseRetired(d, scope); err != nil {
+		return err
 	}
 	if !reflect.DeepEqual(now, sc) || !reflect.DeepEqual(bindingsFor(d, grants), bindings) ||
 		!reflect.DeepEqual(secretMetas(d, grants), metas) {

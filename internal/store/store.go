@@ -52,9 +52,13 @@ type Data struct {
 	CA       *CA               `json:"ca,omitempty"`
 	// ProxyCA signs the proxy listener's certificate; serve creates it
 	// for its -proxy-name list. See ca.NewProxy.
-	ProxyCA *CA                      `json:"proxy_ca,omitempty"`
-	Secrets map[string]Secret        `json:"secrets"`
-	Scopes  map[string]policy.Scope  `json:"scopes"`
+	ProxyCA *CA                     `json:"proxy_ca,omitempty"`
+	Secrets map[string]Secret       `json:"secrets"`
+	Scopes  map[string]policy.Scope `json:"scopes"`
+	// Retired marks the scopes their writer left out of its desired set
+	// while a lease of them lived: they stay for those leases and take no
+	// new one. Only true values are stored.
+	Retired map[string]bool          `json:"retired,omitempty"`
 	Clients map[string]client.Client `json:"clients"`
 	// Profiles are the owner's refresh profiles; built-in profiles are
 	// not stored. See ProfileOf.
@@ -108,6 +112,12 @@ var DefaultIterations = 600_000
 // wrong passphrase and a modified file look the same.
 var ErrWrongPassphrase = errors.New("wrong passphrase or corrupted store")
 
+// ErrNotSynced is matched (errors.Is) by the error of WriteFile and Save
+// when the file was replaced and only the sync of its directory failed:
+// the new content is in place, and a power cut may bring the old one back.
+// After any other error of theirs the file is as it was.
+var ErrNotSynced = errors.New("store saved, but syncing its directory failed")
+
 // ErrLocked is matched (errors.Is) by the error of Lock when another
 // process holds the lock. Lock does not wait, so the caller may retry.
 var ErrLocked = errors.New("store is locked by another credenza process")
@@ -122,7 +132,7 @@ func (e *lockedError) Error() string {
 func (e *lockedError) Is(target error) bool { return target == ErrLocked }
 
 // DataVersion is the version of Data this credenza reads and writes.
-// Version 4 added Generation and Writers; Open migrates version 3.
+// Version 4 added Generation, Writers and Retired; Open migrates version 3.
 const DataVersion = 4
 
 // ErrLegacy is returned by Open for a store written by credenza 2.
@@ -301,7 +311,8 @@ func (d *Data) Validate() error {
 }
 
 // ValidateContent checks names, stored profiles, secrets with their
-// bindings and profiles, scopes against the secrets, client records, that
+// bindings and profiles, scopes against the secrets, that every retired
+// scope exists, client records, that
 // every scope, secret and client a client names exists, that no two
 // clients have overlapping prefixes (see checkPrefixes) and the writer
 // records. Validating a scope also sets its grants' TTL. A change checks
@@ -341,6 +352,11 @@ func (d *Data) ValidateContent() error {
 		s := d.Scopes[name]
 		if err := s.Validate(binding); err != nil {
 			return fmt.Errorf("scope %q: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Retired)) {
+		if _, ok := d.Scopes[name]; !ok {
+			return fmt.Errorf("retired scope %q does not exist", name)
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(d.Clients)) {
@@ -426,7 +442,7 @@ func (d *Data) Clone() *Data {
 	if d == nil {
 		return nil
 	}
-	c := &Data{Version: d.Version, Generation: d.Generation, Writers: maps.Clone(d.Writers)}
+	c := &Data{Version: d.Version, Generation: d.Generation, Writers: maps.Clone(d.Writers), Retired: maps.Clone(d.Retired)}
 	if d.Identity != nil {
 		id := *d.Identity
 		c.Identity = &id
@@ -530,7 +546,7 @@ func Load(path, passphrase string) (*Data, error) {
 }
 
 // Save seals d with DefaultIterations, a new salt and a new nonce, and
-// replaces path atomically with a 0600 file.
+// replaces path atomically with a 0600 file. See ErrNotSynced.
 func Save(path string, d *Data, passphrase string) error {
 	blob, err := Seal(d, passphrase, DefaultIterations)
 	if err != nil {
@@ -540,7 +556,7 @@ func Save(path string, d *Data, passphrase string) error {
 }
 
 // WriteFile replaces path atomically with a 0600 file holding blob, a
-// sealed store.
+// sealed store. See ErrNotSynced.
 func WriteFile(path string, blob []byte) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".store-*")
@@ -570,7 +586,7 @@ func WriteFile(path string, blob []byte) (err error) {
 		return err
 	}
 	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("store saved, but syncing %s failed: %w", dir, err)
+		return fmt.Errorf("%w: %w", ErrNotSynced, err)
 	}
 	return nil
 }

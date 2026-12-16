@@ -28,19 +28,15 @@ type SecretRouting struct {
 	AgentRefreshPath string
 }
 
-// routingOf returns the routing of sec: set only for a renewable secret
-// whose profile exists, is valid and has an agent refresh mode and path.
-// A static secret, or a renewable one whose profile does not intercept
-// the agent's refresh, has none.
+// routingOf returns the routing of sec by the rule of store.Data.Routing,
+// which the snapshot generation counts too; nil when it has none.
 func routingOf(d *store.Data, sec store.Secret) *SecretRouting {
-	if !sec.Renewable() {
+	r := d.Routing(sec)
+	if r == nil {
 		return nil
 	}
-	pr, ok := d.ProfileOf(sec.Profile)
-	if !ok || pr.AgentRefresh == "" || pr.AgentRefreshPath == "" || pr.Validate() != nil {
-		return nil
-	}
-	return &SecretRouting{AgentRefresh: pr.AgentRefresh, TokenURL: pr.TokenURL, AgentRefreshPath: pr.AgentRefreshPath}
+	out := SecretRouting(*r)
+	return &out
 }
 
 // CAMetadata labels the two CAs a client trusts: the interception CA,

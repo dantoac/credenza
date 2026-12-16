@@ -237,7 +237,8 @@ func (s *Service) SecretList(p Principal) []SecretInfo {
 // conflict (refuseLeased), and the same content is no change. Replacing
 // a scope without live leases revokes the leases left of it (expired
 // ones), Self leases included; the audit reason of a replace is
-// "revoked=<n>". A name under a client's scope prefix is managed by that
+// "revoked=<n>". Setting a scope its writer retired puts it in force
+// again. A name under a client's scope prefix is managed by that
 // client through ApplySnapshot: the owner changes it only with
 // ScopePutBreakGlass, and a "managed" deny is returned here.
 func (s *Service) ScopePut(p Principal, name string, sc policy.Scope) error {
@@ -278,6 +279,7 @@ func (s *Service) scopePut(p Principal, name string, sc policy.Scope, breakGlass
 			}
 		}
 		d.Scopes[name] = checked
+		delete(d.Retired, name)
 		return nil
 	}, func() {
 		n := 0
@@ -524,9 +526,11 @@ func (s *Service) ClientRemove(p Principal, name string) error {
 // ClientRekey gives the client name the key pending under fingerprint and
 // a new proxy secret when it has the proxy permission, and closes its
 // connections. Its leases stay. It is also the break-glass of a writer:
-// in the same change its writer epoch rises by one and a reauthorization
-// mark left by a restore is cleared, so plans of the old key or epoch are
-// fenced (see Precondition). The audit reason is "break-glass epoch=<n>".
+// in the same change its writer epoch rises and a reauthorization mark
+// left by a restore or an upgrade is cleared, so plans of the old key or
+// epoch are fenced (see Precondition), those made before the restore with
+// the same key included (store.Writer.Rekeyed). The audit reason is
+// "break-glass epoch=<n>".
 func (s *Service) ClientRekey(p Principal, name, fingerprint string) error {
 	if err := ownerOnly(p); err != nil {
 		return err
@@ -558,9 +562,7 @@ func (s *Service) ClientRekey(p Principal, name, fingerprint string) error {
 		if d.Writers == nil {
 			d.Writers = map[string]store.Writer{}
 		}
-		w := d.Writers[name]
-		w.Epoch++
-		w.Reauth = false
+		w := d.Writers[name].Rekeyed(s.now())
 		d.Writers[name] = w
 		ev.Reason = fmt.Sprintf("break-glass epoch=%d", w.Epoch)
 		return nil
@@ -608,7 +610,8 @@ func (s *Service) AddDomain(p Principal, domain string) error {
 	var afterSaveErr error
 	err := s.CA.AddDomain(domain, func(certPEM []byte) error {
 		current, _ := pem.Decode(s.CA.CertPEM())
-		// change calls done when Apply reports a save, even if backup or audit fails.
+		// change calls done when the store was saved, even if the directory
+		// sync, the backup or the audit write fails.
 		saved := false
 		_, err := s.change(&ev, func(d *store.Data) error {
 			if d.CA == nil {
@@ -616,8 +619,8 @@ func (s *Service) AddDomain(p Principal, domain string) error {
 			}
 			stored, _ := pem.Decode([]byte(d.CA.CertPEM))
 			if current == nil || stored == nil || stored.Type != current.Type || !bytes.Equal(stored.Bytes, current.Bytes) {
-				// A directory sync error after rename can leave the newer CA on disk.
-				// Restart serve to load it.
+				// Another credenza process replaced the CA on disk. Restart
+				// serve to load it.
 				return conflict("stored CA changed; restart serve")
 			}
 			d.CA.CertPEM = string(certPEM)
@@ -626,8 +629,8 @@ func (s *Service) AddDomain(p Principal, domain string) error {
 		if !saved {
 			return err
 		}
-		// A backup or audit error follows a successful store save. Let the
-		// live CA publish that certificate before returning the error.
+		// Any other error follows a successful store save. Let the live CA
+		// publish that certificate before returning it.
 		afterSaveErr = err
 		return nil
 	})

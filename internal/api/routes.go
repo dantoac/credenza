@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/dantoac/credenza/internal/client"
@@ -81,10 +82,22 @@ func admin(h adminHandler) http.Handler {
 		if err == nil {
 			err = h(w, r, body)
 		}
-		if err != nil {
+		if err != nil && !writeConflict(w, err) {
 			adminFail(w, err)
 		}
 	})
+}
+
+// writeConflict answers err as 409 with its stable code, {"error", "code"},
+// and reports whether err has one (service.ConflictCode).
+func writeConflict(w http.ResponseWriter, err error) bool {
+	code := service.ConflictCode(err)
+	if code == "" {
+		return false
+	}
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	writeJSON(w, http.StatusConflict, map[string]string{"error": "credenza: " + msg, "code": code})
+	return true
 }
 
 // Network handlers.
@@ -308,9 +321,10 @@ func (s *Server) secrets(w http.ResponseWriter, _ *http.Request, p service.Princ
 	writeJSON(w, http.StatusOK, secretsJSON(s.svc.SecretInfos(p)))
 }
 
-// savedWarning is the warning of a change that is in force although its
-// backup or audit write failed; the detail goes to the error log.
-const savedWarning = "saved, but the backup or audit write failed on the server"
+// savedWarning is the warning of a change that is in force although the
+// directory sync, the backup or an audit write after the save failed; the
+// detail goes to the error log.
+const savedWarning = "saved, but the directory sync, backup or audit write after it failed on the server"
 
 // preconditionJSON is service.Precondition on the wire. Every member is
 // required: a pointer left nil is a missing member.
@@ -327,15 +341,14 @@ func (j preconditionJSON) precondition() (service.Precondition, error) {
 	return service.Precondition{Generation: *j.Generation, WriterID: *j.WriterID, WriterEpoch: *j.WriterEpoch}, nil
 }
 
-// checkWriterID refuses a writer id that is not the fingerprint of the key
-// that signed the request: a client names only itself. The service checks
-// it again against the stored key inside the change.
-func checkWriterID(p service.Principal, c client.Client, pre service.Precondition) error {
-	pub, err := c.PublicKey()
-	if err != nil || pre.WriterID != sign.Fingerprint(pub) {
-		return fmt.Errorf("%w: writer %q fenced: writer_id is not the key that signed the request", service.ErrForbidden, p.Name)
+// signedBy returns p with the key that signed the request, which is the
+// one of c (see signed). The service fences a write whose writer_id is
+// another key, with a deny in the audit log.
+func signedBy(p service.Principal, c client.Client) service.Principal {
+	if pub, err := c.PublicKey(); err == nil {
+		p.SignedBy = sign.Fingerprint(pub)
 	}
-	return nil
+	return p
 }
 
 type snapshotHostJSON struct {
@@ -400,10 +413,11 @@ type createdJSON struct {
 // applySnapshot takes the whole desired set of the client with its
 // precondition and plan hash. The desired set replaces both prefixes, so
 // a missing "scopes" or "hosts" member is refused rather than read as
-// "delete everything"; empty ones empty the set. A change that is saved
-// although its backup or audit write failed is answered 200 with a
-// warning, because the proxy secrets of the created hosts are in force
-// and are not shown again.
+// "delete everything"; empty ones empty the set. A host without "from",
+// or with null, is refused too rather than opened to any network, which
+// is []. A change that is saved although a later step failed (savedWarning)
+// is answered 200 with a warning, because the proxy secrets of the created
+// hosts are in force and are not shown again.
 func (s *Server) applySnapshot(w http.ResponseWriter, _ *http.Request, p service.Principal, c client.Client, body []byte) {
 	var req struct {
 		preconditionJSON
@@ -426,10 +440,6 @@ func (s *Server) applySnapshot(w http.ResponseWriter, _ *http.Request, p service
 		s.fail(w, err)
 		return
 	}
-	if err := checkWriterID(p, c, pre); err != nil {
-		s.fail(w, err)
-		return
-	}
 	scopes, err := parseScopes(req.Scopes)
 	if err != nil {
 		s.fail(w, err)
@@ -437,11 +447,17 @@ func (s *Server) applySnapshot(w http.ResponseWriter, _ *http.Request, p service
 	}
 	hosts := make([]service.HostSpec, 0, len(req.Hosts))
 	for _, h := range req.Hosts {
+		if h.From == nil {
+			s.fail(w, fmt.Errorf(`%w: host %q needs "from"; [] means any network`, service.ErrUsage, h.Name))
+			return
+		}
 		hosts = append(hosts, service.HostSpec{Name: h.Name, From: h.From})
 	}
-	res, err := s.svc.ApplySnapshot(p, service.SnapshotRequest{Precondition: pre, Scopes: scopes, Hosts: hosts, PlanHash: *req.PlanHash})
+	res, err := s.svc.ApplySnapshot(signedBy(p, c), service.SnapshotRequest{Precondition: pre, Scopes: scopes, Hosts: hosts, PlanHash: *req.PlanHash})
 	if err != nil && !res.Committed {
-		s.fail(w, err)
+		if !writeConflict(w, err) {
+			s.fail(w, err)
+		}
 		return
 	}
 	created := make([]createdJSON, 0, len(res.Created))
@@ -469,13 +485,11 @@ func (s *Server) rekeyHost(w http.ResponseWriter, r *http.Request, p service.Pri
 		s.fail(w, err)
 		return
 	}
-	if err := checkWriterID(p, c, pre); err != nil {
-		s.fail(w, err)
-		return
-	}
-	secret, err := s.svc.RekeyHost(p, r.PathValue("name"), pre)
+	secret, err := s.svc.RekeyHost(signedBy(p, c), r.PathValue("name"), pre)
 	if err != nil && secret == "" {
-		s.fail(w, err)
+		if !writeConflict(w, err) {
+			s.fail(w, err)
+		}
 		return
 	}
 	out := map[string]any{"proxy_secret": secret, "generation": pre.Generation}

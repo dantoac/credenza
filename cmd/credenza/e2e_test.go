@@ -122,7 +122,7 @@ func TestE2EBackendFlow(t *testing.T) {
 	if mint, _ := s.clients(t)["worker-1"]["mint"].([]any); len(mint) != 1 || mint[0] != "pool/app" {
 		t.Fatalf("worker-1 mints %v after PUT /v1/snapshot, want [pool/app]", mint)
 	}
-	code, out := backend.applySnapshot(t, scopes, []any{map[string]any{"name": "pool-1"}})
+	code, out := backend.applySnapshot(t, scopes, []any{map[string]any{"name": "pool-1", "from": []string{}}})
 	if code != http.StatusOK || createdSecret(t, out, "pool-1") == "" {
 		t.Fatalf("PUT /v1/snapshot with pool-1: status %d", code)
 	}

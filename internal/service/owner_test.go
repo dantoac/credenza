@@ -390,6 +390,21 @@ func TestAddDomainBackupFails(t *testing.T) {
 	}
 }
 
+func TestAddDomainDirSyncFails(t *testing.T) {
+	e, live, path := newCAEnv(t, "example.com")
+	initial := e.svc.State.View()
+	restore := unsyncable(t, e)
+	err := e.svc.AddDomain(OwnerPrincipal, "example.org")
+	restore()
+	if !errors.Is(err, store.ErrNotSynced) {
+		t.Fatalf("AddDomain error = %v, want ErrNotSynced", err)
+	}
+	if err := live.CheckHost("api.example.org"); err != nil {
+		t.Fatal(err)
+	}
+	checkStoredCA(t, e, path, string(live.CertPEM()), initial.CA.KeyPEM)
+}
+
 func TestAddDomainAuditFails(t *testing.T) {
 	e, live, path := newCAEnv(t, "example.com")
 	initial := e.svc.State.View()

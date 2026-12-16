@@ -13,20 +13,35 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
 )
 
 // Writer is the fencing record of a client that holds a key. Epoch starts
-// at 1 when the owner approves the client and rises by one each time the
-// owner replaces its key (break-glass); a snapshot write must name the
-// current epoch. Reauth is set in every backup copy of the store: a store
-// restored from a backup serves no snapshot write of the client until
-// the owner replaces its key, which raises Epoch and clears Reauth.
+// at 1 when the owner approves the client and rises each time the owner
+// replaces its key (break-glass, see Rekeyed); a snapshot write must name
+// the current epoch. Reauth is set in every backup copy of the store and
+// by the migration of an older data version: such a store serves no
+// snapshot write of the client until the owner replaces its key, which
+// raises Epoch and clears Reauth.
 type Writer struct {
 	Epoch  uint64 `json:"epoch"`
 	Reauth bool   `json:"reauth,omitempty"`
+}
+
+// Rekeyed returns w after the owner replaced the client's key at now. The
+// epoch rises by one. When that clears Reauth, the store may be an old
+// copy whose later epochs were used before the restore, so the epoch
+// rises at least to now in Unix milliseconds: past the epochs of any
+// earlier rekey, which rise by one from such a time or from 1.
+func (w Writer) Rekeyed(now time.Time) Writer {
+	next := w.Epoch + 1
+	if w.Reauth {
+		next = max(next, uint64(max(now.UnixMilli(), 0)))
+	}
+	return Writer{Epoch: next}
 }
 
 // ErrPreflight is matched (errors.Is) by the error of Open for a store of
@@ -46,7 +61,9 @@ func (e *preflightError) Is(target error) bool { return target == ErrPreflight }
 
 // migrateV3 turns data version 3 into DataVersion in place. A store with
 // objects starts at generation 1, an empty one at 0, and every client
-// with a key gets writer epoch 1. Overlapping client prefixes, which
+// with a key gets writer epoch 1, marked for reauthorization: an upgrade
+// and an old copy restored after one look the same here, and the second
+// must give no writer authority. Overlapping client prefixes, which
 // version 3 allowed, are a preflight error: nothing is migrated and the
 // file is left as it is.
 func migrateV3(d *Data) error {
@@ -66,7 +83,7 @@ func migrateV3(d *Data) error {
 		if d.Writers == nil {
 			d.Writers = map[string]Writer{}
 		}
-		d.Writers[name] = Writer{Epoch: 1}
+		d.Writers[name] = Writer{Epoch: 1, Reauth: true}
 	}
 	return nil
 }
@@ -157,7 +174,8 @@ func (d *Data) Routing(sec Secret) *Routing {
 }
 
 // DependencyHash is the SHA-256 of what a snapshot of scopes and hosts
-// depends on: the scopes, the client records without their proxy secret,
+// depends on: the scopes, which of them are retired (so a plan made before
+// cannot bring one back), the client records without their proxy secret,
 // the public metadata of the secrets (type, binding, profile name, meta
 // and the routing of an agent refresh, see Routing; never a value or
 // refresh token) and the writer epochs. The rest of a profile (client
@@ -168,11 +186,13 @@ func (d *Data) Routing(sec Secret) *Routing {
 func (d *Data) DependencyHash() [32]byte {
 	deps := struct {
 		Scopes  map[string]policy.Scope  `json:"scopes"`
+		Retired map[string]bool          `json:"retired,omitempty"`
 		Clients map[string]client.Client `json:"clients"`
 		Secrets map[string]depSecret     `json:"secrets"`
 		Writers map[string]uint64        `json:"writers"`
 	}{
 		Scopes:  d.Scopes,
+		Retired: d.Retired,
 		Clients: make(map[string]client.Client, len(d.Clients)),
 		Secrets: make(map[string]depSecret, len(d.Secrets)),
 		Writers: make(map[string]uint64, len(d.Writers)),
