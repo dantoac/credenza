@@ -69,7 +69,7 @@ var (
 // set: fixed text, so no state dir or flag value reaches the clients.
 const defaultUnlockHint = "credenza serve"
 
-const serveSyntax = "credenza serve [-dir <dir>] [-proxy-listen <addr>] [-proxy-name <name>]... [-api-listen <addr>] [-max-session <dur>] [-max-self <dur>] [-backup-keep <n>] [-unlock-hint <text>]"
+const serveSyntax = "credenza serve [-dir <dir>] [-proxy-listen <addr>] [-proxy-name <name>]... [-self-proxy-name <name>] [-api-listen <addr>] [-max-session <dur>] [-max-self <dur>] [-backup-keep <n>] [-unlock-hint <text>]"
 
 // defaultProxyName is the proxy listener's name when no -proxy-name is
 // given.
@@ -79,8 +79,11 @@ const defaultProxyName = "localhost"
 type serveFlags struct {
 	dir, proxyListen, apiListen, unlockHint string
 	proxyNames                              []string // sorted, no repeats
-	maxSession, maxSelf                     time.Duration
-	backupKeep                              int
+	// selfProxyName is the one of proxyNames GET /v1/self and the CA
+	// metadata publish.
+	selfProxyName       string
+	maxSession, maxSelf time.Duration
+	backupKeep          int
 }
 
 // stringList is a flag that may be repeated.
@@ -101,6 +104,7 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 	unlockHint := cmd.fs.String("unlock-hint", "", "how a client is told to unlock this serve; default \""+defaultUnlockHint+"\"")
 	var proxyNames stringList
 	cmd.fs.Var(&proxyNames, "proxy-name", "DNS name clients reach the proxy by, repeatable; default "+defaultProxyName)
+	selfProxyName := cmd.fs.String("self-proxy-name", "", "the -proxy-name GET /v1/self publishes; required with several -proxy-name")
 	if code, ok := c.parse(cmd, args, 0); !ok {
 		return serveFlags{}, code, false
 	}
@@ -139,6 +143,18 @@ func (c *cli) parseServe(args []string) (serveFlags, int, bool) {
 	}
 	slices.Sort(proxyNames)
 	f.proxyNames = slices.Compact(proxyNames)
+	switch {
+	case *selfProxyName != "":
+		// Not quoted, like -proxy-name.
+		if !slices.Contains(f.proxyNames, *selfProxyName) {
+			return serveFlags{}, usage(c.e, "-self-proxy-name must be one of the -proxy-name values", serveSyntax), false
+		}
+		f.selfProxyName = *selfProxyName
+	case len(f.proxyNames) > 1:
+		return serveFlags{}, usage(c.e, "several -proxy-name values: choose the one GET /v1/self publishes with -self-proxy-name", serveSyntax), false
+	default:
+		f.selfProxyName = f.proxyNames[0]
+	}
 	return f, exitOK, true
 }
 
@@ -306,7 +322,7 @@ func (c *cli) serve(args []string) int {
 		Service:    svc,
 		Identity:   identity,
 		ProxyPort:  proxyPort,
-		ProxyName:  f.proxyNames[0],
+		ProxyName:  f.selfProxyName,
 		ProxyCA:    proxyCA.CertPEM(),
 		UnlockHint: f.unlockHint,
 		Now:        c.e.now,

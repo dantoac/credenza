@@ -397,7 +397,7 @@ asks without credentials, gets 401 and repeats with them.
 |---|---|
 | `mint` | allow: one line per grant, with the lease; allow `replay` when an `operation_id` hands out its live lease again; deny: `perm`, `scope`, `env`, `presenter`, `needs-login`, `retired` (403, the scope stays only for the leases it has), `operation` (409, the `operation_id` was used with another request), `gone` (404, the lease of the `operation_id` has ended) |
 | `renew` | allow; deny: `gone` (no such lease), `max-session`, `perm`, `scope`, `presenter`, `revision` (409, the scope changed since the mint; the lease is revoked) |
-| `revoke` | allow |
+| `revoke` | allow with no reason when a client revokes its own lease; owner `lease revoke`, one line per lease revoked, with the lease and its scope: `by-id client=<client>` (`lease revoke <id>`), `by-scope client=<client>` (`lease revoke -scope <name>`), where `<client>` owned the lease |
 | `secret` | `add`, `replace revoked=<n>`, `rm revoked=<n>` |
 | `scope` | owner `scope set` or `scope rm`: `revoked=<n>` on a replace or removal, prefixed with `break-glass` for a scope under a client's scope prefix; `PUT /v1/snapshot`: `retained=<n> revoked=<n>`; deny: `perm`, `prefix`, `secret`, `fenced` (403, a writer whose key, id or epoch is not the current one, or that waits for `client rekey`), `managed` (403, an owner change under a client's scope prefix without break-glass), `generation` (409), `leased` (409, the change would alter or remove a scope with live leases), `foreign` (409, the plan names a host another client created) |
 | `client` | allow with no reason on `client approve`, `client rm` and a host rekey; `revoked=<n>` on `client set`; `break-glass epoch=<n>` on `client rekey`; one line per host a `PUT /v1/snapshot` changed, with its own diff: `add` (created), `rm` (removed), `from` (its `from` changed); deny: `perm`, `prefix`, `fenced`, `generation` (409) on `POST /v1/hosts/<name>/rekey` |
@@ -405,6 +405,7 @@ asks without credentials, gets 401 and repeats with them.
 | `enroll` | `fp=<fingerprint>` with `addr`; deny: `source` (too many pending from one source), `full` (16 pending) |
 | `refresh` | allow: `trigger=<request\|background\|maintenance\|stale> rotated=<yes\|no> expires=<time>`, or `trigger=<t> rotated=<yes\|no> result=discarded` for a renewal that finished after its secret or profile was replaced (access token dropped, a rotated refresh token still saved); deny: `needs-login <code>`, `transient`, `rotate-write` |
 | `profile` | `add`, `replace revoked=<n>`, `rm` |
+| `restore` | allow, actor `owner`: `restore writers=<n> generation=<n>` on `credenza restore`, with the number of writers it marked for reauthorization and the restored generation; deny, no actor: `counter-missing writers=<n>`, `counter-differs writers=<n>` or `counter-invalid writers=<n>` when `serve` starts, or an offline verb (`passwd`, `ca init`) saves, on a store whose restore counter file is absent, holds another value or is not a number; every writer is then marked for reauthorization. See [spec.md](spec.md), "Store, backup and unlock" |
 
 A change of the store also carries `diff`, one line per change, never a
 value. A scope a snapshot kept only for its leases shows as

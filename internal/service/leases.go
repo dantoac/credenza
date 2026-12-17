@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dantoac/credenza/internal/audit"
@@ -397,6 +398,96 @@ func (s *Service) Revoke(p Principal, lease string) error {
 // Leases returns the live leases of p.
 func (s *Service) Leases(p Principal) []token.LeaseInfo {
 	return s.Tokens.Leases(p.Name)
+}
+
+// LeaseRef names a lease the owner revoked: its id, the scope it was
+// minted from and the client that owned it.
+type LeaseRef struct {
+	Lease  string `json:"lease"`
+	Scope  string `json:"scope"`
+	Client string `json:"client"`
+}
+
+// liveLeases returns every live lease of every client match accepts,
+// sorted by lease id.
+func (s *Service) liveLeases(match func(token.LeaseInfo) bool) []LeaseRef {
+	var out []LeaseRef
+	for name := range s.State.View().Clients {
+		for _, l := range s.Tokens.Leases(name) {
+			if match(l) {
+				out = append(out, LeaseRef{Lease: l.Lease, Scope: l.Scope, Client: name})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b LeaseRef) int { return strings.Compare(a.Lease, b.Lease) })
+	return out
+}
+
+// ownerRevoke ends the lease ref and all its tokens and writes one
+// revoke event as p with reason. It reports false when the lease ended
+// meanwhile. The tokens are gone before the audit write, so a failed
+// write leaves the safe side.
+func (s *Service) ownerRevoke(p Principal, ref LeaseRef, reason string) (bool, error) {
+	n, err := s.Tokens.Revoke(ref.Lease, ref.Client)
+	if errors.Is(err, token.ErrNotOwner) || err == nil && n == 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, s.Audit.Write(audit.Event{
+		Event: "revoke", Actor: p.Name, Lease: ref.Lease, Scope: ref.Scope, Decision: "allow",
+		Reason: reason + " client=" + ref.Client,
+	})
+}
+
+// OwnerRevoke ends the live lease id of any client and all its tokens.
+// Only the owner may; the audit reason is "by-id client=<owner of the
+// lease>". An unknown lease, one already revoked and one whose tokens
+// have all expired are ErrNotFound naming the id.
+func (s *Service) OwnerRevoke(p Principal, id string) (LeaseRef, error) {
+	if err := ownerOnly(p); err != nil {
+		return LeaseRef{}, err
+	}
+	refs := s.liveLeases(func(l token.LeaseInfo) bool { return l.Lease == id })
+	if len(refs) == 1 {
+		ok, err := s.ownerRevoke(p, refs[0], "by-id")
+		if err != nil {
+			return LeaseRef{}, err
+		}
+		if ok {
+			return refs[0], nil
+		}
+	}
+	return LeaseRef{}, notFound("no live lease %q", id)
+}
+
+// OwnerRevokeScope ends every live lease minted from scope, of every
+// client, and returns them sorted by id. Only the owner may. Each lease
+// is revoked and audited on its own, with the reason "by-scope
+// client=<owner of the lease>". A scope with no live lease, unknown or
+// not, revokes nothing and is not an error; an invalid name is ErrUsage.
+// A lease minted while it runs is not revoked: run it again after the
+// scope is out of every client's Mint list.
+func (s *Service) OwnerRevokeScope(p Principal, scope string) ([]LeaseRef, error) {
+	if err := ownerOnly(p); err != nil {
+		return nil, err
+	}
+	if !policy.ValidScopeName(scope) {
+		return nil, usage("invalid scope name")
+	}
+	out := []LeaseRef{}
+	var firstErr error
+	for _, ref := range s.liveLeases(func(l token.LeaseInfo) bool { return l.Scope == scope }) {
+		ok, err := s.ownerRevoke(p, ref, "by-scope")
+		if ok {
+			out = append(out, ref)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return out, firstErr
 }
 
 // recheckMint repeats the checks of Mint on d for a lease of p on scope,

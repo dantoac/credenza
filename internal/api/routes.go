@@ -69,6 +69,8 @@ func (s *Server) adminRoutes() http.Handler {
 	mux.Handle("POST /v1/admin/ca/domains", admin(s.addDomain))
 	mux.Handle("GET /v1/admin/ca", admin(s.adminCA))
 	mux.Handle("GET /v1/admin/server", admin(s.adminServer))
+	mux.Handle("DELETE /v1/admin/leases/{id}", admin(s.leaseRevoke))
+	mux.Handle("DELETE /v1/admin/leases", admin(s.leaseRevokeScope))
 	return mux
 }
 
@@ -806,4 +808,32 @@ func nonNil[T any](s []T) []T {
 		return []T{}
 	}
 	return s
+}
+
+// leaseRevoke revokes the live lease {id} of any client and answers
+// {"revoked": [{"lease", "scope", "client"}]}; an unknown or ended lease
+// is 404.
+func (s *Server) leaseRevoke(w http.ResponseWriter, r *http.Request, _ []byte) error {
+	ref, err := s.svc.OwnerRevoke(service.OwnerPrincipal, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": []service.LeaseRef{ref}})
+	return nil
+}
+
+// leaseRevokeScope revokes every live lease of the scope named by the
+// one ?scope= value and answers them as leaseRevoke does; none is an
+// empty list.
+func (s *Server) leaseRevokeScope(w http.ResponseWriter, r *http.Request, _ []byte) error {
+	v := r.URL.Query()["scope"]
+	if len(v) != 1 {
+		return fmt.Errorf("%w: want one scope parameter", service.ErrUsage)
+	}
+	refs, err := s.svc.OwnerRevokeScope(service.OwnerPrincipal, v[0])
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": refs})
+	return nil
 }
