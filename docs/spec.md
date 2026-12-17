@@ -209,12 +209,20 @@ Its id is `ls_` followed by 16 random bytes in base64url.
   run again.
 - **Clearing the mark.** The scope takes new leases again when the owner
   sets it with `credenza scope set <name>` (the same content is enough;
-  a scope under a client's scope prefix needs `-break-glass`), or, for a
-  scope under a client's scope prefix, when that client names it again
-  in the desired set of a `PUT /v1/snapshot`. A snapshot that leaves the
-  scope out removes it, since it has no live lease. Taking the scope from
-  a client's `mint` list (`credenza client set`) is the other way to
-  stop one client for good.
+  a scope under a client's scope prefix needs `-break-glass`).
+- **The mark under a client's scope prefix.** There the mark set by
+  `lease revoke -scope` lasts only until that client's next snapshot that
+  includes the scope: a `PUT /v1/snapshot` naming it in the desired set
+  clears the mark and puts the scope in that client's own `mint` list,
+  also when the owner had taken it out.
+- **Retiring such a scope for good.** The owner asks the client with the
+  prefix to drop the scope from its desired set. A snapshot that leaves
+  it out removes it, since it has no live lease, and it stays removed
+  while later snapshots leave it out. To stop only another client, the
+  owner removes the scope from that client's `mint` list (`credenza
+  client set -mint`); a snapshot does not add it back there. Removing it
+  from the `mint` list of the client with the prefix holds only until
+  that client's next snapshot that includes the scope.
 - **Owner lease list.** `credenza lease list` prints every live lease of
   every client: id, client, scope, `operation_id` (`-` when none),
   creation and expiry, in UTC, sorted by client then creation time;
@@ -275,9 +283,10 @@ change while a lease of it lives.
   `-max-session`, and no client opens a new lease on it (403, deny
   `retired`), so it drains. `credenza lease revoke -scope` sets the same
   mark on any scope before it revokes its leases (see "Leases"). The mark
-  lasts until the scope is back in its writer's desired set, the owner
-  sets it with `credenza scope set`, or the scope is removed. It is saved in the store, and the audit diff
-  shows it as `~ scope <name> retired=true`.
+  lasts until the next snapshot of its writer that includes the scope,
+  until the owner sets it with `credenza scope set`, or until the scope is
+  removed. It is saved in the store, and the audit diff shows it as
+  `~ scope <name> retired=true`.
 - `credenza scope set` with other content and `credenza scope rm`,
   with or without `-break-glass`, answer 409 and change nothing. This is
   a deliberate change: before, a replace or remove revoked the leases.

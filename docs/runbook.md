@@ -379,10 +379,13 @@ ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope show laptop-de
   left it prints `0 lease(s) revoked` and exits 0, so it is safe to
   repeat. A scope that does not exist prints no `retired` and is not
   marked. The `scope set` above clears the mark: the scope takes new
-  leases again (the same content is enough to clear it). A scope under a
-  client's scope prefix also takes new leases again once that client
-  names it in its next snapshot; to stop it there for good, the client
-  leaves it out of its desired set. One lease, of any client, by its id
+  leases again (the same content is enough to clear it). On a scope under
+  a client's scope prefix the mark lasts only until that client's next
+  snapshot that includes the scope, which also puts the scope back in
+  that client's mint list. To retire it for good, ask that client to drop
+  it from its desired set. To stop only another client, remove the scope
+  from that client's mint list (`credenza client set -mint`). One lease,
+  of any client, by its id
   (as `credenza lease list` or `GET /v1/leases` lists it):
   `credenza lease revoke ls_...`, which prints
   `credenza: lease <id> of <client> on <scope> revoked`, or
