@@ -199,7 +199,7 @@ func (c *cli) serve(args []string) int {
 	// store.Load validates the data, which also fills each grant's TTL.
 	// A credenza 2 store fails here with store.ErrLegacy, whose text
 	// says to run credenza migrate.
-	d, pass, err := c.unlockServe(storeFile)
+	d, pass, stale, err := c.unlockServe(storeFile)
 	if err != nil {
 		return c.fail(err)
 	}
@@ -243,6 +243,15 @@ func (c *cli) serve(args []string) int {
 	// pass is kept, not cleared: the state saves the store with it for
 	// serve's whole life.
 	st := state.New(storeFile, pass, d, filepath.Join(f.dir, "backup"), f.backupKeep, c.e.now)
+	if stale != "" {
+		if err := staleCounter(st, auditLog, errLog, stale); err != nil {
+			adminLn.Close()
+			proxyLn.Close()
+			apiLn.Close()
+			auditLog.Close()
+			return c.fail(err)
+		}
+	}
 	proxyCA, err := ensureProxyCA(st, auditLog, errLog, f.proxyNames, c.e.now)
 	if err == nil {
 		// Each name verified against the CA's constraint now, so a CA
@@ -434,28 +443,50 @@ func identityKey(d *store.Data) (ed25519.PrivateKey, error) {
 }
 
 // unlockServe reads the passphrase up to passphraseAttempts times and
-// returns the store and the passphrase that opened it. An interrupt at
-// the prompt or during the key derivation stops at once.
-func (c *cli) unlockServe(path string) (*store.Data, []byte, error) {
+// returns the store, the passphrase that opened it and why its restore
+// counter does not match ("" when it does; see store.LoadChecked). An
+// interrupt at the prompt or during the key derivation stops at once.
+func (c *cli) unlockServe(path string) (*store.Data, []byte, string, error) {
 	for attempt := 1; ; attempt++ {
 		if c.ctx.Err() != nil {
-			return nil, nil, errInterrupted
+			return nil, nil, "", errInterrupted
 		}
 		pass, err := c.prompt("passphrase: ")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
-		d, err := store.Load(path, pass)
+		d, stale, err := store.LoadChecked(path, pass)
 		if c.ctx.Err() != nil {
-			return nil, nil, errInterrupted
+			return nil, nil, "", errInterrupted
 		}
 		if err == nil {
-			return d, []byte(pass), nil
+			return d, []byte(pass), stale, nil
 		}
 		if !errors.Is(err, store.ErrWrongPassphrase) || attempt == passphraseAttempts {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 	}
+}
+
+// staleCounter handles a store whose restore counter did not match its
+// counter file at start, stale being the reason from store.LoadChecked:
+// the store was put back by other means than credenza restore, or the
+// file is missing. Every writer is already marked for reauthorization in
+// the published view. The marks are saved now with a counter that
+// matches, and a "restore" deny event names the reason and the number of
+// writers. A save that fails is only a warning: every later change loads
+// the store from disk and finds the same mismatch, so no writer gets
+// through meanwhile. The audit event must be written.
+func staleCounter(st *state.State, auditLog *audit.Log, errLog *log.Logger, stale string) error {
+	writers := len(st.View().Writers)
+	if _, err := st.Apply(func(*store.Data) error { return nil }); err != nil {
+		errLog.Printf("credenza: warning: the store's restore counter is %s; saving the reauthorization marks failed: %v", stale, err)
+	}
+	errLog.Printf("credenza: warning: %s", staleText(stale, writers))
+	if err := auditLog.Write(staleEvent(stale, writers)); err != nil {
+		return fmt.Errorf("restore counter %s, but its audit event was not written: %w", stale, err)
+	}
+	return nil
 }
 
 // listen opens the admin socket and the proxy and API listeners. The

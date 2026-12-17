@@ -405,6 +405,7 @@ asks without credentials, gets 401 and repeats with them.
 | `enroll` | `fp=<fingerprint>` with `addr`; deny: `source` (too many pending from one source), `full` (16 pending) |
 | `refresh` | allow: `trigger=<request\|background\|maintenance\|stale> rotated=<yes\|no> expires=<time>`, or `trigger=<t> rotated=<yes\|no> result=discarded` for a renewal that finished after its secret or profile was replaced (access token dropped, a rotated refresh token still saved); deny: `needs-login <code>`, `transient`, `rotate-write` |
 | `profile` | `add`, `replace revoked=<n>`, `rm` |
+| `restore` | allow, actor `owner`: `restore writers=<n> generation=<n>` on `credenza restore`, with the number of writers it marked for reauthorization and the restored generation; deny, no actor: `counter-missing writers=<n>`, `counter-differs writers=<n>` or `counter-invalid writers=<n>` when `serve` starts, or an offline verb (`passwd`, `ca init`) saves, on a store whose restore counter file is absent, holds another value or is not a number; every writer is then marked for reauthorization. See [spec.md](spec.md), "Store, backup and unlock" |
 
 A change of the store also carries `diff`, one line per change, never a
 value. A scope a snapshot kept only for its leases shows as

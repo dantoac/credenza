@@ -542,9 +542,11 @@ compare-and-set write.
   that writer, which replaces its key and raises its epoch: the restored
   generation and epoch give no authority by themselves. So after the
   upgrade from a version 3 store each writer client needs, once, a new
-  enrollment (`credenza enroll -force`) and `credenza client rekey`. A
-  copy of the store made by other means, such as a copy of `store.enc`
-  itself, carries no mark.
+  enrollment (`credenza enroll -force`) and `credenza client rekey`.
+  `credenza restore <file>` marks every writer of the file it installs
+  (see "Store, backup and unlock"). A copy of `store.enc` put back by
+  other means carries no mark, but its restore counter no longer matches
+  the counter file, so `serve` marks every writer just the same.
 - **Client checks.** `client/wire` refuses with a `*BadAnswerError`:
   - a snapshot without one of its members, with a host without `from`, a
     scope without its hash or a hash without its scope, an invalid scope,
@@ -833,15 +835,62 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
 - `credenza init` creates the empty store and the identity key.
   `credenza migrate` converts a credenza 2 store; it is the only way in
   from version 2 (see [runbook.md](runbook.md), R14).
+- **Restore counter.** Every save of the store (an owner verb, a change
+  or a rotation in `serve`, `init`, `migrate`, `restore`) raises a
+  counter kept twice: inside the encrypted store and in the plain file
+  `<dir>/store.enc.counter` (0600, one decimal number). The store is
+  written first, then the counter file, each to a temporary file that is
+  synced and renamed, then the directory is synced. A new value is one
+  more than the larger of the two, and at least the current time in Unix
+  milliseconds, so a value is not used twice even after the counter file
+  is lost (as long as the clock is not set back). The value is not
+  secret.
+  - Every load of the store from disk compares the two (`serve` at
+    start and before every change, and the offline verbs). When they
+    differ, or the counter file is missing or unreadable as a number,
+    every writer is marked for reauthorization, exactly as in a backup
+    copy: the store serves reads, mints, renewals and the proxy, and
+    refuses every snapshot write and host rekey until the owner runs
+    `credenza client rekey` for that writer. Fails closed: nothing tells
+    an old copy from a counter file lost or left behind by a crash
+    between the two writes, so each of these costs a rekey per writer.
+  - `serve` saves the marks at start with a counter that matches again,
+    prints a warning and writes a `restore` deny event with reason
+    `counter-<missing|differs|invalid> writers=<n>`. An offline verb
+    that saves the store (`passwd`, `ca init`) prints the same warning
+    and writes the same event before it saves the marks.
+  - A fresh `credenza init` writes both, so a new store starts matched.
+    A version 3 store has no counter file: its first load is
+    `counter-missing`, which marks the writers that the migration marks
+    anyway, so an upgrade costs nothing more. A version 4 store written
+    before the counter existed loads the same way. `credenza migrate`
+    from credenza 2 writes the counter file of the new store.
+  - The counter detects a store put back without its counter file. A
+    copy of the whole state directory, or a filesystem snapshot, brings
+    back a matching counter file and is not detected: keep
+    `store.enc.counter` out of such copies, or restore them with
+    `credenza restore` (see [runbook.md](runbook.md), R13 and R17).
+- `credenza restore [-dir <dir>] <file>` installs a copy of the store
+  (from `backup/` or from anywhere else, data version 3 or 4) as
+  `<dir>/store.enc`. It refuses while `serve` runs (under the store
+  lock, before any prompt) and asks the passphrase once: it must open
+  the current store, when there is one, and the file. It marks every
+  writer of the file for reauthorization and changes nothing else (the
+  generation, the epochs, scopes, clients, secrets and the refresh
+  tokens are the file's), keeps the store it replaces as a copy under
+  `backup/`, never removes a copy there, saves with a new restore
+  counter and writes a `restore` allow event with reason
+  `restore writers=<n> generation=<n>`. A refresh token that rotated
+  after the copy was made is dead; see "Renewable secrets".
 - After every change `serve` saves the store and writes a copy to
   `<dir>/backup/store-<UTC time>.enc` (0600), keeping the newest
   `-backup-keep` (30 by default). The copy holds the same data with every
   writer marked for reauthorization (see "Snapshots and generation").
   Rotation writes make no copy.
 - The owner verbs need a running `serve` (they use the admin socket),
-  except five that work on the store file itself: `init` (no store yet);
-  `passwd`, `ca init` and `migrate`, which refuse to run while `serve`
-  does; and `ca-cert`, which prefers a running `serve` and its live CA,
+  except six that work on the store file itself: `init` (no store yet);
+  `passwd`, `ca init`, `migrate` and `restore`, which refuse to run while
+  `serve` does; and `ca-cert`, which prefers a running `serve` and its live CA,
   and otherwise reads the store with the passphrase.
 - `serve` asks for the passphrase at every start (three attempts) and
   keeps it in memory to save changes. Core dumps are disabled
@@ -863,7 +912,7 @@ credenza: audit log unavailable` (fails closed).
 | Field | Content |
 |---|---|
 | `time` | UTC, RFC 3339 |
-| `event` | `mint`, `renew`, `revoke`, `proxy`, `direct`, `secret`, `scope`, `client`, `ca`, `enroll`, `refresh`, `profile` |
+| `event` | `mint`, `renew`, `revoke`, `proxy`, `direct`, `secret`, `scope`, `client`, `ca`, `enroll`, `refresh`, `profile`, `restore` |
 | `actor` | the client that asked, or `owner` |
 | `lease`, `scope`, `secret` | ids and names, never a token or a value |
 | `host`, `method`, `path` | the request; the path without its query, `<redacted>` when it holds a live token |
@@ -879,6 +928,10 @@ on deny. An allow with `result=discarded` in place of the expiry is a
 renewal that finished after its secret or profile was replaced: the
 access token is dropped, and a rotated refresh token is still saved.
 `profile` events record `add`, `replace revoked=<n>` or `rm`.
+`restore` events record `credenza restore` (allow, actor `owner`,
+`restore writers=<n> generation=<n>`) and a restore counter that did not
+match when `serve` started (deny, no actor,
+`counter-<missing|differs|invalid> writers=<n>`).
 
 ## Security model
 

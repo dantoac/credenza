@@ -29,7 +29,7 @@ import (
 // Event has no field that can carry a secret or a token value.
 type Event struct {
 	Time     time.Time `json:"time"`             // UTC, RFC 3339 with nanoseconds (encoding/json default)
-	Event    string    `json:"event"`            // "mint" | "renew" | "revoke" | "proxy" | "direct" | "secret" | "scope" | "client" | "ca" | "enroll" | "refresh" | "profile"
+	Event    string    `json:"event"`            // "mint" | "renew" | "revoke" | "proxy" | "direct" | "secret" | "scope" | "client" | "ca" | "enroll" | "refresh" | "profile" | "restore"
 	Actor    string    `json:"actor,omitempty"`  // client that asked, or "owner"
 	Lease    string    `json:"lease,omitempty"`  // lease id, never the token
 	Scope    string    `json:"scope,omitempty"`  // scope name
@@ -40,7 +40,7 @@ type Event struct {
 	Client   string    `json:"client,omitempty"` // proxy client name
 	Addr     string    `json:"addr,omitempty"`   // remote IP
 	Decision string    `json:"decision"`         // "allow" | "deny"
-	Reason   string    `json:"reason,omitempty"` // short code of why, made by credenza from fixed words, names, counts and fingerprints, never from a value, a token or text a remote party sent; each writer lists its codes: internal/service (owner verbs, enrollment, leases: such as "add", "replace revoked=<n>", "perm", "scope", "max-session"), internal/proxy (proxy and direct: such as "token", "scope", "path", "agent-refresh", "direct-dial") and internal/refresh ("trigger=<request|background|maintenance|stale> rotated=<yes|no> expires=<RFC 3339>" on allow, "needs-login <code>", "transient" or "rotate-write" on deny)
+	Reason   string    `json:"reason,omitempty"` // short code of why, made by credenza from fixed words, names, counts and fingerprints, never from a value, a token or text a remote party sent; each writer lists its codes: internal/service (owner verbs, enrollment, leases: such as "add", "replace revoked=<n>", "perm", "scope", "max-session"), internal/proxy (proxy and direct: such as "token", "scope", "path", "agent-refresh", "direct-dial") internal/refresh ("trigger=<request|background|maintenance|stale> rotated=<yes|no> expires=<RFC 3339>" on allow, "needs-login <code>", "transient" or "rotate-write" on deny) and cmd/credenza for restore ("restore writers=<n> generation=<n>" on allow, "counter-<missing|differs|invalid> writers=<n>" on deny)
 	Diff     string    `json:"diff,omitempty"`   // change lines joined with "\n", cut to MaxDiff bytes
 }
 
