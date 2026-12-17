@@ -37,6 +37,13 @@ const (
 	maxNames     = 4096
 )
 
+// The bounds of max_session, in seconds: what serve -max-session accepts,
+// 1m to 720h.
+const (
+	minSessionSeconds = 60
+	maxSessionSeconds = 720 * 60 * 60
+)
+
 // Self is what GET /v1/self tells a client about itself: its permissions
 // and what the owner assigned it. It is a public projection: names of
 // secrets, never a value, and no proxy secret.
@@ -54,6 +61,12 @@ type Self struct {
 	From         []string `json:"from,omitempty"`
 	Direct       bool     `json:"direct,omitempty"`
 	MaxConns     int      `json:"max_conns,omitempty"`
+	// MaxSessionSeconds is how long after its mint a lease for other
+	// presenters can still be renewed. It does not bound the first
+	// lifetime of a token, which is its grant's ttl. It is 0 when the
+	// server sent none, which Self accepts only from a client without the
+	// mint permission.
+	MaxSessionSeconds int `json:"max_session,omitempty"`
 }
 
 // Has reports whether the client holds permission p.
@@ -77,6 +90,7 @@ type selfAnswer struct {
 	From         []string  `json:"from"`
 	Direct       bool      `json:"direct"`
 	MaxConns     int       `json:"max_conns"`
+	MaxSession   *int64    `json:"max_session"` // nil when absent, so that 0 is refused
 }
 
 // check validates the answer and returns its public projection. Absent,
@@ -129,6 +143,13 @@ func (a *selfAnswer) check() (Self, error) {
 	if a.MaxConns < 0 || a.MaxConns > 256 {
 		return Self{}, fmt.Errorf("the server sent the connection limit %d, outside 0-256", a.MaxConns)
 	}
+	session := 0
+	if m := a.MaxSession; m != nil {
+		if *m < minSessionSeconds || *m > maxSessionSeconds {
+			return Self{}, fmt.Errorf("the server sent the session limit %d, outside %d-%d seconds", *m, minSessionSeconds, maxSessionSeconds)
+		}
+		session = int(*m)
+	}
 	if a.ProxyPort < 0 || a.ProxyPort > 65535 {
 		return Self{}, fmt.Errorf("the server sent the proxy port %d, outside 1-65535", a.ProxyPort)
 	}
@@ -141,6 +162,7 @@ func (a *selfAnswer) check() (Self, error) {
 		Name: a.Name, Perms: perms, DefaultScope: a.DefaultScope, ProxyPort: a.ProxyPort, ProxyName: a.ProxyName,
 		UnlockHint: printable(a.UnlockHint, maxHint), ScopePrefix: a.ScopePrefix, ScopeSecrets: slices.Clone(a.ScopeSecrets),
 		HostPrefix: a.HostPrefix, Mint: slices.Clone(a.Mint), From: slices.Clone(a.From), Direct: a.Direct, MaxConns: a.MaxConns,
+		MaxSessionSeconds: session,
 	}, nil
 }
 
@@ -155,13 +177,17 @@ func cleanText(what, s string, max int) error {
 
 // Self asks GET /v1/self: the client's own permissions and assignments.
 // The answer of a client that waits for approval is an *APIError with
-// Pending set.
+// Pending set. A client with the mint permission is refused an answer
+// without max_session; WaitApproved does not need it.
 func (c *Client) Self(ctx context.Context) (Self, error) {
 	var ans selfAnswer
 	if err := c.Do(ctx, "GET", "/v1/self", nil, &ans); err != nil {
 		return Self{}, err
 	}
 	s, err := ans.check()
+	if err == nil && s.Has(PermMint) && s.MaxSessionSeconds == 0 {
+		err = errors.New("the server sent no session limit")
+	}
 	if err != nil {
 		return Self{}, &BadAnswerError{URL: c.base, Err: err}
 	}

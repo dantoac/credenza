@@ -1553,7 +1553,7 @@ func TestSelfMetadataHasNoSecretValues(t *testing.T) {
 	m := selfMembers(t, e, key)
 	allowed := []string{
 		"name", "perms", "default_scope", "proxy_port", "proxy_name", "unlock_hint",
-		"scope_prefix", "scope_secrets", "host_prefix", "mint", "from", "direct", "max_conns",
+		"scope_prefix", "scope_secrets", "host_prefix", "mint", "from", "direct", "max_conns", "max_session",
 	}
 	for k := range m {
 		if !slices.Contains(allowed, k) {
@@ -1582,6 +1582,31 @@ func TestSelfMetadataHasNoSecretValues(t *testing.T) {
 		if strings.Contains(string(raw), leak) {
 			t.Fatalf("self %s carries %q", raw, leak)
 		}
+	}
+}
+
+// max_session is the renew limit in force, in whole seconds: the default
+// when the server sets none, never rounded up, and not the lifetime of a
+// lease for its own client.
+func TestSelfPublishesMaxSession(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		session, own time.Duration
+		want         string
+	}{
+		{"default", 0, 0, "86400"},
+		{"configured", 90 * time.Minute, 0, "5400"},
+		{"fraction of a second", time.Minute + 1500*time.Millisecond, 0, "61"},
+		{"longer self leases", time.Hour, 100 * time.Hour, "3600"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, nil)
+			e.svc.MaxSession, e.svc.MaxSelf = tc.session, tc.own
+			key := e.approve(t, "backend", backendSpec)
+			if got := string(selfMembers(t, e, key)["max_session"]); got != tc.want {
+				t.Fatalf("max_session = %q, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
