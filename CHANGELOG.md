@@ -24,6 +24,13 @@ version 4".
   (`credenza enroll -force`) and run `credenza client rekey <name>
   <fingerprint>`. The same holds after restoring one of `serve`'s backup
   copies.
+- A store has a restore counter file, `<dir>/store.enc.counter`, next to
+  `store.enc`. A store put back by other means than `credenza restore`,
+  or one whose counter file is missing, marks every writer for
+  reauthorization as above; `serve` prints a warning and audits it. The
+  first start after the upgrade does so once (`counter-missing`), for the
+  writers the migration already marked. Copy only `store.enc` as an
+  off-host backup, and restore it with `credenza restore`.
 - `PUT /v1/scopes` and `PUT /v1/hosts` are gone (404). Use
   `GET /v1/snapshot` and `PUT /v1/snapshot`.
 - `POST /v1/hosts/{name}/rekey` needs the precondition of a snapshot
@@ -72,6 +79,18 @@ version 4".
   the new generation, the scopes kept for their leases (`retained`) and
   the proxy secret of each host created, once. A change saved whose
   backup or audit write failed answers 200 with `warning`.
+- `credenza restore <file>`, offline: installs a copy of the store (a
+  backup copy or an off-host copy of `store.enc`, data version 3 or 4)
+  with every writer marked for reauthorization and nothing else changed.
+  The file must open with the passphrase of the current store; the
+  replaced store is kept under `backup/`; the restore is audited
+  (`restore`). See [docs/runbook.md](docs/runbook.md), R17.
+- Restore counter: every save of the store raises a counter kept in the
+  store and in `store.enc.counter`; `serve` compares them when it starts
+  and before every change, and on a difference refuses every writer's
+  snapshot writes and host rekeys until `credenza client rekey`, with a
+  `restore` deny event (`counter-<missing|differs|invalid> writers=<n>`).
+  See [docs/spec.md](docs/spec.md), "Store, backup and unlock".
 - Writer fencing: a writer epoch per client, 1 at approval, raised by
   `credenza client rekey`, which also replaces the key. A plan signed by
   another key or carrying another epoch is refused (403, `fenced`).

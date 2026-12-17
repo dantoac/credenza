@@ -44,7 +44,7 @@ const (
 
 const defaultDir = "/srv/credenza"
 
-const usageLine = "credenza init | secret add|rm|list|status | profile add|rm|list|show | scope set|rm|list|show | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | serve | migrate | enroll | run | version [-dir <dir>]"
+const usageLine = "credenza init | secret add|rm|list|status | profile add|rm|list|show | scope set|rm|list|show | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | restore <file> | serve | migrate | enroll | run | version [-dir <dir>]"
 
 func main() {
 	// Installed before any prompt, so Ctrl-C at a prompt restores echo
@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string, e env) int {
 	}
 	c := &cli{ctx: ctx, e: e}
 	switch args[0] {
-	case "init", "secret", "ca", "ca-cert", "passwd", "migrate", "enroll":
+	case "init", "secret", "ca", "ca-cert", "passwd", "restore", "migrate", "enroll":
 		// They read a passphrase or a secret, or create a client key.
 		// serve hardens itself after parsing its flags.
 		if code, ok := c.hardened(); !ok {
@@ -94,6 +94,8 @@ func run(ctx context.Context, args []string, e env) int {
 		return c.caCert(rest)
 	case "passwd":
 		return c.passwd(rest)
+	case "restore":
+		return c.restore(rest)
 	case "serve":
 		return c.serve(rest)
 	case "scope":

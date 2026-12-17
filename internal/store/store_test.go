@@ -276,12 +276,13 @@ func TestSaveAtomicAndMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "store.enc" {
+	// The store and its restore counter; no temporary file is left.
+	if len(entries) != 2 || entries[0].Name() != "store.enc" || entries[1].Name() != "store.enc.counter" {
 		var names []string
 		for _, e := range entries {
 			names = append(names, e.Name())
 		}
-		t.Fatalf("dir holds %v, want only store.enc", names)
+		t.Fatalf("dir holds %v, want only store.enc and store.enc.counter", names)
 	}
 }
 

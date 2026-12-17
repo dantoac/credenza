@@ -688,7 +688,16 @@ atomically, so it gets one whole version. The store is encrypted with the
 passphrase; without the passphrase the backup is useless, so keep the
 passphrase somewhere else.
 
-To restore, see R17.
+Copy `store.enc` only, never `store.enc.counter` next to it: that file
+holds the restore counter, which tells a store put back by hand from the
+live one. A copy of the whole `/srv/credenza` directory, or a filesystem
+snapshot, brings an old counter back with the old store and defeats it.
+
+To restore, see R17: always with `credenza restore`, never by copying a
+file over `store.enc`. Either way every writer client needs `credenza
+client rekey` afterwards (R14, "Upgrade to data version 4", step 4);
+`credenza restore` also keeps the store it replaces and audits the
+restore.
 
 ## R14 Upgrade the binary
 
@@ -736,11 +745,16 @@ a credenza that reads only version 3 refuses the new store.
 
 Check: the audit log has one `client` line per writer with reason
 `break-glass epoch=<n>`, and the writer's next snapshot write succeeds.
-Clients without `scopes` and `hosts` need nothing. Restoring one of
-`serve`'s own copies, `backup/store-*.enc` (R17), marks the writers the
-same way and needs the same rekeys. A copy of `store.enc` itself (R13)
-carries no mark: after restoring one, rekey each writer the same way
-anyway, so no plan from before the restore keeps its authority.
+Clients without `scopes` and `hosts` need nothing. The first start of the
+new binary also writes a `restore` line with reason `counter-missing
+writers=<n>` and prints a warning: a version 3 store has no restore
+counter file yet (R13). `serve` creates it; the writers it names are the
+ones the migration already marked, so no extra rekey is needed.
+Restoring any copy with `credenza restore` (R17), whether one of
+`serve`'s own `backup/store-*.enc` or an off-host copy of `store.enc`
+(R13), marks the writers the same way and needs the same rekeys, so no
+plan from before the restore keeps its authority. A copy put back by
+hand is caught by the restore counter and needs them too.
 
 ### Migrate from credenza 2
 
@@ -901,21 +915,40 @@ keys and the server key they pinned are in it.
 2. Copy the newest backup to it: the old stick's `store.enc` if the
    stick survived (or, if that file does not open, its newest
    `backup/store-*.enc`), else the newest off-host copy from the Mac
-   (R13). On the Pi, as admin, with the file in
-   `~/store.enc`:
+   (R13). Leave the old stick's `store.enc.counter` behind. On the Pi,
+   as admin, with the file in `~/store.enc` and `serve` stopped:
 
    ```sh
-   sudo install -o credenza -g credenza -m 0600 ~/store.enc /srv/credenza/store.enc && rm ~/store.enc
+   sudo install -o credenza -g credenza -m 0600 ~/store.enc /srv/credenza/restore.enc && rm ~/store.enc
+   sudo -iu credenza credenza restore /srv/credenza/restore.enc
+   sudo -iu credenza rm /srv/credenza/restore.enc
    ```
 
+   `restore` refuses while `serve` runs. It asks `passphrase: `, which
+   must open the file and the store it replaces, when there is one; a
+   copy made under an older passphrase is refused. It prints
+   `credenza: the replaced store is kept as
+   /srv/credenza/backup/store-<UTC time>.enc` when there was a store, and
+   `credenza: store restored from /srv/credenza/restore.enc; <n>
+   writer(s) need credenza client rekey before they write again`. The
+   same command restores a copy on the same host: stop `serve` (R14,
+   step 2) and run it with the copy's path.
 3. Start `serve` as in R11 and type the passphrase of that store.
-4. The firewall of R3 must admit the same ranges, and the name must
+4. Rekey each writer client, the ones with `scopes` and `hosts`, as in
+   R14, "Upgrade to data version 4", steps 3 to 5. Until then they can
+   read, mint and renew, but every snapshot write and host rekey is
+   refused with 403.
+5. The firewall of R3 must admit the same ranges, and the name must
    resolve to the replacement's address.
 
 Check: the serving line shows the same `key` as before (clients compare
 it with the key they pinned); `credenza client list` lists every client;
-on the laptop `credenza run -- gh api repos/example/app --jq .full_name`
-works.
+the audit log has a `restore` line with reason `restore writers=<n>
+generation=<n>`; on the laptop `credenza run -- gh api repos/example/app
+--jq .full_name` works. A `restore` line with reason `counter-differs`
+or `counter-missing` at a start you did not expect means `store.enc` was
+put back by other means, or its counter file was lost: every writer
+needs the rekeys of step 4.
 
 **Renewable secrets after a restore.** A rotation of a refresh token is
 saved without a backup copy (R13). If the service rotated a refresh token

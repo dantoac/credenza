@@ -142,7 +142,11 @@ func (c *cli) migrateStore(dir, polPath string) (*migrateResult, error) {
 	// The credenza 3 store goes to a temporary file first, and is read
 	// back before anything in place moves.
 	tmp := path + ".v3.tmp"
-	if err := c.save(tmp, d, pass); err != nil {
+	err = c.save(tmp, d, pass)
+	// Save wrote a restore counter file for tmp; the one of store.enc is
+	// written once tmp is in place.
+	os.Remove(store.CounterPath(tmp))
+	if err != nil {
 		os.Remove(tmp)
 		return nil, err
 	}
@@ -158,6 +162,11 @@ func (c *cli) migrateStore(dir, polPath string) (*migrateResult, error) {
 	}
 	if err := c.swapStores(dir, path, tmp, polPath, storeCopy, policyCopy); err != nil {
 		return nil, err
+	}
+	// A missing counter file only makes serve note it at start: a
+	// migrated store has no writer to mark.
+	if err := store.WriteCounter(path, d.Counter); err != nil {
+		fmt.Fprintf(c.e.stderr, "credenza: warning: cannot write %s: %v\n", store.CounterPath(path), err)
 	}
 	// A credenza 2 serve that died leaves its socket behind.
 	if err := os.Remove(filepath.Join(dir, "run", "broker.sock")); err != nil && !errors.Is(err, fs.ErrNotExist) {

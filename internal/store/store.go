@@ -33,6 +33,7 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/dantoac/credenza/internal/client"
 	"github.com/dantoac/credenza/internal/policy"
@@ -45,6 +46,10 @@ type Data struct {
 	// on (see DependencyHash). Zero means no scope and no client was ever
 	// stored; state.State.Apply raises it, nothing else should.
 	Generation uint64 `json:"generation"`
+	// Counter is the restore counter: Save and state.State.ApplyGen
+	// raise it on every save and write it to the counter file too (see
+	// CounterPath and LoadChecked). It is not part of DependencyHash.
+	Counter uint64 `json:"counter,omitempty"`
 	// Writers holds the writer epoch of each client with a key, by name.
 	// See Writer.
 	Writers  map[string]Writer `json:"writers,omitempty"`
@@ -442,7 +447,7 @@ func (d *Data) Clone() *Data {
 	if d == nil {
 		return nil
 	}
-	c := &Data{Version: d.Version, Generation: d.Generation, Writers: maps.Clone(d.Writers), Retired: maps.Clone(d.Retired)}
+	c := &Data{Version: d.Version, Generation: d.Generation, Counter: d.Counter, Writers: maps.Clone(d.Writers), Retired: maps.Clone(d.Retired)}
 	if d.Identity != nil {
 		id := *d.Identity
 		c.Identity = &id
@@ -535,24 +540,51 @@ func newAEAD(passphrase string, salt []byte, iter int) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// Load reads and decrypts the store at path. A missing file gives an
+// Load reads and decrypts the store at path and checks its restore
+// counter: it is LoadChecked without the reason. A missing file gives an
 // error that wraps fs.ErrNotExist.
 func Load(path, passphrase string) (*Data, error) {
-	blob, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return Open(blob, passphrase)
+	d, _, err := LoadChecked(path, passphrase)
+	return d, err
 }
 
-// Save seals d with DefaultIterations, a new salt and a new nonce, and
-// replaces path atomically with a 0600 file. See ErrNotSynced.
+// Save sets d.Counter to the next restore counter (NextCounter at the
+// current time), seals d with DefaultIterations, a new salt and a new
+// nonce, replaces path atomically with a 0600 file and then writes the
+// counter file. See ErrNotSynced and ErrCounterNotSaved; after any other
+// error the store file is as it was. d.Counter keeps the new value even
+// then.
 func Save(path string, d *Data, passphrase string) error {
+	next, err := NextCounter(path, d, time.Now())
+	if err != nil {
+		return err
+	}
+	d.Counter = next
 	blob, err := Seal(d, passphrase, DefaultIterations)
 	if err != nil {
 		return err
 	}
-	return WriteFile(path, blob)
+	return Commit(path, blob, next)
+}
+
+// Commit writes blob, a sealed store whose restore counter is n (from
+// NextCounter), over path with WriteFile and then n to the counter file,
+// as Save does. A failure of the counter file after the store was
+// replaced wraps ErrCounterNotSaved, joined to ErrNotSynced when that
+// also happened.
+func Commit(path string, blob []byte, n uint64) error {
+	warn := WriteFile(path, blob)
+	if warn != nil && !errors.Is(warn, ErrNotSynced) {
+		return warn
+	}
+	if err := WriteCounter(path, n); err != nil {
+		err = fmt.Errorf("%w: %w", ErrCounterNotSaved, err)
+		if warn != nil {
+			err = fmt.Errorf("%w; %w", warn, err)
+		}
+		return err
+	}
+	return warn
 }
 
 // WriteFile replaces path atomically with a 0600 file holding blob, a

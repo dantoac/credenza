@@ -71,7 +71,7 @@ func BackupBlob(blob []byte, dir string, keep int, now time.Time) (err error) {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	name := "store-" + now.UTC().Format(backupTimeFormat) + ".enc"
+	name := BackupName(now)
 	if err = os.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		return err
 	}
@@ -79,6 +79,11 @@ func BackupBlob(blob []byte, dir string, keep int, now time.Time) (err error) {
 		return fmt.Errorf("backup written, but syncing %s failed: %w", dir, err)
 	}
 	return prune(dir, name, keep)
+}
+
+// BackupName is the file name of a backup copy made at now.
+func BackupName(now time.Time) string {
+	return "store-" + now.UTC().Format(backupTimeFormat) + ".enc"
 }
 
 // prune removes the oldest store-*.enc files in dir other than current,

@@ -130,10 +130,13 @@ func TestMigrateV2ToV3(t *testing.T) {
 	if len(f.prompts) != 1 {
 		t.Fatalf("prompted %q, want one passphrase", f.prompts)
 	}
-	d, err := store.Load(filepath.Join(dir, "store.enc"), pass)
-	if err != nil {
-		t.Fatal(err)
+	// The migrated store has its restore counter, and the temporary one
+	// left none behind.
+	d, stale, err := store.LoadChecked(filepath.Join(dir, "store.enc"), pass)
+	if err != nil || stale != "" {
+		t.Fatalf("migrated store: stale %q, %v", stale, err)
 	}
+	assertNotExist(t, store.CounterPath(filepath.Join(dir, "store.enc.v3.tmp")))
 	if d.Version != store.DataVersion || d.Identity == nil || d.CA == nil {
 		t.Fatalf("data %+v: want version 3 with identity and CA", d)
 	}
@@ -373,6 +376,7 @@ func TestMigrateFailureAfterTempSave(t *testing.T) {
 	}
 	assertOneLine(t, f.errb.String())
 	assertV2Intact(t, dir, store2, policy2)
+	assertNotExist(t, store.CounterPath(filepath.Join(dir, "store.enc.v3.tmp")))
 	swapHooks(t, os.Rename, os.Link)
 	// The v2 store is still migratable after the failure.
 	credenza(t, 0, []string{pass}, "migrate", "-dir", dir)

@@ -22,10 +22,11 @@ var ErrBackup = errors.New("change saved, but the backup failed")
 
 // Saved reports whether err, returned by Apply or ApplyGen, comes with a
 // change that is on disk and published although a step after the save
-// failed: the sync of the store's directory (store.ErrNotSynced) or the
-// backup copy (ErrBackup). Any other error means nothing changed.
+// failed: the sync of the store's directory (store.ErrNotSynced), the
+// restore counter file (store.ErrCounterNotSaved) or the backup copy
+// (ErrBackup). Any other error means nothing changed.
 func Saved(err error) bool {
-	return errors.Is(err, store.ErrNotSynced) || errors.Is(err, ErrBackup)
+	return errors.Is(err, store.ErrNotSynced) || errors.Is(err, store.ErrCounterNotSaved) || errors.Is(err, ErrBackup)
 }
 
 // State is the live store of a running serve.
@@ -81,9 +82,14 @@ func (s *State) Apply(fn func(d *store.Data) error) (diff []string, err error) {
 // ApplyGen is Apply that also returns the generation of the result. The
 // generation is the stored one plus one when the change moved what a
 // snapshot depends on (store.Data.DependencyHash), else the stored one;
-// whatever fn sets it to is ignored. The backup copy is sealed with every
-// writer marked for reauthorization (see store.Writer), so a store
-// restored from it gives no writer authority until the owner acts.
+// whatever fn sets it to is ignored, and so is the restore counter, which
+// rises (store.NextCounter) and is written to the counter file after the
+// store. The backup copy is sealed with every writer marked for
+// reauthorization (see store.Writer), so a store restored from it gives
+// no writer authority until the owner acts. The store on disk is loaded
+// with store.Load: when its restore counter does not match, as after a
+// copy put back by other means, fn already sees every writer marked, and
+// the change saves the marks with a counter that matches again.
 func (s *State) ApplyGen(fn func(d *store.Data) error) (diff []string, generation uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,12 +114,15 @@ func (s *State) ApplyGen(fn func(d *store.Data) error) (diff []string, generatio
 	if err := after.Validate(); err != nil {
 		return nil, 0, err
 	}
+	if after.Counter, err = store.NextCounter(s.path, before, s.now()); err != nil {
+		return nil, 0, err
+	}
 	blob, backup, err := store.SealWithBackup(after, string(s.pass), store.DefaultIterations)
 	if err != nil {
 		return nil, 0, err
 	}
-	warn := store.WriteFile(s.path, blob)
-	if warn != nil && !errors.Is(warn, store.ErrNotSynced) {
+	warn := store.Commit(s.path, blob, after.Counter)
+	if warn != nil && !Saved(warn) {
 		return nil, 0, warn
 	}
 	if berr := store.BackupBlob(backup, s.backupDir, s.keep, s.now()); berr != nil {

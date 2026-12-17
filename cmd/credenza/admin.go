@@ -166,9 +166,22 @@ func (c *cli) edit(dir, text string, fn func(d *store.Data, pass string) (string
 	if err := refuseServing(dir); err != nil {
 		return err
 	}
-	d, pass, err := c.unlock(path, text)
+	pass, err := c.prompt(text)
 	if err != nil {
 		return err
+	}
+	d, stale, err := store.LoadChecked(path, pass)
+	if err != nil {
+		return err
+	}
+	if stale != "" {
+		// The save below keeps the marks with a matching counter, so
+		// serve will not see the mismatch: say it and audit it here.
+		writers := len(d.Writers)
+		fmt.Fprintf(c.e.stderr, "credenza: warning: %s\n", staleText(stale, writers))
+		if err := auditRestore(filepath.Join(dir, "audit.log"), staleEvent(stale, writers)); err != nil {
+			return fmt.Errorf("restore counter %s, but its audit event was not written: %w", stale, err)
+		}
 	}
 	if pass, err = fn(d, pass); err != nil {
 		return err
