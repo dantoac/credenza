@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dantoac/credenza/internal/service"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/service"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // Fixed limits of both listeners.

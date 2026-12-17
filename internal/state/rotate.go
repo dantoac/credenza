@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // ErrRotateStale is returned by Rotate when the secret on disk is no

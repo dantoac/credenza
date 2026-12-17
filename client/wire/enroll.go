@@ -15,7 +15,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // WaitApproved asks GET /v1/self every interval until the owner approves

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // writerData has two clients that may write under prefixes; edit changes

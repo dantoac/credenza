@@ -18,7 +18,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // backendServed runs serve on a new state dir with the secret

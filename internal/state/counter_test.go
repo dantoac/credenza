@@ -8,8 +8,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 const writerKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="

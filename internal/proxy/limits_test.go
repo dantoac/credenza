@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // fakeConn is a net.Conn with a chosen remote address that records Close.

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // enrollPending posts a new key to POST /v1/enroll and returns its

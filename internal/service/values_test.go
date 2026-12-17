@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // TestNoValueInAuditOrErrors runs many operations, failing ones included,

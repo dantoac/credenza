@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/service"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/service"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // networkRoutes are the routes of the network API. None of them is under

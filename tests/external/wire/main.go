@@ -13,7 +13,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/dantoac/credenza/client/wire"
+	"github.com/dantoac/credenza/v4/client/wire"
 )
 
 func main() {

@@ -16,7 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/dantoac/credenza/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/ca"
 )
 
 // Config is an enrolled client's configuration. Key is the client's

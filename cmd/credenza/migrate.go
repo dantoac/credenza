@@ -18,10 +18,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/sign"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // migrateRename, migrateLink and migrateSync are os.Rename, os.Link and

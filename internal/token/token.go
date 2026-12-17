@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 const (

@@ -23,10 +23,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/api"
-	"github.com/dantoac/credenza/internal/apiclient"
-	"github.com/dantoac/credenza/internal/service"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/api"
+	"github.com/dantoac/credenza/v4/internal/apiclient"
+	"github.com/dantoac/credenza/v4/internal/service"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // fastEnroll makes enroll poll every 10ms for the test.

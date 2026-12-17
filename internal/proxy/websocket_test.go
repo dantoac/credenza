@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // wsGUID is the fixed string of RFC 6455 section 1.3.

@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 var testNow = time.Unix(1_800_000_000, 0).UTC()

@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/apiclient"
-	"github.com/dantoac/credenza/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/apiclient"
+	"github.com/dantoac/credenza/v4/internal/ca"
 )
 
 // The child that credenza run launches in these tests is the test binary

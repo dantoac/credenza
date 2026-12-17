@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 func TestMain(m *testing.M) {

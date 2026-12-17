@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/v4/internal/client"
 )
 
 func TestParseProxyAuth(t *testing.T) {

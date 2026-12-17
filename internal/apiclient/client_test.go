@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/client/wire"
-	"github.com/dantoac/credenza/internal/api"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/client/wire"
+	"github.com/dantoac/credenza/v4/internal/api"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // captured is what a fake server saw of one request.

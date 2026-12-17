@@ -10,7 +10,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/v4/internal/client"
 )
 
 // parseProxyAuth reads a Proxy-Authorization value of the form

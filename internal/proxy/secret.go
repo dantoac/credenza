@@ -8,9 +8,9 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/refresh"
-	"github.com/dantoac/credenza/internal/token"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/refresh"
+	"github.com/dantoac/credenza/v4/internal/token"
 )
 
 // SecretSource gives the proxy the value to inject for a secret. The

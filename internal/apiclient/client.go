@@ -11,7 +11,7 @@ package apiclient
 import (
 	"context"
 
-	"github.com/dantoac/credenza/client/wire"
+	"github.com/dantoac/credenza/v4/client/wire"
 )
 
 // The types and values of client/wire under their historical names.

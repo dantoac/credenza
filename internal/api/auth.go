@@ -13,10 +13,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/service"
-	"github.com/dantoac/credenza/internal/sign"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/service"
+	"github.com/dantoac/credenza/v4/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // testHookMarked, when set by a test, runs right after a connection is

@@ -8,8 +8,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 func TestSourceStaticAndRenewable(t *testing.T) {

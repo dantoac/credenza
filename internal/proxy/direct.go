@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/audit"
 )
 
 const (

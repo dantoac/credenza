@@ -16,11 +16,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/store"
-	"github.com/dantoac/credenza/internal/token"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/store"
+	"github.com/dantoac/credenza/v4/internal/token"
 )
 
 // MaxMintEnvs is the most env names a mint may list to narrow its grants.

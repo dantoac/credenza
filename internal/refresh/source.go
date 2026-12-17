@@ -6,7 +6,7 @@ package refresh
 import (
 	"context"
 
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // Source gives the proxy the value to inject for a secret: the stored
