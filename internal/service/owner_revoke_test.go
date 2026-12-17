@@ -116,11 +116,11 @@ func TestOwnerRevokeScope(t *testing.T) {
 	b := mintFor(t, e, "laptop-2", "laptop-dev")
 	other := mintFor(t, e, "laptop", "shared")
 
-	refs, err := e.svc.OwnerRevokeScope(OwnerPrincipal, "laptop-dev")
+	res, err := e.svc.OwnerRevokeScope(OwnerPrincipal, "laptop-dev")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := leaseIDs(refs)
+	got := leaseIDs(res.Revoked)
 	want := []string{a, b}
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
@@ -145,9 +145,9 @@ func TestOwnerRevokeScope(t *testing.T) {
 	}
 
 	for _, sc := range []string{"laptop-dev", "pool/none", "no-such-scope"} {
-		refs, err := e.svc.OwnerRevokeScope(OwnerPrincipal, sc)
-		if err != nil || len(refs) != 0 {
-			t.Fatalf("OwnerRevokeScope(%s) again: %v %v, want nothing revoked and no error", sc, refs, err)
+		res, err := e.svc.OwnerRevokeScope(OwnerPrincipal, sc)
+		if err != nil || len(res.Revoked) != 0 {
+			t.Fatalf("OwnerRevokeScope(%s) again: %+v %v, want nothing revoked and no error", sc, res, err)
 		}
 	}
 	if evs := revokeEvents(t, e); len(evs) != 2 {

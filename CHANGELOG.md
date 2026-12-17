@@ -137,6 +137,16 @@ version 4".
   reason `by-id client=<client>` or `by-scope client=<client>`. By id an
   unknown or ended lease is a not-found error; by scope, nothing to
   revoke is not an error.
+- `lease revoke -scope` retires first: it marks the scope retired (the
+  mark of a scope a snapshot keeps for its leases; audit `scope`, reason
+  `retire`), then revokes its live leases, so a lease minted while the
+  command runs does not survive it and no new lease of the scope is
+  minted afterwards. The answer of `DELETE /v1/admin/leases?scope=<name>`
+  adds `"retired"`. `scope set`, or the scope named again in its
+  writer's snapshot, clears the mark.
+- Owner lease list: `credenza lease list [-json]` (`GET
+  /v1/admin/leases`) lists every live lease of every client with its id,
+  client, scope, `operation_id`, creation and expiry, never a token.
 - Audit: `client` lines `add`, `rm` and `from` for each host a snapshot
   created, removed or moved, each with its own diff; the reasons listed
   above. See [docs/policy.md](docs/policy.md), "Reasons".

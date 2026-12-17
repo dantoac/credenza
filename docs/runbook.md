@@ -371,18 +371,36 @@ ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope show laptop-de
   ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope set laptop-dev' < laptop-dev.json
   ```
 
-  `lease revoke -scope` prints a `LEASE CLIENT` line per lease revoked
-  and `credenza: scope laptop-dev: <n> lease(s) revoked`; with none left
-  it prints `0 lease(s) revoked` and exits 0, so it is safe to repeat. A
-  client still allowed to mint the scope can open a new lease right
-  after: for a lasting stop, take the scope from it first (`credenza
-  client set`, R10). One lease, of any client, by its id (as `GET
-  /v1/leases` lists it): `credenza lease revoke ls_...`, which prints
+  `lease revoke -scope` first marks the scope retired (a `scope` audit
+  line, reason `retire`), so no client mints it again, even one still
+  allowed to and even during the command; then it revokes every live
+  lease of it. It prints a `LEASE CLIENT` line per lease revoked and
+  `credenza: scope laptop-dev retired: <n> lease(s) revoked`; with none
+  left it prints `0 lease(s) revoked` and exits 0, so it is safe to
+  repeat. A scope that does not exist prints no `retired` and is not
+  marked. The `scope set` above clears the mark: the scope takes new
+  leases again (the same content is enough to clear it). A scope under a
+  client's scope prefix also takes new leases again once that client
+  names it in its next snapshot; to stop it there for good, the client
+  leaves it out of its desired set. One lease, of any client, by its id
+  (as `credenza lease list` or `GET /v1/leases` lists it):
+  `credenza lease revoke ls_...`, which prints
   `credenza: lease <id> of <client> on <scope> revoked`, or
   `credenza: not found: no live lease "<id>"` (exit 1) when it is unknown
   or already ended. Each lease revoked writes its own `revoke` line in
   the audit log, actor `owner`, reason `by-scope client=<client>` or
   `by-id client=<client>`.
+- Every live lease of every client, without tokens:
+
+  ```sh
+  ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza lease list'
+  ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza lease list -json'
+  ```
+
+  The table has `LEASE CLIENT SCOPE OPERATION CREATED EXPIRES`, times in
+  UTC, `-` for a lease minted without an `operation_id`; `-json` prints
+  a JSON array of `{"lease", "client", "scope", "operation_id",
+  "created_at", "expires"}`.
 - Why these paths: REST gets `GET` only; `gh pr create` and `gh pr close`
   are `POST /graphql`; git smart HTTP needs `info/refs`,
   `git-upload-pack` and `git-receive-pack`, with and without `.git`. No
