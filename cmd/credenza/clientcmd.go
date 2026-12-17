@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 const specSyntax = "[-perm mint,proxy,scopes,hosts] [-from cidr,...] [-mint s1,s2] [-default-scope s] [-accept c1,c2] [-scope-prefix p] [-scope-secrets a,b] [-host-prefix p] [-direct] [-max-conns n]"

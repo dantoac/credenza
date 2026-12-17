@@ -12,11 +12,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/sign"
-	"github.com/dantoac/credenza/internal/state"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/state"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 const examplePlan = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

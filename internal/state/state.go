@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // ErrBackup wraps a backup failure after the change was saved. The change

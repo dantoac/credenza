@@ -30,8 +30,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/dantoac/credenza/internal/apiclient"
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/apiclient"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 const runSyntax = "credenza run [-config <file>] [-scope <scope>] -- <command> [args...]"

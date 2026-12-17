@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 var t0 = time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)

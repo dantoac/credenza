@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // Cred is a credential found in one credential header value.

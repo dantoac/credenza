@@ -380,19 +380,20 @@ A client with only `proxy` never reaches the API.
   `proxy` is configured with no proxy secret, and one approved with it is
   refused if the server sends none. Absent, repeated or unknown
   permissions fail closed.
-- **Public Go client.** The package `github.com/dantoac/credenza/client/wire`
-  is the client of this API for other programs: signed transport, server
-  key pinning, the configuration file (`client.json`), enrollment, and a
-  typed method for `self`, `ca`, `ca/metadata`, the lease routes,
-  `secrets`, `snapshot` (read and write) and the host rekey. Its
-  signatures use no type of an internal package, and `credenza` itself
-  uses it. The `secrets` and `ca/metadata` methods validate the answer and
-  fail closed, as described under "Public metadata"; so do the snapshot
-  methods and the host rekey, as described under "Snapshots and
-  generation". `self` refuses a `max_session` that is not an integer from
-  60 to 2592000 (1m to 720h, what `serve` accepts), and an answer without
-  it for a client with `mint`. Enrollment does not need it, but refuses
-  one outside those bounds.
+- **Public Go client.** The package
+  `github.com/dantoac/credenza/v4/client/wire` is the client of this API
+  for other programs: signed transport, server key pinning, the
+  configuration file (`client.json`), enrollment, and a typed method for
+  `self`, `ca`, `ca/metadata`, the lease routes, `secrets`, `snapshot`
+  (read and write) and the host rekey. Its signatures use no type of an
+  internal package, and `credenza` itself uses it. The `secrets` and
+  `ca/metadata` methods validate the answer and fail closed, as described
+  under "Public metadata"; so do the snapshot methods and the host rekey,
+  as described under "Snapshots and generation". `self` refuses a
+  `max_session` that is not an integer from 60 to 2592000 (1m to 720h,
+  what `serve` accepts), and an answer without it for a client with
+  `mint`. Enrollment does not need it, but refuses one outside those
+  bounds.
 - The mint answer is `{"lease", "expires", "tokens", "unset",
   "local_login"}`; each token is `{"env", "token", "type"}` plus
   `"profile"` and `"meta"` for a renewable secret. Never a value.
@@ -772,14 +773,14 @@ implementation of the OAuth 2.0 refresh (RFC 6749, section 6:
   ignore the adapter's `auth.json` or save the credenza token in the
   operating system's keyring. Use the file store with `credenza run`.
 - **Public package `client/codex`.** The adapter's work is the Go package
-  `github.com/dantoac/credenza/client/codex`, for programs that start Codex
-  behind a credenza proxy. `Prepare(Options)` makes `Dir/codex-home` (0700)
-  with the `auth.json` above and returns a `Session` with `Home`, the
-  variables to set (`CODEX_HOME`) and those to remove; `Cleanup` removes
-  only `Session.Home`, never the directory that holds it. `Options` carries
-  the placeholder token, account id, optional plan type, a clock, the
-  inherited environment and a note callback; no error or note carries a
-  value. Two state modes:
+  `github.com/dantoac/credenza/v4/client/codex`, for programs that start
+  Codex behind a credenza proxy. `Prepare(Options)` makes `Dir/codex-home`
+  (0700) with the `auth.json` above and returns a `Session` with `Home`,
+  the variables to set (`CODEX_HOME`) and those to remove; `Cleanup`
+  removes only `Session.Home`, never the directory that holds it.
+  `Options` carries the placeholder token, account id, optional plan type,
+  a clock, the inherited environment and a note callback; no error or
+  note carries a value. Two state modes:
   - `SharedUserState` is what `credenza run` does, described above. Each
     linked entry is checked with `Lstat` and re-opened without following
     links; an entry that is a link resolving outside the user's Codex home,

@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"regexp"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // mintedLeaseID is the exact shape of a minted lease id: "ls_" and 16

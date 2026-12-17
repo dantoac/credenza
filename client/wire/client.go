@@ -29,8 +29,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // DefaultUnlockHint is the unlock hint of a configuration that has none

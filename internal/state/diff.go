@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // maxDiffBytes bounds a diff: the lines joined with one separator byte

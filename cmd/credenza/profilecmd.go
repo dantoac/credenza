@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // maxProfile bounds a refresh profile read from standard input.

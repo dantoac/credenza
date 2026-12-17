@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/refresh"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/refresh"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 func TestSecretStatusOwnerOnly(t *testing.T) {

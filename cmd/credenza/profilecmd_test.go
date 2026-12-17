@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // storedProfiles returns the names of the profiles in the store on disk.

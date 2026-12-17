@@ -11,10 +11,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/token"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/token"
 )
 
 // maxAgentRefreshBody is the largest agent refresh body read; a longer

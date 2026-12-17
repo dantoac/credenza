@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/dantoac/credenza/client/codex"
+	"github.com/dantoac/credenza/v4/client/codex"
 )
 
 // codexChatGPT logs Codex in with a ChatGPT login whose tokens are the

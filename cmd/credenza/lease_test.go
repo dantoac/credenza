@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/audit"
 )
 
 // mintID mints a lease of scope for the client itself and returns its id.

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // examplePlanAt7 is a plan at generation 7 that keeps pool/a, keeps the

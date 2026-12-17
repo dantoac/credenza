@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/v4/internal/client"
 )
 
 const examplePlan = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

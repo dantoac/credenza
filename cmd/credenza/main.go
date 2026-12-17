@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/refresh"
-	"github.com/dantoac/credenza/internal/tty"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/refresh"
+	"github.com/dantoac/credenza/v4/internal/tty"
 )
 
 var version = "dev" // set with -ldflags "-X main.version=..."

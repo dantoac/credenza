@@ -34,9 +34,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/dantoac/credenza/internal/api"
-	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/api"
+	"github.com/dantoac/credenza/v4/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // Placeholder values; none imitates a real credential format.
@@ -1525,7 +1525,7 @@ func TestExternalModuleImportsOnlyPublicClient(t *testing.T) {
 			credenza = append(credenza, p)
 		}
 	}
-	if len(credenza) != 1 || credenza[0] != "github.com/dantoac/credenza/client/wire" {
+	if len(credenza) != 1 || credenza[0] != "github.com/dantoac/credenza/v4/client/wire" {
 		t.Fatalf("the external module imports %v, want only client/wire", credenza)
 	}
 	run("build", "./...")

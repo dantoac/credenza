@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/sign"
-	"github.com/dantoac/credenza/internal/state"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/state"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // lendScope lets laptop mint the scope name besides laptop-dev.

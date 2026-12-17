@@ -18,13 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/refresh"
-	"github.com/dantoac/credenza/internal/state"
-	"github.com/dantoac/credenza/internal/store"
-	"github.com/dantoac/credenza/internal/token"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/refresh"
+	"github.com/dantoac/credenza/v4/internal/state"
+	"github.com/dantoac/credenza/v4/internal/store"
+	"github.com/dantoac/credenza/v4/internal/token"
 )
 
 const testPass = "EXAMPLE-NOT-A-SECRET-1"

@@ -13,8 +13,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // SecretRouting is the public part of a refresh profile that a client

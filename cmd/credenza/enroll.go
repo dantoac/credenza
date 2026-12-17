@@ -14,8 +14,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/dantoac/credenza/internal/apiclient"
-	"github.com/dantoac/credenza/internal/service"
+	"github.com/dantoac/credenza/v4/internal/apiclient"
+	"github.com/dantoac/credenza/v4/internal/service"
 )
 
 const enrollSyntax = "credenza enroll [-config <file>] [-force] <https-url>"

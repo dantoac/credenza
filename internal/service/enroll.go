@@ -11,8 +11,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/sign"
 )
 
 // Bounds of the pending enrollments, kept in memory only: enroll is not

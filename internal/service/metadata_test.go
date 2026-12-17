@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // Placeholder material that must never leave the store through the

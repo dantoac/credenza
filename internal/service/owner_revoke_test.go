@@ -8,9 +8,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // withSecondMinter adds laptop-2, a client that mints laptop-dev for

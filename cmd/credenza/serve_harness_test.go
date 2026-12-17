@@ -30,11 +30,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/refresh"
-	"github.com/dantoac/credenza/internal/sign"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/refresh"
+	"github.com/dantoac/credenza/v4/internal/sign"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // Placeholder values; none imitates a real credential format.

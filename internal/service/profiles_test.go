@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/policy"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // exampleProfile is a stored profile with no agent refresh.

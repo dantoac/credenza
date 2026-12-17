@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dantoac/credenza/internal/client"
+	"github.com/dantoac/credenza/v4/internal/client"
 )
 
 // savedWriters saves writerData at dir/store.enc and returns the path.

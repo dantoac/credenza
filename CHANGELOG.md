@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 4.0.0
+
+Not released yet.
 
 A program that manages scopes and host clients now reads them in one
 snapshot and writes the whole desired set back in one change, guarded by
@@ -12,6 +14,10 @@ version 4".
 
 ### Breaking
 
+- The Go module path is `github.com/dantoac/credenza/v4`, as Go requires
+  for a major version of 2 or more. A program that imports `client/wire`
+  or `client/codex` imports them from that path and requires
+  `github.com/dantoac/credenza/v4 v4.0.0` or later.
 - The store's data version is 4. A version 3 store is migrated when it
   is opened and saved as version 4 at its next change; a credenza that
   reads only version 3 refuses it, so there is no way back without a
@@ -150,7 +156,7 @@ version 4".
 
 ## 3.0.0
 
-Not released yet. credenza 3 replaces the SSH channels, the policy file
+Tagged as v3.0.0. credenza 3 replaces the SSH channels, the policy file
 and the client address list of credenza 2 with named clients, a signed
 API and scopes kept in the store. See [docs/spec.md](docs/spec.md) and,
 to upgrade, [docs/runbook.md](docs/runbook.md), R14, "Migrate from

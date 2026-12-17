@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dantoac/credenza/internal/audit"
-	"github.com/dantoac/credenza/internal/ca"
-	"github.com/dantoac/credenza/internal/service"
-	"github.com/dantoac/credenza/internal/state"
-	"github.com/dantoac/credenza/internal/store"
+	"github.com/dantoac/credenza/v4/internal/audit"
+	"github.com/dantoac/credenza/v4/internal/ca"
+	"github.com/dantoac/credenza/v4/internal/service"
+	"github.com/dantoac/credenza/v4/internal/state"
+	"github.com/dantoac/credenza/v4/internal/store"
 )
 
 // checkProxyNames verifies, for each name, a leaf of c against c's name

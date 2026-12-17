@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dantoac/credenza/internal/client"
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/client"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // Writer is the fencing record of a client that holds a key. Epoch starts

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dantoac/credenza/internal/policy"
+	"github.com/dantoac/credenza/v4/internal/policy"
 )
 
 // TestCopiedStoreRefusesOldWriter is scenario B of the review: a copy of
