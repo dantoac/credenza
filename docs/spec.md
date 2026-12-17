@@ -187,14 +187,45 @@ Its id is `ls_` followed by 16 random bytes in base64url.
   scope and reason `by-id client=<client>` or `by-scope client=<client>`
   (see [policy.md](policy.md), "Reasons"). By id, a lease that is
   unknown, already revoked or whose tokens all expired is a not-found
-  error that names the id (exit 1). By scope, every live lease minted
-  from that scope, of every client, is revoked; none, or a scope that
-  does not exist, revokes nothing and exits 0, so the command can be
-  repeated. The command prints the leases it revoked. A lease minted
-  while it runs is not revoked: to drain a scope for good, first take it
-  from the clients that mint it, then revoke. Admin routes:
-  `DELETE /v1/admin/leases/{id}` and `DELETE /v1/admin/leases?scope=<name>`,
-  each answering `{"revoked": [{"lease", "scope", "client"}]}`.
+  error that names the id (exit 1).
+- **Revoke by scope retires first.** `lease revoke -scope <name>` first
+  marks the scope *retired*, the same mark a snapshot sets on a scope it
+  keeps for its leases (see [Revisions in use](#revisions-in-use)), and
+  then revokes every live lease minted from it, of every client. The mark
+  is saved in the store, raises the generation and writes a `scope`
+  audit line, actor `owner`, reason `retire`, diff
+  `~ scope <name> retired=true`. While the command runs, mints and renews
+  wait; a mint of the scope that started before the mark was published
+  either ends first and its lease is revoked by the command, or sees the
+  mark and is refused (403, deny `retired`). After the command no client
+  mints a new lease of the scope; a lease of a retired scope would still
+  renew, but the command left none. A scope already retired is not saved
+  again, and a scope that does not exist is not marked. No live lease
+  revokes nothing and exits 0, so the command can be repeated. The
+  command prints the leases it revoked and
+  `credenza: scope <name> retired: <n> lease(s) revoked` (without
+  `retired` for a scope that does not exist). When the mark cannot be
+  saved the leases are still revoked and the command fails, so it can be
+  run again.
+- **Clearing the mark.** The scope takes new leases again when the owner
+  sets it with `credenza scope set <name>` (the same content is enough;
+  a scope under a client's scope prefix needs `-break-glass`), or, for a
+  scope under a client's scope prefix, when that client names it again
+  in the desired set of a `PUT /v1/snapshot`. A snapshot that leaves the
+  scope out removes it, since it has no live lease. Taking the scope from
+  a client's `mint` list (`credenza client set`) is the other way to
+  stop one client for good.
+- **Owner lease list.** `credenza lease list` prints every live lease of
+  every client: id, client, scope, `operation_id` (`-` when none),
+  creation and expiry, in UTC, sorted by client then creation time;
+  `-json` (also `--json`) prints the same as a JSON array. It never
+  shows a token. Like the other owner reads it writes no audit line.
+- Admin routes: `DELETE /v1/admin/leases/{id}` answers
+  `{"revoked": [{"lease", "scope", "client"}]}`;
+  `DELETE /v1/admin/leases?scope=<name>` answers
+  `{"retired": <bool>, "revoked": [...]}`; `GET /v1/admin/leases`
+  answers `[{"lease", "client", "scope", "operation_id", "created_at",
+  "expires"}]`, `operation_id` absent for a lease minted without one.
 - A token presented by a client not in the lease's presenters, or by one
   that no longer accepts the lease's owner, is refused (`presenter`).
 - Tokens live only in memory. A restart of `serve` invalidates them all.
@@ -242,9 +273,10 @@ change while a lease of it lives.
   [Snapshots and generation](#snapshots-and-generation)).
 - A scope kept that way is *retired*: its leases renew as before, up to
   `-max-session`, and no client opens a new lease on it (403, deny
-  `retired`), so it drains. The mark lasts until the scope is back in its
-  writer's desired set, the owner sets it with `credenza scope set`, or
-  the scope is removed. It is saved in the store, and the audit diff
+  `retired`), so it drains. `credenza lease revoke -scope` sets the same
+  mark on any scope before it revokes its leases (see "Leases"). The mark
+  lasts until the scope is back in its writer's desired set, the owner
+  sets it with `credenza scope set`, or the scope is removed. It is saved in the store, and the audit diff
   shows it as `~ scope <name> retired=true`.
 - `credenza scope set` with other content and `credenza scope rm`,
   with or without `-break-glass`, answer 409 and change nothing. This is

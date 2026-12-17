@@ -71,6 +71,7 @@ func (s *Server) adminRoutes() http.Handler {
 	mux.Handle("GET /v1/admin/server", admin(s.adminServer))
 	mux.Handle("DELETE /v1/admin/leases/{id}", admin(s.leaseRevoke))
 	mux.Handle("DELETE /v1/admin/leases", admin(s.leaseRevokeScope))
+	mux.Handle("GET /v1/admin/leases", admin(s.leaseList))
 	return mux
 }
 
@@ -824,18 +825,46 @@ func (s *Server) leaseRevoke(w http.ResponseWriter, r *http.Request, _ []byte) e
 	return nil
 }
 
-// leaseRevokeScope revokes every live lease of the scope named by the
-// one ?scope= value and answers them as leaseRevoke does; none is an
-// empty list.
+// leaseRevokeScope retires the scope named by the one ?scope= value,
+// then revokes every live lease of it, and answers {"retired": <bool>,
+// "revoked": [...]}, the leases as leaseRevoke answers them; none is an
+// empty list. retired is false for a scope that does not exist.
 func (s *Server) leaseRevokeScope(w http.ResponseWriter, r *http.Request, _ []byte) error {
 	v := r.URL.Query()["scope"]
 	if len(v) != 1 {
 		return fmt.Errorf("%w: want one scope parameter", service.ErrUsage)
 	}
-	refs, err := s.svc.OwnerRevokeScope(service.OwnerPrincipal, v[0])
+	res, err := s.svc.OwnerRevokeScope(service.OwnerPrincipal, v[0])
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"revoked": refs})
+	writeJSON(w, http.StatusOK, map[string]any{"retired": res.Retired, "revoked": nonNil(res.Revoked)})
+	return nil
+}
+
+// leaseList answers every live lease of every client as [{"lease",
+// "client", "scope", "operation_id", "created_at", "expires"}], never a
+// token; operation_id is absent for a lease minted without one.
+func (s *Server) leaseList(w http.ResponseWriter, _ *http.Request, _ []byte) error {
+	type leaseJSON struct {
+		Lease       string    `json:"lease"`
+		Client      string    `json:"client"`
+		Scope       string    `json:"scope"`
+		OperationID string    `json:"operation_id,omitempty"`
+		CreatedAt   time.Time `json:"created_at"`
+		Expires     time.Time `json:"expires"`
+	}
+	all, err := s.svc.OwnerLeases(service.OwnerPrincipal)
+	if err != nil {
+		return err
+	}
+	out := []leaseJSON{}
+	for _, l := range all {
+		out = append(out, leaseJSON{
+			Lease: l.Lease, Client: l.Client, Scope: l.Scope, OperationID: l.OperationID,
+			CreatedAt: l.Created.UTC(), Expires: l.Expires.UTC(),
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }

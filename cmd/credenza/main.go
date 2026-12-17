@@ -44,7 +44,7 @@ const (
 
 const defaultDir = "/srv/credenza"
 
-const usageLine = "credenza init | secret add|rm|list|status | profile add|rm|list|show | scope set|rm|list|show | lease revoke | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | restore <file> | serve | migrate | enroll | run | version [-dir <dir>]"
+const usageLine = "credenza init | secret add|rm|list|status | profile add|rm|list|show | scope set|rm|list|show | lease list|revoke | client pending|approve|set|rm|rekey|list | ca init|add-domain | ca-cert | passwd | restore <file> | serve | migrate | enroll | run | version [-dir <dir>]"
 
 func main() {
 	// Installed before any prompt, so Ctrl-C at a prompt restores echo

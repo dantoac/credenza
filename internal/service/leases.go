@@ -462,32 +462,130 @@ func (s *Service) OwnerRevoke(p Principal, id string) (LeaseRef, error) {
 	return LeaseRef{}, notFound("no live lease %q", id)
 }
 
-// OwnerRevokeScope ends every live lease minted from scope, of every
-// client, and returns them sorted by id. Only the owner may. Each lease
-// is revoked and audited on its own, with the reason "by-scope
-// client=<owner of the lease>". A scope with no live lease, unknown or
-// not, revokes nothing and is not an error; an invalid name is ErrUsage.
-// A lease minted while it runs is not revoked: run it again after the
-// scope is out of every client's Mint list.
-func (s *Service) OwnerRevokeScope(p Principal, scope string) ([]LeaseRef, error) {
+// ScopeRevoke is the result of OwnerRevokeScope: whether the scope is
+// retired (it exists and carries the mark, set now or before) and the
+// leases revoked, sorted by id.
+type ScopeRevoke struct {
+	Retired bool
+	Revoked []LeaseRef
+}
+
+// OwnerRevokeScope retires scope, then ends every live lease minted from
+// it, of every client. Only the owner may.
+//
+// The retired mark is the one a snapshot apply sets on a scope it keeps
+// for its leases (store.Data.Retired): no new lease is minted from the
+// scope (a "retired" deny), a lease of it still renews. It is saved
+// first, as a "scope" event of the owner with the reason "retire" and the
+// diff "~ scope <name> retired=true", and raises the generation; a scope
+// already retired saves nothing again, and one that does not exist is
+// not marked. Mints and renews wait while the command runs
+// (token.Registry.Freeze), so a mint that started before the mark is
+// published either ends before and its lease is revoked here, or checks
+// the published mark and is refused: no lease minted during the command
+// outlives it.
+//
+// Each lease is then revoked and audited on its own, with the reason
+// "by-scope client=<owner of the lease>", also when the mark could not
+// be saved; that error is returned after the revocations. A scope with
+// no live lease, unknown or not, revokes nothing and is not an error; an
+// invalid name is ErrUsage. The owner clears the mark with ScopePut (scope set), or the
+// writer of a scope under its prefix by naming it again in a snapshot.
+func (s *Service) OwnerRevokeScope(p Principal, scope string) (ScopeRevoke, error) {
 	if err := ownerOnly(p); err != nil {
-		return nil, err
+		return ScopeRevoke{}, err
 	}
 	if !policy.ValidScopeName(scope) {
-		return nil, usage("invalid scope name")
+		return ScopeRevoke{}, usage("invalid scope name")
 	}
-	out := []LeaseRef{}
+	defer s.Tokens.Freeze()()
+	res := ScopeRevoke{Revoked: []LeaseRef{}}
+	// A mark that could not be saved still lets the leases go: the
+	// revocation is the safe side, and the error tells the owner to run
+	// the command again.
 	var firstErr error
+	res.Retired, firstErr = s.retire(p, scope)
 	for _, ref := range s.liveLeases(func(l token.LeaseInfo) bool { return l.Scope == scope }) {
 		ok, err := s.ownerRevoke(p, ref, "by-scope")
 		if ok {
-			out = append(out, ref)
+			res.Revoked = append(res.Revoked, ref)
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	return out, firstErr
+	return res, firstErr
+}
+
+// retire marks the scope name retired as p, with a "scope" event, reason
+// "retire", and reports whether it is retired now. A scope already
+// retired, or one that does not exist, saves nothing. A save whose later
+// step failed (state.Saved) keeps the mark and is returned with true.
+// The caller holds the registry frozen.
+func (s *Service) retire(p Principal, name string) (bool, error) {
+	d := s.State.View()
+	if _, ok := d.Scopes[name]; !ok {
+		return false, nil
+	}
+	if d.Retired[name] {
+		return true, nil
+	}
+	ev := audit.Event{Event: "scope", Actor: p.Name, Scope: name, Reason: "retire"}
+	_, err := s.change(&ev, func(d *store.Data) error {
+		if _, ok := d.Scopes[name]; !ok {
+			return notFound("scope %q", name)
+		}
+		if d.Retired == nil {
+			d.Retired = map[string]bool{}
+		}
+		d.Retired[name] = true
+		return nil
+	}, nil)
+	if err != nil && !s.State.View().Retired[name] {
+		return false, err
+	}
+	return true, err
+}
+
+// OwnerLease is a live lease as the owner lists it: its id, the client
+// that owns it, the scope it was minted from, its operation id (empty
+// when minted without one), its mint time and the earliest expiry of its
+// live tokens. Never a token.
+type OwnerLease struct {
+	Lease       string
+	Client      string
+	Scope       string
+	OperationID string
+	Created     time.Time
+	Expires     time.Time
+}
+
+// OwnerLeases returns every live lease of every client, sorted by client,
+// then mint time, then id. Only the owner may. A lease whose tokens have
+// all expired is left out.
+func (s *Service) OwnerLeases(p Principal) ([]OwnerLease, error) {
+	if err := ownerOnly(p); err != nil {
+		return nil, err
+	}
+	out := []OwnerLease{}
+	for name := range s.State.View().Clients {
+		for _, l := range s.Tokens.Leases(name) {
+			out = append(out, OwnerLease{
+				Lease: l.Lease, Client: name, Scope: l.Scope, OperationID: l.OperationID,
+				Created: l.Created, Expires: l.Expires,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b OwnerLease) int {
+		if c := strings.Compare(a.Client, b.Client); c != 0 {
+			return c
+		}
+		if c := a.Created.Compare(b.Created); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Lease, b.Lease)
+	})
+	return out, nil
 }
 
 // recheckMint repeats the checks of Mint on d for a lease of p on scope,

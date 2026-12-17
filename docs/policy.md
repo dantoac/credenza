@@ -399,7 +399,7 @@ asks without credentials, gets 401 and repeats with them.
 | `renew` | allow; deny: `gone` (no such lease), `max-session`, `perm`, `scope`, `presenter`, `revision` (409, the scope changed since the mint; the lease is revoked) |
 | `revoke` | allow with no reason when a client revokes its own lease; owner `lease revoke`, one line per lease revoked, with the lease and its scope: `by-id client=<client>` (`lease revoke <id>`), `by-scope client=<client>` (`lease revoke -scope <name>`), where `<client>` owned the lease |
 | `secret` | `add`, `replace revoked=<n>`, `rm revoked=<n>` |
-| `scope` | owner `scope set` or `scope rm`: `revoked=<n>` on a replace or removal, prefixed with `break-glass` for a scope under a client's scope prefix; `PUT /v1/snapshot`: `retained=<n> revoked=<n>`; deny: `perm`, `prefix`, `secret`, `fenced` (403, a writer whose key, id or epoch is not the current one, or that waits for `client rekey`), `managed` (403, an owner change under a client's scope prefix without break-glass), `generation` (409), `leased` (409, the change would alter or remove a scope with live leases), `foreign` (409, the plan names a host another client created) |
+| `scope` | owner `scope set` or `scope rm`: `revoked=<n>` on a replace or removal, prefixed with `break-glass` for a scope under a client's scope prefix; owner `lease revoke -scope`: `retire`, the scope marked retired before its leases are revoked; `PUT /v1/snapshot`: `retained=<n> revoked=<n>`; deny: `perm`, `prefix`, `secret`, `fenced` (403, a writer whose key, id or epoch is not the current one, or that waits for `client rekey`), `managed` (403, an owner change under a client's scope prefix without break-glass), `generation` (409), `leased` (409, the change would alter or remove a scope with live leases), `foreign` (409, the plan names a host another client created) |
 | `client` | allow with no reason on `client approve`, `client rm` and a host rekey; `revoked=<n>` on `client set`; `break-glass epoch=<n>` on `client rekey`; one line per host a `PUT /v1/snapshot` changed, with its own diff: `add` (created), `rm` (removed), `from` (its `from` changed); deny: `perm`, `prefix`, `fenced`, `generation` (409) on `POST /v1/hosts/<name>/rekey` |
 | `ca` | allow with `host`, the domain `ca add-domain` added; `proxy-ca new`, `proxy-ca reissue` when `serve` makes the proxy CA; deny: `invalid-domain`, `unconstrained` |
 | `enroll` | `fp=<fingerprint>` with `addr`; deny: `source` (too many pending from one source), `full` (16 pending) |
@@ -408,8 +408,12 @@ asks without credentials, gets 401 and repeats with them.
 | `restore` | allow, actor `owner`: `restore writers=<n> generation=<n>` on `credenza restore`, with the number of writers it marked for reauthorization and the restored generation; deny, no actor: `counter-missing writers=<n>`, `counter-differs writers=<n>` or `counter-invalid writers=<n>` when `serve` starts, or an offline verb (`passwd`, `ca init`) saves, on a store whose restore counter file is absent, holds another value or is not a number; every writer is then marked for reauthorization. See [spec.md](spec.md), "Store, backup and unlock" |
 
 A change of the store also carries `diff`, one line per change, never a
-value. A scope a snapshot kept only for its leases shows as
+value. A scope a snapshot kept only for its leases, or one the owner
+retired with `lease revoke -scope`, shows as
 `~ scope <name> retired=true`.
+
+Owner reads (`secret list`, `scope list`, `client list`, `lease list`)
+write no audit line.
 
 ## Widening a rule from audit denials
 

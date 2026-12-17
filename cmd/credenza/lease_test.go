@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dantoac/credenza/v4/internal/audit"
 )
@@ -100,9 +101,11 @@ func TestLeaseRevokeByID(t *testing.T) {
 }
 
 // TestLeaseRevokeByScope: credenza lease revoke -scope <name> (also
-// spelled --scope) ends every live lease of the scope, of every client,
-// prints one line per lease and audits each; again, or for a scope with
-// no leases, it revokes nothing and exits 0.
+// spelled --scope) first marks the scope retired, then ends every live
+// lease of the scope, of every client, prints one line per lease and
+// audits each; a new mint of the scope is refused. Again, or for a scope
+// with no leases, it revokes nothing and exits 0; a scope that does not
+// exist is not marked.
 func TestLeaseRevokeByScope(t *testing.T) {
 	dir := setupDir(t)
 	s := startServe(t, dir)
@@ -112,7 +115,7 @@ func TestLeaseRevokeByScope(t *testing.T) {
 	ids := []string{a.mintID(t, "laptop-dev"), b.mintID(t, "laptop-dev")}
 
 	f := credenzaIn(t, 0, "", "lease", "revoke", "-dir", dir, "--scope", "laptop-dev")
-	if want := "credenza: scope laptop-dev: 2 lease(s) revoked\n"; f.errb.String() != want {
+	if want := "credenza: scope laptop-dev retired: 2 lease(s) revoked\n"; f.errb.String() != want {
 		t.Fatalf("stderr %q, want %q", f.errb, want)
 	}
 	lines := strings.Split(strings.TrimSpace(f.out.String()), "\n")
@@ -130,14 +133,119 @@ func TestLeaseRevokeByScope(t *testing.T) {
 	if evs := revokeAudit(t, dir); len(evs) != 2 {
 		t.Fatalf("revoke audit %+v, want one line per lease", evs)
 	}
-	for _, sc := range []string{"laptop-dev", "no-such-scope"} {
+	for sc, mark := range map[string]string{"laptop-dev": " retired", "no-such-scope": ""} {
 		f := credenzaIn(t, 0, "", "lease", "revoke", "-dir", dir, "-scope", sc)
-		if want := "credenza: scope " + sc + ": 0 lease(s) revoked\n"; f.errb.String() != want || f.out.Len() != 0 {
+		if want := "credenza: scope " + sc + mark + ": 0 lease(s) revoked\n"; f.errb.String() != want || f.out.Len() != 0 {
 			t.Fatalf("scope revoke of %s again: stdout %q stderr %q, want %q", sc, f.out, f.errb, want)
 		}
 	}
 	if evs := revokeAudit(t, dir); len(evs) != 2 {
 		t.Fatalf("revoke audit %+v after the idempotent calls, want 2 lines", evs)
+	}
+	if code, out := a.do(t, "POST", "/v1/leases", map[string]any{"scope": "laptop-dev"}); code != http.StatusForbidden {
+		t.Fatalf("mint of the retired scope: status %d, body %s, want 403", code, out)
+	}
+	// The owner clears the mark with scope set, with the same content.
+	show := credenzaIn(t, 0, "", "scope", "show", "-dir", dir, "laptop-dev")
+	credenzaIn(t, 0, show.out.String(), "scope", "set", "-dir", dir, "laptop-dev")
+	a.mintID(t, "laptop-dev")
+}
+
+// TestLeaseList: credenza lease list prints every live lease of every
+// client, one row each, with its id, client, scope, operation id,
+// creation and expiry; -json (also --json) prints the same as a JSON
+// array. No token value is printed. With no lease the table is only its
+// header and the JSON is [].
+func TestLeaseList(t *testing.T) {
+	dir := setupDir(t)
+	s := startServe(t, dir)
+	s.ownerSetup(t)
+	f := credenzaIn(t, 0, "", "lease", "list", "-dir", dir)
+	if got := strings.Fields(strings.TrimSpace(f.out.String())); !slices.Equal(got, []string{"LEASE", "CLIENT", "SCOPE", "OPERATION", "CREATED", "EXPIRES"}) {
+		t.Fatalf("empty table %q", f.out)
+	}
+	if f := credenzaIn(t, 0, "", "lease", "list", "-dir", dir, "--json"); strings.TrimSpace(f.out.String()) != "[]" {
+		t.Fatalf("empty json %q", f.out)
+	}
+
+	a := s.enroll(t, "laptop", laptopSpec)
+	b := s.enroll(t, "laptop-2", laptopSpec)
+	op := strings.Repeat("1a", 16)
+	code, out := a.do(t, "POST", "/v1/leases", map[string]any{"scope": "laptop-dev", "operation_id": op})
+	if code != http.StatusOK {
+		t.Fatalf("mint: %d %s", code, out)
+	}
+	var minted struct {
+		Lease  string `json:"lease"`
+		Tokens []struct {
+			Token string `json:"token"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal(out, &minted); err != nil {
+		t.Fatal(err)
+	}
+	other := b.mintID(t, "laptop-dev")
+
+	f = credenzaIn(t, 0, "", "lease", "list", "-dir", dir)
+	lines := strings.Split(strings.TrimSpace(f.out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("table %q, want a header and two leases", f.out)
+	}
+	if got := strings.Fields(lines[1]); len(got) != 6 || got[0] != minted.Lease || got[1] != "laptop" || got[2] != "laptop-dev" || got[3] != op {
+		t.Fatalf("first row %q", lines[1])
+	}
+	if got := strings.Fields(lines[2]); len(got) != 6 || got[0] != other || got[1] != "laptop-2" || got[3] != "-" {
+		t.Fatalf("second row %q", lines[2])
+	}
+	for _, c := range strings.Fields(lines[1])[4:] {
+		if _, err := time.Parse(time.RFC3339, c); err != nil {
+			t.Fatalf("time cell %q: %v", c, err)
+		}
+	}
+
+	j := credenzaIn(t, 0, "", "lease", "list", "-dir", dir, "-json")
+	var got []struct {
+		Lease       string    `json:"lease"`
+		Client      string    `json:"client"`
+		Scope       string    `json:"scope"`
+		OperationID string    `json:"operation_id"`
+		CreatedAt   time.Time `json:"created_at"`
+		Expires     time.Time `json:"expires"`
+	}
+	if err := json.Unmarshal(j.out.Bytes(), &got); err != nil || len(got) != 2 {
+		t.Fatalf("json %q (%v)", j.out, err)
+	}
+	if got[0].Lease != minted.Lease || got[0].Client != "laptop" || got[0].OperationID != op || got[0].CreatedAt.IsZero() ||
+		!got[0].Expires.After(got[0].CreatedAt) || got[1].Lease != other || got[1].OperationID != "" {
+		t.Fatalf("json %+v", got)
+	}
+	for _, tk := range minted.Tokens {
+		if strings.Contains(f.out.String()+j.out.String()+f.errb.String()+j.errb.String(), tk.Token) {
+			t.Fatal("lease list printed a token value")
+		}
+	}
+}
+
+// TestLeaseListUsage: lease list takes no argument; without a serve it
+// says so.
+func TestLeaseListUsage(t *testing.T) {
+	dir := initStore(t)
+	for _, args := range [][]string{
+		{"lease", "list", "-dir", dir, "laptop"},
+		{"lease", "list", "-dir", dir, "-frob"},
+	} {
+		f := fakeEnv()
+		if got := f.run(t, args...); got != 2 {
+			t.Fatalf("%v: exit %d, want 2; stderr %q", args, got, f.errb)
+		}
+		assertOneLine(t, f.errb.String())
+		if !strings.Contains(f.errb.String(), "usage: credenza lease list") {
+			t.Fatalf("%v: stderr %q", args, f.errb)
+		}
+	}
+	f := credenzaIn(t, 1, "", "lease", "list", "-dir", dir)
+	if !strings.Contains(f.errb.String(), "credenza is not running") {
+		t.Fatalf("stderr %q", f.errb)
 	}
 }
 
