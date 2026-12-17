@@ -463,6 +463,7 @@ func newEnrollServer(t *testing.T) *enrollServer {
 			self := map[string]any{
 				"name": "laptop", "perms": []string{"mint", "proxy"}, "default_scope": "laptop-dev",
 				"proxy_port": 8888, "proxy_secret": proxySecret, "unlock_hint": exampleHint,
+				"max_session": 86400,
 			}
 			for k, v := range e.self {
 				if v == nil {
@@ -1277,7 +1278,7 @@ func TestSelfMetadataHasNoSecretValues(t *testing.T) {
 	e.self = map[string]any{
 		"perms": []string{"mint", "scopes", "hosts", "proxy"}, "scope_prefix": "team/", "scope_secrets": []string{"example-token"},
 		"host_prefix": "host-", "mint": []string{"laptop-dev"}, "from": []string{"192.0.2.0/24"}, "direct": false,
-		"max_conns": 8, "proxy_name": "proxy.example.test", "unexpected_member": "EXAMPLE-NOT-A-SECRET-X",
+		"max_conns": 8, "max_session": 5400, "proxy_name": "proxy.example.test", "unexpected_member": "EXAMPLE-NOT-A-SECRET-X",
 	}
 	e.mu.Unlock()
 	cfg, _, _, err := Enroll(context.Background(), e.url)
@@ -1292,7 +1293,7 @@ func TestSelfMetadataHasNoSecretValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if self.Name != "laptop" || self.ScopePrefix != "team/" || self.HostPrefix != "host-" || self.MaxConns != 8 ||
+	if self.Name != "laptop" || self.ScopePrefix != "team/" || self.HostPrefix != "host-" || self.MaxConns != 8 || self.MaxSessionSeconds != 5400 ||
 		self.ProxyName != "proxy.example.test" || len(self.ScopeSecrets) != 1 || len(self.From) != 1 ||
 		!self.Has(PermScopes) || !self.Has(PermHosts) || !self.Has(PermProxy) {
 		t.Fatalf("Self = %+v", self)
@@ -1315,14 +1316,26 @@ func TestSelfMetadataHasNoSecretValues(t *testing.T) {
 
 func TestSelfAnswerFailsClosed(t *testing.T) {
 	for name, self := range map[string]map[string]any{
-		"no perms":     {"perms": nil},
-		"bad perm":     {"perms": []string{"root"}},
-		"bad prefix":   {"scope_prefix": 7},
-		"bad from":     {"from": []string{"not-a-prefix"}},
-		"bad max":      {"max_conns": -1},
-		"bad name":     {"name": "Not Valid"},
-		"bad proxy":    {"proxy_name": "203.0.113.7"},
-		"control text": {"scope_prefix": "a\x1b[0m"},
+		"no perms":   {"perms": nil},
+		"bad perm":   {"perms": []string{"root"}},
+		"bad prefix": {"scope_prefix": 7},
+		"bad from":   {"from": []string{"not-a-prefix"}},
+		"bad max":    {"max_conns": -1},
+		// max_session: whole seconds within what serve accepts, and
+		// required of a client that mints.
+		"no session":       {"max_session": nil},
+		"null session":     {"max_session": json.RawMessage("null")},
+		"zero session":     {"max_session": 0},
+		"negative session": {"max_session": -1},
+		"short session":    {"max_session": 59},
+		"long session":     {"max_session": 720*3600 + 1},
+		"huge session":     {"max_session": int64(1) << 62},
+		"text session":     {"max_session": "24h"},
+		"fraction session": {"max_session": 90.5},
+		"bad without mint": {"perms": []string{"proxy"}, "max_session": 59},
+		"bad name":         {"name": "Not Valid"},
+		"bad proxy":        {"proxy_name": "203.0.113.7"},
+		"control text":     {"scope_prefix": "a\x1b[0m"},
 	} {
 		e := newEnrollServer(t)
 		e.mu.Lock()
@@ -1342,6 +1355,47 @@ func TestSelfAnswerFailsClosed(t *testing.T) {
 	}
 }
 
+// The bounds of max_session are accepted, and a client that cannot mint
+// needs none.
+func TestSelfMaxSessionAccepted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		self map[string]any
+		want int
+	}{
+		"shortest":     {map[string]any{"max_session": 60}, 60},
+		"longest":      {map[string]any{"max_session": 720 * 3600}, 720 * 3600},
+		"without mint": {map[string]any{"perms": []string{"proxy"}, "max_session": nil}, 0},
+	} {
+		e := newEnrollServer(t)
+		e.mu.Lock()
+		e.approved, e.self = true, tc.self
+		e.mu.Unlock()
+		cfg, _, _, err := Enroll(context.Background(), e.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.Self(context.Background())
+		if err != nil || got.MaxSessionSeconds != tc.want {
+			t.Fatalf("%s: Self = %+v, %v; want max session %d", name, got, err, tc.want)
+		}
+	}
+}
+
+// Enrollment needs no max_session, so it still works against a server
+// that does not publish it, and refuses one outside the bounds.
+func TestWaitApprovedMaxSession(t *testing.T) {
+	if _, err := approveWith(t, map[string]any{"max_session": nil}); err != nil {
+		t.Fatalf("approval without max_session = %v", err)
+	}
+	if _, err := approveWith(t, map[string]any{"max_session": 59}); err == nil {
+		t.Fatal("approval with max_session 59 accepted")
+	}
+}
+
 func TestWireRejectsReplaySkewAndServerKeyChange(t *testing.T) {
 	identity := newKey(t)
 	v := &verifier{serverFP: sign.Fingerprint(pubOf(identity)), nonces: sign.NewNonceCache(16)}
@@ -1357,7 +1411,7 @@ func TestWireRejectsReplaySkewAndServerKeyChange(t *testing.T) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credenza: " + err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"name": "laptop", "perms": []string{"mint"}})
+		writeJSON(w, http.StatusOK, map[string]any{"name": "laptop", "perms": []string{"mint"}, "max_session": 86400})
 	})
 	cfg, key := testConfig(t, srv.url, pubOf(identity))
 	v.client = pubOf(key)

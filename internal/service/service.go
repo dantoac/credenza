@@ -139,6 +139,10 @@ func (s *Service) maxSession() time.Duration {
 	return s.MaxSession
 }
 
+// SessionLimit is the MaxSession in force: how long after its mint a
+// lease for other presenters can still be renewed.
+func (s *Service) SessionLimit() time.Duration { return s.maxSession() }
+
 func (s *Service) maxSelf() time.Duration {
 	if s.MaxSelf == 0 {
 		return DefaultMaxSelf

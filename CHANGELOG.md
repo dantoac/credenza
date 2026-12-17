@@ -118,6 +118,11 @@ version 4".
 - `serve -self-proxy-name <name>` chooses which of several `-proxy-name`
   values `GET /v1/self` and `GET /v1/ca/metadata` publish as
   `proxy_name`. With one `-proxy-name` that name is published, as before.
+- `GET /v1/self` publishes `max_session`, the `serve -max-session` in
+  force in whole seconds, and `client/wire` exposes it as
+  `Self.MaxSessionSeconds`. `Self` refuses a value outside 60 to 2592000,
+  and a client with `mint` refuses an answer without it. Enrollment does
+  not need it.
 - Owner lease revocation: `credenza lease revoke <id>` ends one live
   lease of any client, and `credenza lease revoke -scope <name>` ends
   every live lease of a scope, through the admin socket

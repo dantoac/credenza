@@ -141,10 +141,11 @@ func (s *Server) enrollKey(w http.ResponseWriter, r *http.Request) {
 // self answers the client's own record as a public projection: name,
 // permissions, what the owner assigned (default scope, the scopes it may
 // mint, scope and host prefixes, the secrets its scopes may name, the
-// networks it may connect from, direct, connection limit) and where the
-// proxy is. Secret names are public; no value is. proxy_secret goes only
-// here, only to an approved client that holds the proxy permission, over
-// the signed channel, and is never logged.
+// networks it may connect from, direct, connection limit), the renew
+// limit of serve in whole seconds and where the proxy is. Secret names
+// are public; no value is. proxy_secret goes only here, only to an
+// approved client that holds the proxy permission, over the signed
+// channel, and is never logged.
 func (s *Server) self(w http.ResponseWriter, _ *http.Request, p service.Principal, c client.Client, _ []byte) {
 	perms := make([]client.Perm, 0, len(c.Perms))
 	perms = append(perms, c.Perms...)
@@ -161,6 +162,7 @@ func (s *Server) self(w http.ResponseWriter, _ *http.Request, p service.Principa
 		"from":          nonNil(c.From),
 		"direct":        c.Direct,
 		"max_conns":     c.MaxConns,
+		"max_session":   int64(s.svc.SessionLimit() / time.Second),
 	}
 	if s.cfg.ProxyName != "" {
 		out["proxy_name"] = s.cfg.ProxyName

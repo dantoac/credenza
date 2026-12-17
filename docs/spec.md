@@ -345,7 +345,7 @@ A client with only `proxy` never reaches the API.
 | Route | Permission | What it does |
 |---|---|---|
 | `POST /v1/enroll` | none | register a key as pending |
-| `GET /v1/self` | enrolled | the client's name, permissions, assignments (default scope, `mint`, `scope_prefix`, `scope_secrets`, `host_prefix`, `from`, `direct`, `max_conns`), `proxy_port`, `proxy_name` when `serve` has a `-proxy-name`, the unlock hint, and `proxy_secret` only for a client with `proxy` |
+| `GET /v1/self` | enrolled | the client's name, permissions, assignments (default scope, `mint`, `scope_prefix`, `scope_secrets`, `host_prefix`, `from`, `direct`, `max_conns`), `max_session`, `proxy_port`, `proxy_name` when `serve` has a `-proxy-name`, the unlock hint, and `proxy_secret` only for a client with `proxy` |
 | `GET /v1/ca` | enrolled | the credenza CA, then the proxy CA (PEM) |
 | `GET /v1/ca/metadata` | enrolled | the same two CAs, each under its own label, with `proxy_name` and their `generation` |
 | `POST /v1/leases` | `mint` | mint a lease: `{"scope", "envs", "presenters", "operation_id"}` |
@@ -369,6 +369,13 @@ A client with only `proxy` never reaches the API.
   one published, and it must be one of the `-proxy-name` values; several
   `-proxy-name` without `-self-proxy-name` is a usage error and `serve`
   does not start.
+- **Session limit.** `max_session` is the `serve -max-session` in force
+  (24 h by default), an integer of whole seconds, rounded down. It is how
+  long after its mint a lease for other presenters can still be renewed
+  (see "Leases"). It does not bound the first lifetime of a token, which
+  is its grant's `ttl`, nor the lease a client mints for itself, which
+  lasts `serve -max-self`. It is the same for every client. `max_conns`
+  is the limit the owner set, 0 for the default of 32.
 - **Enrollment follows the permissions.** A client approved without
   `proxy` is configured with no proxy secret, and one approved with it is
   refused if the server sends none. Absent, repeated or unknown
@@ -382,7 +389,10 @@ A client with only `proxy` never reaches the API.
   uses it. The `secrets` and `ca/metadata` methods validate the answer and
   fail closed, as described under "Public metadata"; so do the snapshot
   methods and the host rekey, as described under "Snapshots and
-  generation".
+  generation". `self` refuses a `max_session` that is not an integer from
+  60 to 2592000 (1m to 720h, what `serve` accepts), and an answer without
+  it for a client with `mint`. Enrollment does not need it, but refuses
+  one outside those bounds.
 - The mint answer is `{"lease", "expires", "tokens", "unset",
   "local_login"}`; each token is `{"env", "token", "type"}` plus
   `"profile"` and `"meta"` for a renewable secret. Never a value.
