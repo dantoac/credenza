@@ -84,7 +84,7 @@ func TestServeProxyNameChangeReissues(t *testing.T) {
 		t.Fatalf("audit has %d proxy CA events after a restart with the same names, want 1", len(ev))
 	}
 
-	args := append(serveArgs(dir), "-proxy-name", "credenza-host", "-proxy-name", "localhost")
+	args := append(serveArgs(dir), "-proxy-name", "credenza-host", "-proxy-name", "localhost", "-self-proxy-name", "localhost")
 	s = launchArgs(t, args, newServeIO(pass, time.Now))
 	if code := s.stop(); code != 0 {
 		t.Fatalf("stop: exit %d", code)

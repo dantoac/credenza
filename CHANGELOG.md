@@ -40,6 +40,9 @@ version 4".
   without it).
 - A renewal of a lease whose scope changed since the mint is refused
   with 409 (reason `revision`) and the lease is revoked; mint a new one.
+- `serve` with more than one `-proxy-name` needs `-self-proxy-name
+  <name>`, one of them, and refuses to start without it. It used to
+  publish the first name in sorted order.
 - For programs built against earlier development versions of
   `client/wire`:
   - a `HostSpec` with a nil `From` is refused before it is sent; write
@@ -93,6 +96,17 @@ version 4".
   routing, never a value; `GET /v1/ca/metadata` gives the credenza CA and
   the proxy CA under their own labels, with `proxy_name` and their
   generation.
+- `serve -self-proxy-name <name>` chooses which of several `-proxy-name`
+  values `GET /v1/self` and `GET /v1/ca/metadata` publish as
+  `proxy_name`. With one `-proxy-name` that name is published, as before.
+- Owner lease revocation: `credenza lease revoke <id>` ends one live
+  lease of any client, and `credenza lease revoke -scope <name>` ends
+  every live lease of a scope, through the admin socket
+  (`DELETE /v1/admin/leases/{id}`, `DELETE /v1/admin/leases?scope=<name>`).
+  Each lease revoked has its own `revoke` audit line, actor `owner`,
+  reason `by-id client=<client>` or `by-scope client=<client>`. By id an
+  unknown or ended lease is a not-found error; by scope, nothing to
+  revoke is not an error.
 - Audit: `client` lines `add`, `rm` and `from` for each host a snapshot
   created, removed or moved, each with its own diff; the reasons listed
   above. See [docs/policy.md](docs/policy.md), "Reasons".

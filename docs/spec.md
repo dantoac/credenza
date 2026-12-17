@@ -177,8 +177,24 @@ Its id is `ls_` followed by 16 random bytes in base64url.
   mint, and re-reads the scope and the presenters: a lost permission, a
   removed scope or a presenter that no longer accepts the owner revokes
   the lease.
-- Only the owner of a lease renews or revokes it. An unknown lease and
-  another client's lease get the same 404.
+- Only the owner of a lease renews or revokes it through the API. An
+  unknown lease and another client's lease get the same 404.
+- **Owner revocation.** The owner ends live leases of any client with
+  `credenza lease revoke <id>` or `credenza lease revoke -scope <name>`
+  (also spelled `--scope`), over the admin socket. Each lease revoked
+  loses all its tokens at once, as with `DELETE /v1/leases/{id}`, and
+  writes its own `revoke` audit line, actor `owner`, with the lease, its
+  scope and reason `by-id client=<client>` or `by-scope client=<client>`
+  (see [policy.md](policy.md), "Reasons"). By id, a lease that is
+  unknown, already revoked or whose tokens all expired is a not-found
+  error that names the id (exit 1). By scope, every live lease minted
+  from that scope, of every client, is revoked; none, or a scope that
+  does not exist, revokes nothing and exits 0, so the command can be
+  repeated. The command prints the leases it revoked. A lease minted
+  while it runs is not revoked: to drain a scope for good, first take it
+  from the clients that mint it, then revoke. Admin routes:
+  `DELETE /v1/admin/leases/{id}` and `DELETE /v1/admin/leases?scope=<name>`,
+  each answering `{"revoked": [{"lease", "scope", "client"}]}`.
 - A token presented by a client not in the lease's presenters, or by one
   that no longer accepts the lease's owner, is refused (`presenter`).
 - Tokens live only in memory. A restart of `serve` invalidates them all.
@@ -234,8 +250,9 @@ change while a lease of it lives.
   with or without `-break-glass`, answer 409 and change nothing. This is
   a deliberate change: before, a replace or remove revoked the leases.
   To change such a scope, publish the change under a new name, wait for
-  its leases to end, or take the scope from the clients that mint it
-  (`credenza client set`), which revokes their leases of it.
+  its leases to end, take the scope from the clients that mint it
+  (`credenza client set`), which revokes their leases of it, or revoke
+  them with `credenza lease revoke -scope <name>` (see "Leases").
 - A renew checks that the scope's content hash is still the one the
   lease was minted from; a scope changed behind `serve` ends the lease
   (409, deny `revision`).
@@ -346,8 +363,12 @@ A client with only `proxy` never reaches the API.
 
 - `GET /v1/self` is a public projection: names of secrets, never a value,
   and the proxy secret only for a client that holds `proxy`. `proxy_name`
-  is the first of the sorted `-proxy-name` values, the DNS name the proxy
-  is reached by; the API itself may be reached by an IP address.
+  is the DNS name the proxy is reached by; the API itself may be reached
+  by an IP address. With one `-proxy-name` (or none: `localhost`) it is
+  that name. With several, `serve -self-proxy-name <name>` chooses the
+  one published, and it must be one of the `-proxy-name` values; several
+  `-proxy-name` without `-self-proxy-name` is a usage error and `serve`
+  does not start.
 - **Enrollment follows the permissions.** A client approved without
   `proxy` is configured with no proxy secret, and one approved with it is
   refused if the server sends none. Absent, repeated or unknown
@@ -405,7 +426,8 @@ the proxy, without any secret material.
 
   `interception_ca` is the credenza CA, which signs the intercepted
   hosts; `proxy_ca` is the proxy CA, which signs the proxy listener;
-  `proxy_name` is the first `-proxy-name`. `generation` is the lowercase
+  `proxy_name` is the same name `GET /v1/self` publishes (see
+  `-self-proxy-name` under "API"). `generation` is the lowercase
   hex SHA-256 over `interception_ca`, `proxy_ca` and `proxy_name`, in
   that order, each preceded by its length in bytes as an unsigned 64-bit
   big-endian integer; a client compares it to see a change. It is not
