@@ -56,7 +56,8 @@ func newCommand(name, syntax string) *command {
 }
 
 // parse parses args and checks that exactly nargs positional arguments
-// remain. When ok is false the caller returns code.
+// remain; a negative nargs leaves the count to the caller (see args).
+// When ok is false the caller returns code.
 func (c *cli) parse(cmd *command, args []string, nargs int) (code int, ok bool) {
 	if err := cmd.fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -67,6 +68,15 @@ func (c *cli) parse(cmd *command, args []string, nargs int) (code int, ok bool) 
 		// pasted in the wrong place.
 		return usage(c.e, "unknown flag or bad flag value", cmd.syntax), false
 	}
+	if nargs < 0 {
+		return exitOK, true
+	}
+	return c.args(cmd, nargs)
+}
+
+// args checks that exactly nargs positional arguments remain after a
+// parse of cmd. When ok is false the caller returns code.
+func (c *cli) args(cmd *command, nargs int) (code int, ok bool) {
 	if n := cmd.fs.NArg(); n != nargs {
 		for _, a := range cmd.fs.Args() {
 			if strings.HasPrefix(a, "-") {

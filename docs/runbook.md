@@ -362,8 +362,27 @@ ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope show laptop-de
 - `scope set` prints `credenza: scope laptop-dev saved`, or one line
   naming the field to fix. It refuses a rule host that is not a host of
   the secret, and a rule path inside one of the secret's deny paths.
-- Loading a scope again replaces it and revokes the leases minted from
-  it; agents started from it are started again.
+- Loading other content for a scope with live leases is refused (409,
+  `leased`). Revoke its leases first, then load it again; agents started
+  from it are started again:
+
+  ```sh
+  ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza lease revoke -scope laptop-dev'
+  ssh $ADMIN@$PI 'sudo -n -u credenza /usr/local/bin/credenza scope set laptop-dev' < laptop-dev.json
+  ```
+
+  `lease revoke -scope` prints a `LEASE CLIENT` line per lease revoked
+  and `credenza: scope laptop-dev: <n> lease(s) revoked`; with none left
+  it prints `0 lease(s) revoked` and exits 0, so it is safe to repeat. A
+  client still allowed to mint the scope can open a new lease right
+  after: for a lasting stop, take the scope from it first (`credenza
+  client set`, R10). One lease, of any client, by its id (as `GET
+  /v1/leases` lists it): `credenza lease revoke ls_...`, which prints
+  `credenza: lease <id> of <client> on <scope> revoked`, or
+  `credenza: not found: no live lease "<id>"` (exit 1) when it is unknown
+  or already ended. Each lease revoked writes its own `revoke` line in
+  the audit log, actor `owner`, reason `by-scope client=<client>` or
+  `by-id client=<client>`.
 - Why these paths: REST gets `GET` only; `gh pr create` and `gh pr close`
   are `POST /graphql`; git smart HTTP needs `info/refs`,
   `git-upload-pack` and `git-receive-pack`, with and without `.git`. No
@@ -475,6 +494,9 @@ tmux new-session -A -s credenza '/usr/local/bin/credenza serve -dir /srv/credenz
 2. `lsattr` must show `a`; otherwise run R9 first.
 3. `-proxy-name` is the DNS name clients use (R10), repeatable; the
    default is `localhost`, which only a client on the Pi itself can use.
+   With more than one, add `-self-proxy-name <name>`, one of them: it is
+   the name `GET /v1/self` and the CA metadata publish to clients.
+   Without it `serve` refuses to start.
    Use a full host name: the proxy CA is limited to these names and every
    client trusts it, so a top-level name such as `com` would let it sign
    any host under it. Changing the names makes a new proxy CA, which
@@ -535,6 +557,8 @@ visible (`remain-on-exit`, R4). Common lines:
 | `credenza: audit log ...` | `audit.log` mode or type wrong (R9) |
 | `credenza: another credenza serve is running on /srv/credenza/run/admin.sock` | a `serve` already runs |
 | `credenza: invalid -proxy-name (want a lowercase DNS name such as localhost, not an IP address); usage: ...` | `-proxy-name` holds an address or uppercase letters |
+| `credenza: several -proxy-name values: choose the one GET /v1/self publishes with -self-proxy-name; usage: ...` | more than one `-proxy-name` and no `-self-proxy-name` |
+| `credenza: -self-proxy-name must be one of the -proxy-name values; usage: ...` | `-self-proxy-name` names a name not given with `-proxy-name` |
 
 Fix the cause, then press `Ctrl-b :` and type `respawn-pane` to start
 `serve` again with the same command.
