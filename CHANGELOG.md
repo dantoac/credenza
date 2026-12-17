@@ -2,7 +2,7 @@
 
 ## 4.0.0
 
-Not released yet.
+Released 2026-12-17.
 
 A program that manages scopes and host clients now reads them in one
 snapshot and writes the whole desired set back in one change, guarded by
